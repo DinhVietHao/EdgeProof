@@ -1,0 +1,6 @@
+# Agent task reports and task state (never committed)
+reports/
+# Secrets
+.env
+.env.*
+!.env.example
