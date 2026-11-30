@@ -7,13 +7,26 @@ Project: EdgeProof. Read on demand: docs/ARCHITECTURE.md (layout, dependency rul
 - Line endings: LF everywhere, enforced by `.gitattributes`. Check line endings with git (`git ls-files --eol`), never by raw byte comparison.
 
 ## Commands (root)
-Planned targets. Until the Makefile exists, report a target as "unavailable" — never substitute another command silently.
 | Target | Does |
 |---|---|
-| `make up` / `make down` | Start/stop full stack via docker compose |
-| `make check` | lint + format-check + typecheck + tests for all parts |
-| `make check-<part>` | Same for engine, api, worker, web |
-| `make golden` | Engine golden/parity tests (ENGINE-SPEC §2 Golden / parity tests) |
+| `make help` | List available targets |
+| `make check-docs` | Check Markdown conventions and links |
+| `make sync` | Sync Python workspace dependencies |
+| `make sync-web` | Sync web dependencies from lockfile |
+| `make lint` | Check lint, formatting and types |
+| `make test` | Run all workspace and documentation tests |
+| `make ci` | Run all local CI gates |
+| `make lint-engine` | Check engine lint, formatting and types |
+| `make test-engine` | Run engine tests |
+| `make lint-api` | Check API lint, formatting and types |
+| `make test-api` | Run API tests |
+| `make lint-worker` | Check worker lint, formatting and types |
+| `make test-worker` | Run worker tests |
+| `make lint-scripts` | Check scripts lint, formatting and types |
+| `make test-scripts` | Run scripts tests |
+| `make lint-web` | Check web lint and types |
+| `make test-web` | Run web tests |
+| `make build-web` | Build web for production |
 Tools: Python via `uv` (ruff, mypy --strict, pytest); TS via `pnpm` (eslint, tsc --noEmit, vitest). Never run lint with auto-fix inside a check.
 
 ## Before any change

@@ -16,6 +16,7 @@ Modular monolith, containerized. One engine, imported — never re-implemented.
 engine/      Pure Python library: src/engine/, tests/, AGENTS.md.
 api/         FastAPI liveness app: src/api/app.py, tests/, AGENTS.md; depends on engine.
 worker/      Runnable stub: src/worker/, tests/, AGENTS.md; depends on engine.
+web/         Standalone Next.js (TS) app: app/, tests/, AGENTS.md.
 docs/        PRODUCT, ARCHITECTURE, ENGINE-SPEC, adr/
 scripts/     Documentation checker (check_docs.py)
 .codex/rules/ Repository command deny and prompt rules
