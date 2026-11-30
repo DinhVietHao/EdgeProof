@@ -48,6 +48,7 @@ Long but clear beats short but clever. A junior developer must be able to follow
 - Names say what the thing is, in domain words (`entry_price`, `atr_period`). Put units in names when not obvious (`timeout_s`, `risk_pct`).
 - One function does one job. If its name needs "and", split it.
 - At most 2 levels of nesting inside a function; use guard clauses and early returns.
+- Nesting count means nested blocks in one function as counted by ruff PLR1702 (pylint R1702).
 - No magic numbers: named constants or explicit parameters.
 - Comments explain why (decision, trade-off, formula source), not what. Every non-obvious formula names its source (e.g. "ATR, Wilder smoothing").
 - Public functions and classes have a docstring: purpose, inputs with units, output, errors raised.

@@ -1,0 +1,12 @@
+# Engine executor commands
+
+Run from the repository root:
+- Lint: `uv run --managed-python ruff check engine`
+- Format check: `uv run --managed-python ruff format --check engine`
+- Type check: `uv run --managed-python mypy engine`
+- Test: `uv run --managed-python pytest engine/tests`
+
+Read [ENGINE-SPEC §1 Invariants](../docs/ENGINE-SPEC.md#1-invariants-must-hold-each-needs-a-test)
+and [§2 Golden / parity tests](../docs/ENGINE-SPEC.md#2-golden--parity-tests).
+For package layout and dependencies, read ARCHITECTURE §Repo layout and
+§Dependency rules in [ARCHITECTURE](../docs/ARCHITECTURE.md).
