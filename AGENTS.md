@@ -40,11 +40,34 @@ Tools: Python via `uv` (ruff, mypy --strict, pytest); TS via `pnpm` (eslint, tsc
 - No push, PR, merge, or GitHub write unless the prompt permits it. One write per action, then read back to confirm.
 - No AI signature anywhere: no Co-authored-by, "Generated with", or session links in commits, PRs, comments.
 
-## Code style
-- Clear names, small single-purpose functions, early returns, shallow nesting, named constants.
-- No clever one-liners or speculative abstractions. A junior dev must be able to follow it.
-- Python: type hints everywhere, dataclasses/Pydantic for params, vectorized NumPy where it is clearer and faster.
-- TS: strict mode, no `any` without a comment explaining why.
+## Code quality
+Priority when goals conflict: correct > readable > maintainable > fast. Speed wins only with a measurement.
+Long but clear beats short but clever. A junior developer must be able to follow every function.
+
+### Readable
+- Names say what the thing is, in domain words (`entry_price`, `atr_period`). Put units in names when not obvious (`timeout_s`, `risk_pct`).
+- One function does one job. If its name needs "and", split it.
+- At most 2 levels of nesting inside a function; use guard clauses and early returns.
+- No magic numbers: named constants or explicit parameters.
+- Comments explain why (decision, trade-off, formula source), not what. Every non-obvious formula names its source (e.g. "ATR, Wilder smoothing").
+- Public functions and classes have a docstring: purpose, inputs with units, output, errors raised.
+- Python: type hints everywhere; frozen dataclasses/Pydantic for parameters. TS: strict mode; no `any` without a comment explaining why.
+
+### Maintainable and extensible
+- Put code in the module that owns the concept; respect docs/ARCHITECTURE.md dependency rules.
+- Calculations are pure functions; I/O stays at the edges (loaders, api routes, worker jobs).
+- Extend through seams that are needed now (a parameter, a function signature shared by 2+ real implementations). No abstraction, base class, or registry for a single implementation.
+- When the same non-test logic appears a second time, extract one shared function.
+- Fail fast with a message that names the bad value; never swallow exceptions.
+- Every change keeps or adds tests for the behavior it touches; test names describe the behavior.
+
+### Performance
+- Optimize only after measuring; put before/after numbers from a script in the report.
+- Engine: vectorize with NumPy/pandas where it stays readable. Bar-by-bar loops are allowed where order matters (event simulation), with a comment saying why.
+- Choose data structures for the access pattern (dict lookup, not list scan, for repeated lookups).
+
+### Enforced by tools
+Thresholds (complexity, argument count, line length) live in ruff/mypy/eslint config, not here. Fix a failing check by restructuring; a `noqa`/`eslint-disable` needs a reason in the code comment and in the report.
 
 ## Reports and task state
 - Folder: `reports/` at repo root (gitignored).
