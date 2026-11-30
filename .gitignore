@@ -26,3 +26,6 @@ out/
 *.tsbuildinfo
 npm-debug.log*
 pnpm-debug.log*
+
+# Next.js generated type references
+next-env.d.ts
