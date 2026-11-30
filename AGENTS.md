@@ -28,7 +28,7 @@ Tools: Python via `uv` (ruff, mypy --strict, pytest); TS via `pnpm` (eslint, tsc
 - No polling loops. One wait ≤ 60 s. Stop and report when the prompt's Budget is reached.
 - Never type metrics into docs/README; regenerate via `scripts/`.
 - No new dependency without stating why in the report.
-- Do not commit data files, secrets, `.env`, model weights, or `reports/`.
+- Do not commit data files, secrets, `.env`, or model weights.
 - At the end, put `git diff --stat` and the staged file list in the report.
 
 ## Git
@@ -70,6 +70,6 @@ Long but clear beats short but clever. A junior developer must be able to follow
 Thresholds (complexity, argument count, line length) live in ruff/mypy/eslint config, not here. Fix a failing check by restructuring; a `noqa`/`eslint-disable` needs a reason in the code comment and in the report.
 
 ## Reports and task state
-- Folder: `reports/` at repo root (gitignored).
-- Report: `reports/<task-id>-<yyyymmdd-hhmm>.md`, English, ≤ 30 KB. Sections: Summary, Changes (file:line), Gate results, Every problem found and how it was resolved, DECISIONS NEEDED, Next. In chat print only the path.
-- Task state: `reports/<task-id>-resources.md`, lines `branch:`, `pr: <n|none>`, `last report:`, `next:`. Update it at every stop so a new chat can resume from it.
+- Location and file names for reports and task state: the executor's global AGENTS.md (for Codex: `~/.codex/AGENTS.md`). Never write reports or task state inside the repo (D-020).
+- Report: English, ≤ 30 KB. Sections: Summary, Changes (file:line), Gate results, Every problem found and how it was resolved, DECISIONS NEEDED, Next. In chat print only the path.
+- Task state: lines `branch:`, `pr: <n|none>`, `last report:`, `next:`. Update it at every stop so a new chat can resume from it.

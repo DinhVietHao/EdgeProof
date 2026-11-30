@@ -22,7 +22,6 @@ web/         Next.js app
 infra/       docker compose files, Dockerfiles, migrations
 docs/        PRODUCT, ARCHITECTURE, ENGINE-SPEC, adr/
 scripts/     data download, report generation (metrics in docs come from here)
-reports/     Agent task reports and task state (gitignored, never committed)
 ```
 
 ## Dependency rules (to be enforced by import-linter and eslint boundary rules)
