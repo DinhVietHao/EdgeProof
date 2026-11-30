@@ -27,6 +27,18 @@ def test_main_with_injected_sigterm_restores_mask(caplog: LogCaptureFixture) -> 
     ]
 
 
+def test_main_with_waiter_exception_restores_mask() -> None:
+    """A waiter exception propagates and restores the thread's signal mask."""
+    previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, [])
+
+    def failing_waiter() -> int:
+        raise RuntimeError("boom")
+
+    with pytest.raises(RuntimeError, match="boom"):
+        main(failing_waiter)
+    assert signal.pthread_sigmask(signal.SIG_BLOCK, []) == previous_mask
+
+
 def test_wait_for_stop_consumes_pending_sigterm() -> None:
     """A signal arriving before the production wait is consumed without hanging."""
     result = subprocess.run(
