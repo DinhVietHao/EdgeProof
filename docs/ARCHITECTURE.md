@@ -21,7 +21,7 @@ worker/      Job handlers + scheduler; imports engine and api modules (repo/serv
 web/         Next.js app
 infra/       docker compose files, Dockerfiles, migrations
 docs/        PRODUCT, ARCHITECTURE, ENGINE-SPEC, adr/
-scripts/     documentation checker; future data download and report generation
+scripts/     Documentation checker (check_docs.py)
 .codex/rules/ Repository command deny and prompt rules
 Makefile     help and check-docs targets
 .github/     Pull request template
