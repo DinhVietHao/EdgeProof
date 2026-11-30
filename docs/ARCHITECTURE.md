@@ -27,7 +27,7 @@ Makefile     help and check-docs targets
 .github/     Pull request template
 ```
 
-## Dependency rules (to be enforced by import-linter and eslint boundary rules)
+## Dependency rules
 - engine → nothing project-internal.
 - api, worker → engine. worker → api service/repo layers. api never imports worker.
 - web → api only via OpenAPI-generated client.
