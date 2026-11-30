@@ -27,6 +27,8 @@ Project: EdgeProof. Read on demand: docs/ARCHITECTURE.md (layout, dependency rul
 | `make lint-web` | Check web lint and types |
 | `make test-web` | Run web tests |
 | `make build-web` | Build web for production |
+| `make up` | Build and start the local Compose stack |
+| `make down` | Stop the local Compose stack, keeping volumes |
 Tools: Python via `uv` (ruff, mypy --strict, pytest); TS via `pnpm` (eslint, tsc --noEmit, vitest). Never run lint with auto-fix inside a check.
 
 ## Before any change

@@ -20,6 +20,8 @@ help:
 	@echo "lint-web      Check web lint and types"
 	@echo "test-web      Run web tests"
 	@echo "build-web     Build web for production"
+	@echo "up            Build and start the local Compose stack"
+	@echo "down          Stop the local Compose stack, keeping volumes"
 
 check-docs:
 	uv run --managed-python scripts/check_docs.py
@@ -82,3 +84,11 @@ test-web:
 
 build-web:
 	pnpm -C web build
+
+.PHONY: up down
+up:
+	@test -f .env || { echo "Missing .env: copy .env.example to .env before running make up." >&2; exit 1; }
+	docker compose up -d --build --wait --wait-timeout 60
+
+down:
+	docker compose down
