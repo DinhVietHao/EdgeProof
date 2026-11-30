@@ -1,6 +1,6 @@
 services:
   postgres:
-    image: timescale/timescaledb:2.31.2-pg18@sha256:bbb58daa732373888e38c1e51e29a9b27a80428a439bca1f9a20cd9845413c5d
+    image: timescale/timescaledb:2.32.1-pg18@sha256:70e6526ad8e31e3f4833f2c5863b50b92d7a6bee4d432ad1f660e2c6dd956d94
     environment:
       POSTGRES_USER: ${POSTGRES_USER:?Copy .env.example to .env and set POSTGRES_USER}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Copy .env.example to .env and set POSTGRES_PASSWORD}
