@@ -21,7 +21,10 @@ worker/      Job handlers + scheduler; imports engine and api modules (repo/serv
 web/         Next.js app
 infra/       docker compose files, Dockerfiles, migrations
 docs/        PRODUCT, ARCHITECTURE, ENGINE-SPEC, adr/
-scripts/     data download, report generation (metrics in docs come from here)
+scripts/     documentation checker; future data download and report generation
+.codex/rules/ Repository command deny and prompt rules
+Makefile     help and check-docs targets
+.github/     Pull request template
 ```
 
 ## Dependency rules (to be enforced by import-linter and eslint boundary rules)
