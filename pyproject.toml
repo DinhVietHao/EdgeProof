@@ -1,0 +1,39 @@
+[tool.uv.workspace]
+members = ["engine", "api", "worker"]
+
+[dependency-groups]
+dev = [
+    "ruff",
+    "mypy",
+    "pytest",
+    "httpx2>=2.16.2",
+]
+
+[tool.ruff]
+target-version = "py314"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "C90", "PLR0911", "PLR0912", "PLR0913", "PLR0915", "PLR1702"]
+preview = true
+explicit-preview-rules = true
+
+[tool.ruff.lint.mccabe]
+max-complexity = 10
+
+[tool.ruff.lint.pylint]
+max-returns = 6
+max-branches = 12
+max-args = 5
+max-statements = 50
+max-nested-blocks = 2
+
+[tool.mypy]
+strict = true
+explicit_package_bases = true
+mypy_path = ["engine/src", "api/src", "worker/src"]
+files = ["engine", "api", "worker", "scripts"]
+
+[tool.pytest.ini_options]
+testpaths = ["engine/tests", "api/tests", "worker/tests", "scripts/tests"]
+pythonpath = ["."]
+addopts = "-v"

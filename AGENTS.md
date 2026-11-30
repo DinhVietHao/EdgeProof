@@ -7,13 +7,28 @@ Project: EdgeProof. Read on demand: docs/ARCHITECTURE.md (layout, dependency rul
 - Line endings: LF everywhere, enforced by `.gitattributes`. Check line endings with git (`git ls-files --eol`), never by raw byte comparison.
 
 ## Commands (root)
-Planned targets. Until the Makefile exists, report a target as "unavailable" — never substitute another command silently.
 | Target | Does |
 |---|---|
-| `make up` / `make down` | Start/stop full stack via docker compose |
-| `make check` | lint + format-check + typecheck + tests for all parts |
-| `make check-<part>` | Same for engine, api, worker, web |
-| `make golden` | Engine golden/parity tests (ENGINE-SPEC §2 Golden / parity tests) |
+| `make help` | List available targets |
+| `make check-docs` | Check Markdown conventions and links |
+| `make sync` | Sync Python workspace dependencies |
+| `make sync-web` | Sync web dependencies from lockfile |
+| `make lint` | Check lint, formatting and types |
+| `make test` | Run all workspace and documentation tests |
+| `make ci` | Run all local CI gates |
+| `make lint-engine` | Check engine lint, formatting and types |
+| `make test-engine` | Run engine tests |
+| `make lint-api` | Check API lint, formatting and types |
+| `make test-api` | Run API tests |
+| `make lint-worker` | Check worker lint, formatting and types |
+| `make test-worker` | Run worker tests |
+| `make lint-scripts` | Check scripts lint, formatting and types |
+| `make test-scripts` | Run scripts tests |
+| `make lint-web` | Check web lint and types |
+| `make test-web` | Run web tests |
+| `make build-web` | Build web for production |
+| `make up` | Build and start the local Compose stack |
+| `make down` | Stop the local Compose stack, keeping volumes |
 Tools: Python via `uv` (ruff, mypy --strict, pytest); TS via `pnpm` (eslint, tsc --noEmit, vitest). Never run lint with auto-fix inside a check.
 
 ## Before any change
@@ -28,7 +43,7 @@ Tools: Python via `uv` (ruff, mypy --strict, pytest); TS via `pnpm` (eslint, tsc
 - No polling loops. One wait ≤ 60 s. Stop and report when the prompt's Budget is reached.
 - Never type metrics into docs/README; regenerate via `scripts/`.
 - No new dependency without stating why in the report.
-- Do not commit data files, secrets, `.env`, model weights, or `reports/`.
+- Do not commit data files, secrets, `.env`, or model weights.
 - At the end, put `git diff --stat` and the staged file list in the report.
 
 ## Git
@@ -40,13 +55,37 @@ Tools: Python via `uv` (ruff, mypy --strict, pytest); TS via `pnpm` (eslint, tsc
 - No push, PR, merge, or GitHub write unless the prompt permits it. One write per action, then read back to confirm.
 - No AI signature anywhere: no Co-authored-by, "Generated with", or session links in commits, PRs, comments.
 
-## Code style
-- Clear names, small single-purpose functions, early returns, shallow nesting, named constants.
-- No clever one-liners or speculative abstractions. A junior dev must be able to follow it.
-- Python: type hints everywhere, dataclasses/Pydantic for params, vectorized NumPy where it is clearer and faster.
-- TS: strict mode, no `any` without a comment explaining why.
+## Code quality
+Priority when goals conflict: correct > readable > maintainable > fast. Speed wins only with a measurement.
+Long but clear beats short but clever. A junior developer must be able to follow every function.
+
+### Readable
+- Names say what the thing is, in domain words (`entry_price`, `atr_period`). Put units in names when not obvious (`timeout_s`, `risk_pct`).
+- One function does one job. If its name needs "and", split it.
+- At most 2 levels of nesting inside a function; use guard clauses and early returns.
+- Nesting count means nested blocks in one function as counted by ruff PLR1702 (pylint R1702).
+- No magic numbers: named constants or explicit parameters.
+- Comments explain why (decision, trade-off, formula source), not what. Every non-obvious formula names its source (e.g. "ATR, Wilder smoothing").
+- Public functions and classes have a docstring: purpose, inputs with units, output, errors raised.
+- Python: type hints everywhere; frozen dataclasses/Pydantic for parameters. TS: strict mode; no `any` without a comment explaining why.
+
+### Maintainable and extensible
+- Put code in the module that owns the concept; respect docs/ARCHITECTURE.md dependency rules.
+- Calculations are pure functions; I/O stays at the edges (loaders, api routes, worker jobs).
+- Extend through seams that are needed now (a parameter, a function signature shared by 2+ real implementations). No abstraction, base class, or registry for a single implementation.
+- When the same non-test logic appears a second time, extract one shared function.
+- Fail fast with a message that names the bad value; never swallow exceptions.
+- Every change keeps or adds tests for the behavior it touches; test names describe the behavior.
+
+### Performance
+- Optimize only after measuring; put before/after numbers from a script in the report.
+- Engine: vectorize with NumPy/pandas where it stays readable. Bar-by-bar loops are allowed where order matters (event simulation), with a comment saying why.
+- Choose data structures for the access pattern (dict lookup, not list scan, for repeated lookups).
+
+### Enforced by tools
+Thresholds (complexity, argument count, line length) live in ruff/mypy/eslint config, not here. Fix a failing check by restructuring; a `noqa`/`eslint-disable` needs a reason in the code comment and in the report.
 
 ## Reports and task state
-- Folder: `reports/` at repo root (gitignored).
-- Report: `reports/<task-id>-<yyyymmdd-hhmm>.md`, English, ≤ 30 KB. Sections: Summary, Changes (file:line), Gate results, Every problem found and how it was resolved, DECISIONS NEEDED, Next. In chat print only the path.
-- Task state: `reports/<task-id>-resources.md`, lines `branch:`, `pr: <n|none>`, `last report:`, `next:`. Update it at every stop so a new chat can resume from it.
+- Location and file names for reports and task state: the executor's global AGENTS.md (for Codex: `~/.codex/AGENTS.md`). Never write reports or task state inside the repo (D-020).
+- Report: English, ≤ 30 KB. Sections: Summary, Changes (file:line), Gate results, Every problem found and how it was resolved, DECISIONS NEEDED, Next. In chat print only the path.
+- Task state: lines `branch:`, `pr: <n|none>`, `last report:`, `next:`. Update it at every stop so a new chat can resume from it.

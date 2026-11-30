@@ -1,0 +1,13 @@
+[project]
+name = "worker"
+version = "0.1.0"
+description = "EdgeProof worker stub"
+requires-python = ">=3.14,<3.15"
+dependencies = ["engine"]
+
+[tool.uv.sources]
+engine = { workspace = true }
+
+[build-system]
+requires = ["uv_build>=0.13.10,<0.14"]
+build-backend = "uv_build"
