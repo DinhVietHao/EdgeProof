@@ -31,6 +31,7 @@ Makefile     Documentation checks, lint/test/ci, web build, Compose up/down.
 - api, worker → engine. worker → api service/repo layers. api never imports worker.
 - web → api only via OpenAPI-generated client.
 - Modules inside api talk through service functions, not each other's repos/tables.
+- engine, api and worker imports are checked by `scripts/tests/test_import_boundaries.py` (static scan of each part's `src/`; dynamic imports not covered). While api has no service/repo layer, any worker → api import fails.
 
 ## Data
 - Market data is not committed to git. `scripts/` downloads/loads it; parity data source: trading-copilot repo `apps/backend/data/XAU_*_data.csv` (semicolon CSV, `Date;Open;High;Low;Close;Volume`). Exact source commit and file hashes: ENGINE-SPEC §4 Parity reference values.
