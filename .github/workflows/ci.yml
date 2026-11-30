@@ -75,9 +75,16 @@ jobs:
       - run: make test-web
       - run: make build-web
 
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: cp .env.example .env
+      - run: docker compose build
+
   ci-ok:
     if: always()
-    needs: [docs, engine, api, worker, web]
+    needs: [docs, engine, api, worker, web, docker]
     runs-on: ubuntu-latest
     steps:
       - name: Require successful dependencies

@@ -15,12 +15,14 @@ Modular monolith, containerized. One engine, imported — never re-implemented.
 ```
 engine/      Pure Python library: src/engine/, tests/, AGENTS.md.
 api/         FastAPI liveness app: src/api/app.py, tests/, AGENTS.md; depends on engine.
-worker/      Runnable stub: src/worker/, tests/, AGENTS.md; depends on engine.
+worker/      Signal-aware worker process: src/worker/, tests/, AGENTS.md; depends on engine.
 web/         Standalone Next.js (TS) app: app/, tests/, AGENTS.md.
+docker/      Shared Python Dockerfile for API and worker runtime images.
+compose.yaml Local postgres, redis, api, worker, web stack with health checks.
 docs/        PRODUCT, ARCHITECTURE, ENGINE-SPEC, adr/
 scripts/     Documentation checker (check_docs.py)
 .codex/rules/ Repository command deny and prompt rules
-Makefile     Documentation checks, per-part lint/test targets, aggregate lint/test/ci.
+Makefile     Documentation checks, lint/test/ci, web build, Compose up/down.
 .github/     Pull request template and per-part CI workflow.
 ```
 
