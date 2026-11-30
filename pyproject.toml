@@ -6,7 +6,7 @@ dev = [
     "ruff",
     "mypy",
     "pytest",
-    "httpx>=0.29.0",
+    "httpx2>=2.16.2",
 ]
 
 [tool.ruff]
