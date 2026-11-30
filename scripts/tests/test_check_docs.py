@@ -32,6 +32,9 @@ def test_valid_nested_parenthesis_link_resolves(tmp_path: Path) -> None:
     [
         ("[a](plain.md)", ["plain.md"]),
         ('[a](plain.md "title")', ["plain.md"]),
+        (r'[a](plain.md "a \" b")', ["plain.md"]),
+        (r"[a](plain.md 'a \' b')", ["plain.md"]),
+        (r"[a](plain.md (a \) b))", ["plain.md"]),
         ("[a](<a b.md>)", ["a b.md"]),
         ("![a](image(a(b)).png)", ["image(a(b)).png"]),
         ("[a](one.md) [b](two.md)", ["one.md", "two.md"]),
@@ -50,6 +53,24 @@ def test_link_destination_forms(markdown: str, targets: list[str]) -> None:
     [
         ("# Valid\n", 0, ""),
         ("[bad](missing(a(b)).md)", 1, "C2 missing target missing(a(b)).md"),
+        pytest.param(
+            r'[a](missing.md "a \" b")',
+            1,
+            "C2 missing target missing.md",
+            id="escaped-double-quote-title",
+        ),
+        pytest.param(
+            r"[a](missing.md 'a \' b')",
+            1,
+            "C2 missing target missing.md",
+            id="escaped-single-quote-title",
+        ),
+        pytest.param(
+            r"[a](missing.md (a \) b))",
+            1,
+            "C2 missing target missing.md",
+            id="escaped-parenthesis-title",
+        ),
         ("B-99", 1, "C1 backlog id B-99"),
     ],
 )

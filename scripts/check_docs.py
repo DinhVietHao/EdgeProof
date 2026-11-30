@@ -100,7 +100,8 @@ def inline_targets(line: str) -> list[str]:
             continue
         suffix = line[end + 1 :] if angle else line[end:]
         if not re.fullmatch(
-            r'\s*(?:"[^"\n]*"|\x27[^\x27\n]*\x27|\([^\n]*?\))?\s*\).*', suffix
+            r'\s*(?:"(?:\\"|[^"\n])*"|\x27(?:\\\x27|[^\x27\n])*\x27|\([^\n]*?\))?\s*\).*',
+            suffix,
         ):
             continue
         targets.append(line[start + 1 : end] if angle else line[start:end])
