@@ -13,18 +13,14 @@ Modular monolith, containerized. One engine, imported — never re-implemented.
 
 ## Repo layout
 ```
-engine/      Pure Python library. No I/O except explicit loaders. No web/db imports.
-  engine/indicators/  engine/sim/  engine/validation/  engine/strategies/  engine/data/
-  tests/              (unit + golden)
-api/         FastAPI app: app/modules/<module>/{router,service,repo,schemas}.py
-worker/      Job handlers + scheduler; imports engine and api modules (repo/service layers)
-web/         Next.js app
-infra/       docker compose files, Dockerfiles, migrations
+engine/      Pure Python library: src/engine/, tests/, AGENTS.md.
+api/         FastAPI liveness app: src/api/app.py, tests/, AGENTS.md; depends on engine.
+worker/      Runnable stub: src/worker/, tests/, AGENTS.md; depends on engine.
 docs/        PRODUCT, ARCHITECTURE, ENGINE-SPEC, adr/
 scripts/     Documentation checker (check_docs.py)
 .codex/rules/ Repository command deny and prompt rules
-Makefile     help and check-docs targets
-.github/     Pull request template
+Makefile     Documentation checks, per-part lint/test targets, aggregate lint/test/ci.
+.github/     Pull request template and per-part CI workflow.
 ```
 
 ## Dependency rules

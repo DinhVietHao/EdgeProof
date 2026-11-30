@@ -1,8 +1,13 @@
 [tool.uv.workspace]
-members = ["engine"]
+members = ["engine", "api", "worker"]
 
 [dependency-groups]
-dev = ["ruff", "mypy", "pytest"]
+dev = [
+    "ruff",
+    "mypy",
+    "pytest",
+    "httpx2>=2.16.2",
+]
 
 [tool.ruff]
 target-version = "py314"
@@ -25,10 +30,10 @@ max-nested-blocks = 2
 [tool.mypy]
 strict = true
 explicit_package_bases = true
-mypy_path = ["engine/src"]
-files = ["engine", "scripts"]
+mypy_path = ["engine/src", "api/src", "worker/src"]
+files = ["engine", "api", "worker", "scripts"]
 
 [tool.pytest.ini_options]
-testpaths = ["engine/tests", "scripts/tests"]
+testpaths = ["engine/tests", "api/tests", "worker/tests", "scripts/tests"]
 pythonpath = ["."]
 addopts = "-v"
