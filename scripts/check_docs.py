@@ -99,8 +99,10 @@ def inline_targets(line: str) -> list[str]:
         if end < 0:
             continue
         suffix = line[end + 1 :] if angle else line[end:]
+        # CommonMark title delimiters close only after complete backslash pairs.
         if not re.fullmatch(
-            r'\s*(?:"(?:\\"|[^"\n])*"|\x27(?:\\\x27|[^\x27\n])*\x27|\([^\n]*?\))?\s*\).*',
+            r'\s*(?:"(?:[^"\\\n]|\\.)*"|\x27(?:[^\x27\\\n]|\\.)*\x27|'
+            r"\((?:[^()\\\n]|\\.)*\))?\s*\).*",
             suffix,
         ):
             continue

@@ -9,6 +9,15 @@ import pytest
 from scripts.check_docs import check_file, link_targets
 
 CHECKER = Path(__file__).resolve().parents[1] / "check_docs.py"
+TITLE_CASES = [
+    pytest.param(r"a \{close} b{close}", True, id="one-backslash-inner"),
+    pytest.param(r"a \\\{close} b{close}", True, id="three-backslashes-inner"),
+    pytest.param(r"a \\{close} b{close}", False, id="two-backslashes-inner"),
+    pytest.param("a {close} b{close}", False, id="unescaped-inner"),
+    pytest.param(r"a \\{close}", True, id="escaped-backslash-before-close"),
+    pytest.param(r"a \{close}", False, id="escaped-sole-closing-delimiter"),
+    pytest.param("a \\", False, id="terminal-backslash-without-close"),
+]
 
 
 def test_missing_nested_parenthesis_link_reports_c2(tmp_path: Path) -> None:
@@ -101,3 +110,36 @@ def test_cli_unreadable_source_returns_usage_error(tmp_path: Path) -> None:
     )
     assert result.returncode == 2
     assert "error:" in result.stderr
+
+
+@pytest.mark.parametrize(("opening", "closing"), [('"', '"'), ("'", "'"), ("(", ")")])
+@pytest.mark.parametrize(("title", "is_link"), TITLE_CASES)
+def test_title_escape_pairs_extract_only_valid_links(
+    opening: str, closing: str, title: str, is_link: bool
+) -> None:
+    """Consume backslashes in pairs before deciding whether a title closes."""
+    markdown = f"[a](missing.md {opening}{title.format(close=closing)})"
+    assert link_targets([(1, markdown)]) == ([(1, "missing.md")] if is_link else [])
+
+
+@pytest.mark.parametrize(("opening", "closing"), [('"', '"'), ("'", "'"), ("(", ")")])
+@pytest.mark.parametrize(("title", "is_link"), TITLE_CASES)
+def test_title_escape_pairs_cli_reports_only_valid_links(
+    tmp_path: Path, opening: str, closing: str, title: str, is_link: bool
+) -> None:
+    """Check real files for exact C2 output or silent success for malformed links."""
+    source = tmp_path / "source.md"
+    source.write_text(
+        f"[a](missing.md {opening}{title.format(close=closing)})", encoding="utf-8"
+    )
+    result = subprocess.run(
+        [sys.executable, str(CHECKER), str(source)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == int(is_link)
+    assert result.stdout == (
+        f"{source}:1: C2 missing target missing.md\n" if is_link else ""
+    )
+    assert result.stderr == ""
