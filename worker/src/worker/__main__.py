@@ -2,39 +2,37 @@
 
 import logging
 import signal
-from threading import Event
-from types import FrameType
+from collections.abc import Callable
 
 import engine
 
 logger = logging.getLogger(__name__)
+STOP_SIGNALS = {signal.SIGTERM, signal.SIGINT}
 
 
-def main(stop_event: Event | None = None) -> int:
-    """Wait for SIGTERM/SIGINT or a supplied event; return zero after shutdown.
+def wait_for_stop() -> int:
+    """Consume and return a termination signal; callers must block STOP_SIGNALS.
 
-    Call on the main thread so signal handlers can be installed. The optional
-    event allows callers to request shutdown directly. Previous handlers are
-    restored on exit; signal.signal raises ValueError outside the main thread.
+    Wait synchronously without a Python signal handler. OS errors propagate.
     """
-    if stop_event is None:
-        stop_event = Event()
+    return signal.sigwait(STOP_SIGNALS)
 
-    def request_shutdown(signum: int, frame: FrameType | None) -> None:
-        stop_event.set()
 
-    previous_handlers = {
-        signum: signal.signal(signum, request_shutdown)
-        for signum in (signal.SIGTERM, signal.SIGINT)
-    }
+def main(wait_for_stop: Callable[[], int] = wait_for_stop) -> int:
+    """Log readiness, wait for a stop signal, and return zero after shutdown.
+
+    The optional waiter returns a signal number. Restore the calling thread's
+    signal mask on exit, including when the waiter raises; OS errors propagate.
+    """
+    # Block before readiness so signals arriving before sigwait remain pending.
+    previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
     try:
         logger.info("Worker stub ready with %s", engine.__name__)
-        stop_event.wait()
-        logger.info("Worker shutdown")
+        stop_signal = wait_for_stop()
+        logger.info("Worker shutdown on %s", signal.Signals(stop_signal).name)
         return 0
     finally:
-        for signum, handler in previous_handlers.items():
-            signal.signal(signum, handler)
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
 
 
 if __name__ == "__main__":
