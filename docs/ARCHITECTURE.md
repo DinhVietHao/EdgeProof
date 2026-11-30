@@ -19,7 +19,7 @@ worker/      Signal-aware worker process: src/worker/, tests/, AGENTS.md; depend
 web/         Standalone Next.js (TS) app: app/, tests/, AGENTS.md.
 docker/      Shared Python Dockerfile for API and worker runtime images.
 compose.yaml Local postgres, redis, api, worker, web stack with health checks.
-docs/        PRODUCT, ARCHITECTURE, ENGINE-SPEC, adr/
+docs/        PRODUCT, ARCHITECTURE, ENGINE-SPEC, OPERATIONS, adr/
 scripts/     Documentation checker (check_docs.py)
 .codex/rules/ Repository command deny and prompt rules
 Makefile     Documentation checks, lint/test/ci, web build, Compose up/down.
