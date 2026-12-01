@@ -8,17 +8,22 @@ import sys
 
 import pytest
 from pytest import LogCaptureFixture
-from worker.__main__ import main
+from worker.__main__ import STOP_SIGNALS, main
 
 READINESS_TIMEOUT_S = 10
 SHUTDOWN_TIMEOUT_S = 10
 
 
 def test_main_with_injected_sigterm_restores_mask(caplog: LogCaptureFixture) -> None:
-    """An injected SIGTERM returns zero and restores the thread's signal mask."""
+    """Keep stop signals blocked during the waiter and restore the mask on exit."""
     previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, [])
+
+    def waiter() -> int:
+        assert STOP_SIGNALS <= signal.pthread_sigmask(signal.SIG_BLOCK, [])
+        return signal.SIGTERM
+
     with caplog.at_level(logging.INFO):
-        assert main(lambda: signal.SIGTERM) == 0
+        assert main(waiter) == 0
     assert signal.pthread_sigmask(signal.SIG_BLOCK, []) == previous_mask
     assert [record.getMessage() for record in caplog.records] == [
         "Worker stub ready with engine",
