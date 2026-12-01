@@ -84,7 +84,7 @@ Long but clear beats short but clever. A junior developer must be able to follow
 - Choose data structures for the access pattern (dict lookup, not list scan, for repeated lookups).
 
 ### Enforced by tools
-Thresholds (complexity, argument count, line length) live in ruff/mypy/eslint config, not here. Fix a failing check by restructuring; a `noqa`/`eslint-disable` needs a reason in the code comment and in the report.
+Thresholds (complexity, argument count; line length and import order for Python) live in ruff/mypy/eslint config, not here. Fix a failing check by restructuring; a `noqa`/`eslint-disable` needs a reason in the code comment and in the report.
 
 ## Reports and task state
 - Location and file names for reports and task state: the executor's global AGENTS.md (for Codex: `~/.codex/AGENTS.md`). Never write reports or task state inside the repo (D-020).

@@ -1,11 +1,11 @@
 """Check tracked Markdown conventions and relative link destinations."""
 
 import argparse
-from collections import Counter
-from pathlib import Path
 import re
 import subprocess
 import unicodedata
+from collections import Counter
+from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 BACKLOG = re.compile(r"\bB-\d{2}[a-z]?\b")
@@ -111,7 +111,9 @@ def inline_targets(line: str) -> list[str]:
 
 
 def link_targets(lines: list[tuple[int, str]]) -> list[tuple[int, str]]:
-    """Collect inline and defined reference-link destinations with source line numbers."""
+    """Collect inline and defined reference-link destinations with source line
+    numbers.
+    """
     definitions = {
         match[1].casefold(): match[2]
         for _, line in lines
