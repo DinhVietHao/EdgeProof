@@ -90,3 +90,4 @@ Thresholds (complexity, argument count; line length and import order for Python)
 - Location and file names for reports and task state: the executor's global AGENTS.md (for Codex: `~/.codex/AGENTS.md`). Never write reports or task state inside the repo (D-020).
 - Report: English, ≤ 30 KB. Sections: Summary, Changes (file:line), Gate results, Every problem found and how it was resolved, DECISIONS NEEDED, Next. In chat print only the path.
 - Task state: lines `branch:`, `pr: <n|none>`, `last report:`, `next:`. Update it at every stop so a new chat can resume from it.
+- Write report and task-state files with the agent's file-writing tool, not shell redirection. If a shell here-document is the only option, quote the delimiter (`<<'EOF'`) and choose one that occurs on no line of the content: a content line equal to the delimiter ends the document and the shell runs the rest as commands.
