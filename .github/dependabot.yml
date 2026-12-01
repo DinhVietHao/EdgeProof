@@ -32,6 +32,12 @@ updates:
         patterns: ["*"]
     commit-message:
       prefix: "chore(repo)"
+    ignore:
+      # Majors wait until typescript-eslint and the eslint plugins support them.
+      - dependency-name: typescript
+        update-types: ["version-update:semver-major"]
+      - dependency-name: eslint
+        update-types: ["version-update:semver-major"]
 
   - package-ecosystem: docker
     directories: [/docker, /web]
@@ -43,6 +49,13 @@ updates:
         patterns: ["*"]
     commit-message:
       prefix: "chore(repo)"
+    ignore:
+      # Python minor/major moves together with .python-version and uv.lock; see docs/OPERATIONS.md.
+      - dependency-name: python
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      # Node major must match web/package.json engines and web/.nvmrc.
+      - dependency-name: node
+        update-types: ["version-update:semver-major"]
 
   - package-ecosystem: docker-compose
     directory: /
