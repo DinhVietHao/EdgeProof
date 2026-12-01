@@ -64,7 +64,13 @@ def test_detects_nested_imports() -> None:
 
 def test_ignores_relative_and_allowed_imports() -> None:
     """Allow relative imports and absolute imports outside the forbidden names."""
-    source = "from . import x\nfrom .a import b\nimport workerish\nimport engine\n"
+    source = (
+        "from . import x\n"
+        "from .a import b\n"
+        "from .worker import x\n"
+        "import workerish\n"
+        "import engine\n"
+    )
     assert _violations(source, "sample.py", RULES["api"][1]) == []
 
 

@@ -27,6 +27,7 @@ function integrityFor(packages, name, version) {
   return integrity[1];
 }
 
+// Security invariant: verify each archive's SHA-512 before writing, extracting or executing it.
 async function downloadVerifiedArchive(name, version, integrity, output) {
   const basename = name.split('/').at(-1);
   const url = `${registry}/${name}/-/${basename}-${version}.tgz`;
