@@ -15,3 +15,13 @@ The light image ships only the current extension library. After the image change
 6. Start the rest of the stack: `make up`.
 
 Source: https://www.tigerdata.com/docs/deploy/self-hosted/upgrades/upgrade-docker
+
+## 2 Python and pnpm upgrades
+
+- Update every Python base image tag and digest in `docker/python.Dockerfile`
+  together with `.python-version`. The scripts test checks every Python image
+  version against the interpreter pin.
+- For pnpm, update `web/package.json` and regenerate `web/pnpm-lock.yaml` with the
+  new version. The web image checks the SHA-512 digests in the lockfile's
+  package-manager section before extracting the pnpm executable and its
+  supporting files.

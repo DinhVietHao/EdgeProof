@@ -13,3 +13,5 @@ prefix_rule(pattern=["docker", "compose", "down", "-v"], decision="forbidden", j
 prefix_rule(pattern=["docker", "compose", "down", "--volumes"], decision="forbidden", justification="Use docker compose down without volume removal.", match=["docker compose down --volumes"], not_match=["docker --version"])
 prefix_rule(pattern=["gh", "pr", "merge"], decision="prompt", justification="Require review before merging a pull request.", match=["gh pr merge"], not_match=["gh --version"])
 prefix_rule(pattern=["gh", "api"], decision="prompt", justification="Require review of direct API requests.", match=["gh api"], not_match=["gh --version"])
+prefix_rule(pattern=["git", "push"], decision="prompt", justification="Push only the task branch, and only when the task prompt's Git/GitHub writes list permits it.", match=["git push origin x"], not_match=["git status"])
+prefix_rule(pattern=["gh", "pr", "create"], decision="prompt", justification="Open a PR only when the task prompt's Git/GitHub writes list permits it.", match=["gh pr create --title t"], not_match=["gh pr view"])

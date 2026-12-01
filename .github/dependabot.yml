@@ -1,0 +1,59 @@
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    target-branch: develop
+    groups:
+      github-actions:
+        patterns: ["*"]
+    commit-message:
+      prefix: "chore(repo)"
+
+  - package-ecosystem: uv
+    directory: /
+    schedule:
+      interval: weekly
+    target-branch: develop
+    groups:
+      uv:
+        patterns: ["*"]
+    commit-message:
+      prefix: "chore(repo)"
+
+  - package-ecosystem: npm
+    directory: /web
+    schedule:
+      interval: weekly
+    target-branch: develop
+    groups:
+      npm:
+        patterns: ["*"]
+    commit-message:
+      prefix: "chore(repo)"
+
+  - package-ecosystem: docker
+    directories: [/docker, /web]
+    schedule:
+      interval: weekly
+    target-branch: develop
+    groups:
+      docker:
+        patterns: ["*"]
+    commit-message:
+      prefix: "chore(repo)"
+
+  - package-ecosystem: docker-compose
+    directory: /
+    schedule:
+      interval: weekly
+    target-branch: develop
+    groups:
+      docker-compose:
+        patterns: ["*"]
+    commit-message:
+      prefix: "chore(repo)"
+    ignore:
+      # Upgrading requires ALTER EXTENSION; see docs/OPERATIONS.md.
+      - dependency-name: timescale/timescaledb
