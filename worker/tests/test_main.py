@@ -8,7 +8,6 @@ import sys
 
 import pytest
 from pytest import LogCaptureFixture
-
 from worker.__main__ import main
 
 READINESS_TIMEOUT_S = 10

@@ -1,8 +1,7 @@
 """Verify the application import used by the container server command."""
 
-from uvicorn.importer import import_from_string
-
 from api.app import app
+from uvicorn.importer import import_from_string
 
 
 def test_uvicorn_import_string_returns_api_app() -> None:
