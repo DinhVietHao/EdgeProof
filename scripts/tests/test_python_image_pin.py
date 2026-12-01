@@ -8,19 +8,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 ESCAPE_DIRECTIVE = re.compile(r"#[ \t]*escape[ \t]*=", re.IGNORECASE)
 LINE_CONTINUATION = re.compile(r"(?<!\\)\\[ \t]*$")
-IMAGE_COMPONENT = r"[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*"
-IMAGE_REFERENCE = (
-    r"(?:(?:[A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\])(?::[0-9]+)?/)?"
-    rf"{IMAGE_COMPONENT}(?:/{IMAGE_COMPONENT})*"
-    r"(?::[A-Za-z0-9_][A-Za-z0-9_.-]*)?"
-    r"(?:@[A-Za-z0-9_+.-]+:[A-Za-z0-9=_-]+)?"
-)
 FROM_IMAGE = re.compile(
     r"(?i:FROM)[ \t]+(?:--platform=[^ \t]+[ \t]+)?"
-    rf"(?P<image>{IMAGE_REFERENCE})(?:[ \t]+(?i:AS)[ \t]+[A-Za-z][A-Za-z0-9_.-]*)?"
+    r"(?P<image>python:(?P<version>[0-9]+\.[0-9]+\.[0-9]+)"
+    r"(?:[-_][A-Za-z0-9_.-]*)?(?:@sha256:[0-9a-fA-F]{64})?)"
+    r"(?:[ \t]+(?i:AS)[ \t]+[A-Za-z][A-Za-z0-9_.-]*)?"
 )
-PYTHON_IMAGE = re.compile(r"(?:(?:docker\.io/)?library/|docker\.io/)?python(?=[:@]|$)")
-PATCH_VERSION = re.compile(r"(\d+\.\d+\.\d+)(?=[-_@]|$)")
 
 
 def _logical_instructions(dockerfile: str) -> Iterator[str]:
@@ -44,25 +37,27 @@ def _logical_instructions(dockerfile: str) -> Iterator[str]:
         yield continued + "\\"
 
 
-def _from_images(dockerfile: str) -> Iterator[str]:
+def _from_images(dockerfile: str) -> Iterator[tuple[str, str]]:
     for instruction in _logical_instructions(dockerfile):
         if instruction.split(maxsplit=1)[0].upper() != "FROM":
             continue
         match = FROM_IMAGE.fullmatch(instruction)
         if match is None:
-            raise AssertionError(f"unsupported FROM syntax: {instruction!r}")
-        yield match["image"]
+            raise AssertionError(
+                f"docker/python.Dockerfile: {instruction!r} must use the canonical "
+                "python:X.Y.Z[suffix][@sha256:<64 hex>] form. "
+                "Update this test if the Dockerfile needs a different base image."
+            )
+        yield match["image"], match["version"]
 
 
 def check_python_images(dockerfile: str, pinned_version: str) -> None:
-    """Raise AssertionError for invalid FROM syntax or an unpinned Python tag."""
-    images = [image for image in _from_images(dockerfile) if PYTHON_IMAGE.match(image)]
+    """Raise AssertionError unless every FROM uses the canonical Python pin."""
+    images = list(_from_images(dockerfile))
     if not images:
         raise AssertionError("docker/python.Dockerfile contains no Python FROM image")
-    for image in images:
-        tag = image.partition("@")[0].partition(":")[2]
-        version = PATCH_VERSION.match(tag)
-        if version is None or version[1] != pinned_version:
+    for image, version in images:
+        if version != pinned_version:
             raise AssertionError(
                 f"docker/python.Dockerfile: FROM {image} must use Python "
                 f"{pinned_version} from .python-version"
@@ -80,11 +75,11 @@ class TestPythonImageParser(unittest.TestCase):
     """Exercise Python FROM parsing with in-memory Dockerfile contents."""
 
     def test_matching_tags_with_flags_and_digest(self) -> None:
-        """Accept matching Python stages and skip unrelated base images."""
+        """Accept matching canonical stages with flags, names, and digests."""
         check_python_images(
-            "FROM --platform=$BUILDPLATFORM python:3.14.10-slim@sha256:abc AS build\n"
-            "FROM scratch AS assets\n"
-            "from docker.io/library/python:3.14.10 AS runner\n",
+            "FROM --platform=$BUILDPLATFORM "
+            f"python:3.14.10-slim@sha256:{'a' * 64} AS build\n"
+            "from python:3.14.10 AS runner\n",
             "3.14.10",
         )
 
@@ -136,9 +131,36 @@ class TestPythonImageParser(unittest.TestCase):
         for instruction in invalid_instructions:
             with (
                 self.subTest(instruction=instruction),
-                self.assertRaisesRegex(AssertionError, "unsupported FROM syntax"),
+                self.assertRaisesRegex(
+                    AssertionError, rf"{re.escape(instruction)}.*canonical python:"
+                ),
             ):
                 check_python_images(f"{instruction}\nFROM python:3.14.10\n", "3.14.10")
+
+    def test_noncanonical_images_fail_with_matching_stage(self) -> None:
+        """Reject every other base reference even when one stage is pinned."""
+        invalid_images = (
+            "index.docker.io/library/python:3.14.10-slim",
+            "docker.io/library/python:3.14.10-slim",
+            "docker.io/python:3.14.10-slim",
+            "library/python:3.14.10-slim",
+            "alpine:3.23",
+            "python",
+            "builder",
+            "python:3.14.10-slim@sha256:abc",
+        )
+        for image in invalid_images:
+            with (
+                self.subTest(image=image),
+                self.assertRaisesRegex(
+                    AssertionError,
+                    rf"FROM {re.escape(image)} AS runner.*canonical python:",
+                ),
+            ):
+                check_python_images(
+                    f"FROM python:3.14.10 AS builder\nFROM {image} AS runner\n",
+                    "3.14.10",
+                )
 
     def test_missing_from_fails(self) -> None:
         """Require a Python FROM instruction and ignore comments."""
