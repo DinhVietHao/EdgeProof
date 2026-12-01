@@ -38,7 +38,7 @@ Makefile     Documentation checks, lint/test/ci, web build, Compose up/down.
 - Users bring their own data/API keys (D-004).
 
 ## Split criteria (when to extract a service)
-Only if a module needs independent scaling beyond worker replicas, a separate deploy cadence, or a separate owner. Record as ADR first.
+Only if a module needs independent scaling beyond worker replicas, a separate deploy cadence, or a separate owner. Record as a D-id first.
 
 ## Decisions log
-Architecture changes → a D-id in the owner's decision log (kept outside this repo), cited in the PR body. ADRs are append-only.
+Architecture changes → a D-id in the owner's decision log (kept outside this repo), cited in the PR body. Decision records are append-only.
