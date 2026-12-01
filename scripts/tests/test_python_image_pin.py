@@ -2,18 +2,61 @@
 
 import re
 import unittest
+from collections.abc import Iterator
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-FROM_IMAGE = re.compile(r"^[ \t]*FROM[ \t]+(?:--platform=\S+[ \t]+)?(\S+)", re.I | re.M)
+ESCAPE_DIRECTIVE = re.compile(r"#[ \t]*escape[ \t]*=", re.IGNORECASE)
+LINE_CONTINUATION = re.compile(r"(?<!\\)\\[ \t]*$")
+IMAGE_COMPONENT = r"[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*"
+IMAGE_REFERENCE = (
+    r"(?:(?:[A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\])(?::[0-9]+)?/)?"
+    rf"{IMAGE_COMPONENT}(?:/{IMAGE_COMPONENT})*"
+    r"(?::[A-Za-z0-9_][A-Za-z0-9_.-]*)?"
+    r"(?:@[A-Za-z0-9_+.-]+:[A-Za-z0-9=_-]+)?"
+)
+FROM_IMAGE = re.compile(
+    r"(?i:FROM)[ \t]+(?:--platform=[^ \t]+[ \t]+)?"
+    rf"(?P<image>{IMAGE_REFERENCE})(?:[ \t]+(?i:AS)[ \t]+[A-Za-z][A-Za-z0-9_.-]*)?"
+)
 PYTHON_IMAGE = re.compile(r"(?:(?:docker\.io/)?library/|docker\.io/)?python(?=[:@]|$)")
 PATCH_VERSION = re.compile(r"(\d+\.\d+\.\d+)(?=[-_@]|$)")
 
 
+def _logical_instructions(dockerfile: str) -> Iterator[str]:
+    continued = ""
+    for line in dockerfile.removeprefix("\ufeff").splitlines():
+        stripped = line.strip()
+        if ESCAPE_DIRECTIVE.match(stripped):
+            raise AssertionError(
+                f"unsupported FROM syntax: escape directive {stripped!r}"
+            )
+        if not stripped or stripped.startswith("#"):
+            continue
+        continuation = LINE_CONTINUATION.search(line)
+        if continuation is not None:
+            continued += line[: continuation.start()]
+            continue
+        yield (continued + line).strip()
+        continued = ""
+    if continued.strip():
+        # Keep a dangling escape visible so an unfinished FROM fails parsing.
+        yield continued + "\\"
+
+
+def _from_images(dockerfile: str) -> Iterator[str]:
+    for instruction in _logical_instructions(dockerfile):
+        if instruction.split(maxsplit=1)[0].upper() != "FROM":
+            continue
+        match = FROM_IMAGE.fullmatch(instruction)
+        if match is None:
+            raise AssertionError(f"unsupported FROM syntax: {instruction!r}")
+        yield match["image"]
+
+
 def check_python_images(dockerfile: str, pinned_version: str) -> None:
-    """Raise AssertionError if any Python FROM image lacks the pinned X.Y.Z tag."""
-    from_images = FROM_IMAGE.findall(dockerfile)
-    images = [image for image in from_images if PYTHON_IMAGE.match(image)]
+    """Raise AssertionError for invalid FROM syntax or an unpinned Python tag."""
+    images = [image for image in _from_images(dockerfile) if PYTHON_IMAGE.match(image)]
     if not images:
         raise AssertionError("docker/python.Dockerfile contains no Python FROM image")
     for image in images:
@@ -55,6 +98,47 @@ class TestPythonImageParser(unittest.TestCase):
                 "FROM python:3.14.11-slim AS runner\n",
                 "3.14.10",
             )
+
+    def test_continued_mismatched_builder_fails_with_matching_runner(self) -> None:
+        """Reject a mismatched builder split across physical lines."""
+        with self.assertRaisesRegex(
+            AssertionError, r"FROM python:3\.14\.11-slim must use Python 3\.14\.10"
+        ):
+            check_python_images(
+                "FROM \\\n"
+                "    python:3.14.11-slim AS builder\n"
+                "FROM python:3.14.10-slim AS runner\n",
+                "3.14.10",
+            )
+
+    def test_continued_matching_stages_pass(self) -> None:
+        """Accept continuations in the image token and around the platform flag."""
+        check_python_images(
+            "FROM --platform=$BUILDPLATFORM \\ \t\n"
+            "    # The builder follows the build platform.\n"
+            "\n"
+            "    python:3.14.10-slim AS builder\n"
+            "FROM python:3.14.\\\n"
+            "10-slim AS runner\n",
+            "3.14.10",
+        )
+
+    def test_escape_directive_fails(self) -> None:
+        """Reject an explicit escape directive even when the Python tag matches."""
+        with self.assertRaisesRegex(
+            AssertionError, "unsupported FROM syntax: escape directive"
+        ):
+            check_python_images("# EsCaPe = `\nFROM python:3.14.10\n", "3.14.10")
+
+    def test_unparseable_from_fails_with_matching_runner(self) -> None:
+        """Reject malformed instructions and unresolved image references."""
+        invalid_instructions = ("FROM", "FROM --platform=linux/amd64", "FROM ${IMAGE}")
+        for instruction in invalid_instructions:
+            with (
+                self.subTest(instruction=instruction),
+                self.assertRaisesRegex(AssertionError, "unsupported FROM syntax"),
+            ):
+                check_python_images(f"{instruction}\nFROM python:3.14.10\n", "3.14.10")
 
     def test_missing_from_fails(self) -> None:
         """Require a Python FROM instruction and ignore comments."""
