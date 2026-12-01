@@ -29,7 +29,7 @@
 - Slicing: 125,206 H1 bars split into 10 slices of N//10 (last takes remainder); indicators recomputed per slice; simulation starts at bar 200.
 
 ## §4 Parity reference values (from trading-copilot code, run 2026-11-30)
-Source: trading-copilot commit unknown, data file names and sha256 unknown — record them in the first engine data-loader task before parity is claimed.
+The trading-copilot source commit and data file sha256 must be recorded in this section before claiming parity against these values. The source commit, data file names and data file sha256 are unknown — Hào.
 Raw, per slice — PF: 0.90 1.11 1.36 0.97 1.00 1.06 0.99 0.82 1.01 1.69 | trades: 219 264 222 200 197 203 164 224 198 143 | mean PF 1.09 | worst maxDD 42.5%.
 HTF-filtered — PF: 1.43 1.37 1.09 1.26 1.64 1.25 1.32 1.09 0.72 2.21 | trades: 61 61 77 51 41 50 45 60 50 47 | mean PF 1.34 | worst maxDD 21.3%.
-Parity tolerance: PF ±0.01, trades exact. Parity mode reproduces trading-copilot quirks (no gap fill, no swap, fixed cost); after parity passes, the production mode enables §1 items 4–5 and gets its own golden.
+Parity tolerance: PF ±0.01, trades exact. Parity mode reproduces trading-copilot quirks (no gap fill, no swap, fixed cost). Production mode must follow §1 items 4–5. Add a production-mode golden only after the parity golden passes.

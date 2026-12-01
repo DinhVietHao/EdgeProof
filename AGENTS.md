@@ -1,6 +1,6 @@
 # AGENTS.md — rules for coding agents (Codex, Claude Code). Keep ≤ 150 lines.
 
-Project: EdgeProof. Read on demand: docs/ARCHITECTURE.md (layout, dependency rules), docs/ENGINE-SPEC.md (engine invariants — MUST read before any engine/ change), docs/PRODUCT.md. Part-level AGENTS.md files (engine/, api/, worker/, web/) hold exact commands once those parts exist.
+Project: EdgeProof. Read on demand: docs/ARCHITECTURE.md (layout, dependency rules), docs/ENGINE-SPEC.md (engine invariants — MUST read before any engine/ change), docs/PRODUCT.md. Part-level AGENTS.md files (engine/, api/, worker/, web/) hold exact commands.
 
 ## Environment
 - Machine-specific facts (OS, shell, paths, tool versions) live in the executor's global AGENTS.md (`~/.codex/AGENTS.md`), not here.
@@ -42,7 +42,7 @@ Tools: Python via `uv` (ruff, mypy --strict, pytest); TS via `pnpm` (eslint, tsc
 - A skipped or mocked test is not coverage of the real thing; say so in the report.
 - Exit code 0 alone is not success; check the output the gate names.
 - No polling loops. One wait ≤ 60 s. Stop and report when the prompt's Budget is reached.
-- Never type metrics into docs/README; regenerate via `scripts/`.
+- Never type metrics into docs or README. A metric in a doc comes from a tracked script under `scripts/`.
 - No new dependency without stating why in the report.
 - Do not commit data files, secrets, `.env`, or model weights.
 - At the end, put `git diff --stat` and the staged file list in the report.
