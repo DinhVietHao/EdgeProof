@@ -27,9 +27,27 @@
 - Per-bar order: pending fills → active (SL check, breakeven, TP1, TP2, max hold) → new signal.
 - HTF filter variant: keep signal only if H4 and D1 SMA10/21 bias (from previous closed group of 4 / 24 H1 bars) both match direction.
 - Slicing: 125,206 H1 bars split into 10 slices of N//10 (last takes remainder); indicators recomputed per slice; simulation starts at bar 200.
+- Parity parameters (parity mode; trading-copilot ee60ee3; D-061):
+  - P1 Starting balance: 1,000 account units per pass.
+  - P2 Lot = balance × risk% / (|entry − SL| × 100), with the balance at market creation or limit fill; floor 0.01; no lot step, rounding or maximum. TP1 closes exactly half the current lot, which may be below 0.01.
+  - P3 SL/TP distances use Wilder ATR14 at the signal (crossover) bar (first TR = high − low; seed = mean of the first 14 TRs); they are fixed at signal time and kept unchanged when a limit fills.
+  - P4 Stretched entry when |close − SMA10| > 1.6×ATR (strict): limit price = (high + low) / 2 of the signal bar, no offset. It can fill at that price on bars i+1 … i+12 inclusive (buy: low ≤ price; sell: high ≥ price); untouched after bar i+12, it expires.
+  - P5 Per bar for an open position: existing SL first (touch closes the whole remaining lot at the SL price); then breakeven (close moved ≥ 1.2×current ATR in favor → SL = entry, first tested on the next bar); then TP1 half-close; then TP2 closes the remainder. TP1 and TP2 may both fill on the bar that set breakeven.
+  - P6 Each slice, and each raw or filtered pass, starts independently: balance 1,000, peak reset, no pending or open orders; P&L compounds within the pass; orders still open at slice end are discarded (no liquidation, not counted).
+- Parity quirks (parity mode only; production follows §1):
+  - Market entries fill at the signal bar's close (bar i) and are first managed on bar i+1.
+  - A breakeven stop set on a bar is not checked on that bar.
+  - Stops fill at the stored level even when a bar opens beyond it; fixed cost (0.30 + 0.15) × 100 × lot on every exit, including partial and breakeven exits; no swap; no commission.
+  - Limit fills are managed on their fill bar (holding age 1); market positions reach age 1 on the next bar; at age 120 the remainder closes at the bar close.
+  - No cap on concurrent pending or open orders; pending fills are sized before same-bar exits update the balance; market entries are sized after them.
+  - SMA200 trend test is strict (close > SMA200); equality counts as against the trend.
+  - HTF groups of 4 / 24 H1 rows are anchored at the first CSV row of the full dataset and continue across slices; an unavailable SMA gives no bias; fast = slow counts as bear.
+  - Timestamps stay CSV strings (dots → hyphens), no timezone; HTF bias joins by exact string.
+  - A pass stops at the next loop check once balance ≤ 0.
+  - Metrics: a trade is a fully closed position; PF sums closed-trade net P&L, excluding values within ±0.01 from both sums while still counting them as trades; maxDD uses realized balance after each bar; mean PF averages unrounded slice PFs with infinite PF counted as 0; worst maxDD = largest slice maxDD.
 
 ## §4 Parity reference values (from trading-copilot code, run 2026-11-30)
-The trading-copilot source commit and data file sha256 must be recorded in this section before claiming parity against these values. The source commit, data file names and data file sha256 are unknown — Hào.
+Source: trading-copilot commit ee60ee3b8fe7d242bba1b906313cc0a9328d08a0, script apps/backend/src/modules/pattern-detector/backtest/pattern-geometry-htf-filter.backtest.ts, run from apps/backend with the lockfile's tsx 4.22.5 on Node v24.22.3; data apps/backend/data/XAU_1h_data.csv (125,206 rows), sha256 32134013556e938925f0cc696794838178d1feb00ead86d26f7e1313e7da121f. Reproduced 2026-12-01: two byte-identical runs; every value below matches (D-061).
 Raw, per slice — PF: 0.90 1.11 1.36 0.97 1.00 1.06 0.99 0.82 1.01 1.69 | trades: 219 264 222 200 197 203 164 224 198 143 | mean PF 1.09 | worst maxDD 42.5%.
 HTF-filtered — PF: 1.43 1.37 1.09 1.26 1.64 1.25 1.32 1.09 0.72 2.21 | trades: 61 61 77 51 41 50 45 60 50 47 | mean PF 1.34 | worst maxDD 21.3%.
 Parity tolerance: PF ±0.01, trades exact. Parity mode reproduces trading-copilot quirks (no gap fill, no swap, fixed cost). Production mode must follow §1 items 4–5. Add a production-mode golden only after the parity golden passes.
