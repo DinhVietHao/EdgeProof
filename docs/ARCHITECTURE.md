@@ -5,11 +5,11 @@ Modular monolith, containerized. One engine, imported — never re-implemented.
 ## Containers (docker compose)
 | Service | Tech | Role |
 |---|---|---|
-| web | Next.js (TS) | UI for Validator, Copilot, Research |
-| api | FastAPI (Python) | HTTP API, auth, validation (Pydantic), enqueues jobs |
-| worker | Python (own entrypoint, same uv workspace as api) | Runs backtests/reports and scheduled paper bots from Redis queue |
-| postgres | PostgreSQL + TimescaleDB | Users, journal, jobs, reports; candles as hypertables |
-| redis | Redis | Job queue, cache |
+| web | Next.js (TS) | Must own the UI for Validator, Copilot and Research. |
+| api | FastAPI (Python) | Must own the HTTP API, auth, request validation (Pydantic) and job enqueueing. |
+| worker | Python (own entrypoint, same uv workspace as api) | Must run backtests, reports and scheduled paper bots, consuming jobs from the Redis queue. |
+| postgres | PostgreSQL + TimescaleDB | Must store users, journal, jobs and reports; candles as TimescaleDB hypertables. |
+| redis | Redis | Must serve as the job queue and cache. |
 
 ## Repo layout
 ```
@@ -18,7 +18,7 @@ api/         FastAPI liveness app: src/api/app.py, tests/, AGENTS.md; depends on
 worker/      Signal-aware worker process: src/worker/, tests/, AGENTS.md; depends on engine.
 web/         Standalone Next.js (TS) app: app/, tests/, AGENTS.md.
 docker/      Shared Python Dockerfile for API and worker runtime images.
-compose.yaml Local postgres, redis, api, worker, web stack with health checks.
+compose.yaml Local postgres, redis, api, worker, web stack. Every service except worker has a health check.
 docs/        PRODUCT, ARCHITECTURE, ENGINE-SPEC, OPERATIONS
 scripts/     Documentation checker (check_docs.py)
 .codex/rules/ Repository command deny and prompt rules
