@@ -26,25 +26,25 @@
 - Risk 2% of balance if with SMA200 trend, else 1%; min lot 0.01; contract 100; cost (0.30 spread + 0.15 slippage) × 100 × lot per exit. Max hold 120 bars, max pending 12 bars.
 - Per-bar order: pending fills → active (SL check, breakeven, TP1, TP2, max hold) → new signal.
 - HTF filter variant: keep signal only if H4 and D1 SMA10/21 bias (from previous closed group of 4 / 24 H1 bars) both match direction.
-- Slicing: 125,206 H1 bars split into 10 slices of N//10 (last takes remainder); indicators recomputed per slice; simulation starts at bar 200.
+- Slicing: 125,206 H1 bars split into 10 slices of N//10 (last takes remainder); signal indicators recomputed per slice (HTF bias groups use the full dataset, see Parity quirks); simulation starts at bar 200.
 - Parity parameters (parity mode; trading-copilot ee60ee3; D-061):
   - P1 Starting balance: 1,000 account units per pass.
   - P2 Lot = balance × risk% / (|entry − SL| × 100), with the balance at market creation or limit fill; floor 0.01; no lot step, rounding or maximum. TP1 closes exactly half the current lot, which may be below 0.01.
   - P3 SL/TP distances use Wilder ATR14 at the signal (crossover) bar (first TR = high − low; seed = mean of the first 14 TRs); they are fixed at signal time and kept unchanged when a limit fills.
-  - P4 Stretched entry when |close − SMA10| > 1.6×ATR (strict): limit price = (high + low) / 2 of the signal bar, no offset. It can fill at that price on bars i+1 … i+12 inclusive (buy: low ≤ price; sell: high ≥ price); untouched after bar i+12, it expires.
+  - P4 Stretched entry when |close − SMA10| > 1.6×ATR (strict): limit price = low + 0.5 × (high − low) of the signal bar (this arithmetic order), no offset. It can fill at that price on bars i+1 … i+12 inclusive (buy: low ≤ price; sell: high ≥ price); untouched after bar i+12, it expires.
   - P5 Per bar for an open position: existing SL first (touch closes the whole remaining lot at the SL price); then breakeven (close moved ≥ 1.2×current ATR in favor → SL = entry, first tested on the next bar); then TP1 half-close; then TP2 closes the remainder. TP1 and TP2 may both fill on the bar that set breakeven.
-  - P6 Each slice, and each raw or filtered pass, starts independently: balance 1,000, peak reset, no pending or open orders; P&L compounds within the pass; orders still open at slice end are discarded (no liquidation, not counted).
+  - P6 Each slice, and each raw or filtered pass, starts independently: balance 1,000, peak reset, no pending or open orders; P&L compounds within the pass; at slice end, pending orders and any remaining open lot are discarded without liquidation and enter neither the trade count nor PF; P&L already realized by TP1 on such a position stays in balance and drawdown.
 - Parity quirks (parity mode only; production follows §1):
   - Market entries fill at the signal bar's close (bar i) and are first managed on bar i+1.
   - A breakeven stop set on a bar is not checked on that bar.
   - Stops fill at the stored level even when a bar opens beyond it; fixed cost (0.30 + 0.15) × 100 × lot on every exit, including partial and breakeven exits; no swap; no commission.
   - Limit fills are managed on their fill bar (holding age 1); market positions reach age 1 on the next bar; at age 120 the remainder closes at the bar close.
   - No cap on concurrent pending or open orders; pending fills are sized before same-bar exits update the balance; market entries are sized after them.
-  - SMA200 trend test is strict (close > SMA200); equality counts as against the trend.
+  - SMA200 master trend is bull only if close > SMA200 (strict); equality, and an unavailable SMA200 (the close is used in its place), count as bear. So at equality a short is with the trend (2%) and a long is against it (1%).
   - HTF groups of 4 / 24 H1 rows are anchored at the first CSV row of the full dataset and continue across slices; an unavailable SMA gives no bias; fast = slow counts as bear.
   - Timestamps stay CSV strings (dots → hyphens), no timezone; HTF bias joins by exact string.
   - A pass stops at the next loop check once balance ≤ 0.
-  - Metrics: a trade is a fully closed position; PF sums closed-trade net P&L, excluding values within ±0.01 from both sums while still counting them as trades; maxDD uses realized balance after each bar; mean PF averages unrounded slice PFs with infinite PF counted as 0; worst maxDD = largest slice maxDD.
+  - Metrics: a trade is a fully closed position; PF = sum of closed-trade net P&L > 0.01 divided by |sum of net P&L < −0.01| (values in [−0.01, 0.01] are excluded from both sums but still counted as trades); if the loss sum is 0, PF = ∞ when the profit sum > 0, else 0; maxDD uses realized balance after each bar; mean PF averages unrounded slice PFs with infinite PF counted as 0; worst maxDD = largest slice maxDD.
 
 ## §4 Parity reference values (from trading-copilot code, run 2026-11-30)
 Source: trading-copilot commit ee60ee3b8fe7d242bba1b906313cc0a9328d08a0, script apps/backend/src/modules/pattern-detector/backtest/pattern-geometry-htf-filter.backtest.ts, run from apps/backend with the lockfile's tsx 4.22.5 on Node v24.22.3; data apps/backend/data/XAU_1h_data.csv (125,206 rows), sha256 32134013556e938925f0cc696794838178d1feb00ead86d26f7e1313e7da121f. Reproduced 2026-12-01: two byte-identical runs; every value below matches (D-061).
