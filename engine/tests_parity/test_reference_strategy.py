@@ -1,155 +1,30 @@
 """Compare order intents and simulator events with the pinned producer traces."""
 
-import json
-import os
-from dataclasses import dataclass, replace
-from hashlib import file_digest
-from pathlib import Path
-from typing import Literal, TypedDict
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
-import numpy as np
 import pytest
-from engine.data import Candles, load_registered
-from engine.indicators import FloatArray, atr
-from engine.sim import OrderIntent, SimConfig, TradeRecord, run
+from engine.sim import OrderIntent, TradeRecord
 from engine.sim.simulator import OpenPosition
-from engine.strategy import ReferenceParams, htf_bias, reference_intents
-from engine.strategy.reference import Bias
 
-type _Row = dict[str, object]
-type _Pass = Literal["raw", "filtered"]
+if TYPE_CHECKING:
+    from engine.tests_parity.conftest import (
+        REFERENCE_PARAMS,
+        SLICE_COUNT,
+        Pass,
+        References,
+        ReplaySlice,
+        Row,
+    )
+    from engine.tests_parity.conftest import candle_datetime as _datetime
+else:
+    from conftest import REFERENCE_PARAMS, SLICE_COUNT
+    from conftest import candle_datetime as _datetime
 
-_SLICE_COUNT = 10
 _TOLERANCE = 1e-9
-_PREFIX = "trading-copilot-ee60ee3"
-_MANIFEST = Path(__file__).with_name("reference") / "manifest.json"
-_PARAMS = ReferenceParams.parity()
 
 
-class _PassSummary(TypedDict):
-    trades: int
-    stopped_at_bar: int | None
-    final_balance: float
-
-
-class _SliceSummary(TypedDict):
-    slice: int
-    start: int
-    end: int
-    start_datetime: str
-    end_datetime: str
-    signals_before: int
-    signals_after: int
-    raw: _PassSummary
-    filtered: _PassSummary
-
-
-@dataclass(frozen=True)
-class _References:
-    candles: Candles
-    signals: list[_Row]
-    trades: list[_Row]
-    summary: list[_SliceSummary]
-
-
-@dataclass(frozen=True)
-class _ReplaySlice:
-    candles: Candles
-    atr: FloatArray
-    htf: tuple[tuple[Bias, Bias], ...]
-    raw: list[OrderIntent]
-    filtered: list[OrderIntent]
-
-
-@pytest.fixture(scope="module")
-def references() -> _References:
-    """Check artifact hashes before parsing the reference traces."""
-    data_dir = os.environ.get("EDGEPROOF_DATA_DIR")
-    assert data_dir, "Set EDGEPROOF_DATA_DIR to the pinned parity data directory"
-    directory = Path(data_dir) / "parity"
-    manifest = json.loads(_MANIFEST.read_text(encoding="utf-8"))
-    for name in (
-        f"{_PREFIX}-signals.jsonl",
-        f"{_PREFIX}-trades.jsonl",
-        f"{_PREFIX}-summary.json",
-    ):
-        artifact = directory / name
-        assert artifact.is_file(), f"Missing pinned reference artifact {artifact}"
-        with artifact.open("rb") as stream:
-            assert (
-                file_digest(stream, "sha256").hexdigest() == manifest["files"][name]
-            ), name
-    candles = load_registered("XAU_1h_data.csv", data_dir)
-    summary = json.loads(
-        (directory / f"{_PREFIX}-summary.json").read_text(encoding="utf-8")
-    )
-    assert candles.source_sha256 == summary["data_sha256"] == manifest["data_sha256"]
-    assert summary["producer_commit"] == manifest["producer_commit"]
-    assert len(summary["slices"]) == _SLICE_COUNT
-    return _References(
-        candles,
-        _read_rows(directory / f"{_PREFIX}-signals.jsonl"),
-        _read_rows(directory / f"{_PREFIX}-trades.jsonl"),
-        summary["slices"],
-    )
-
-
-def _read_rows(path: Path) -> list[_Row]:
-    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
-
-
-def _datetime(candles: Candles, bar: int) -> str:
-    return str(np.datetime_as_string(candles.ts[bar], unit="m")).replace("T", " ")
-
-
-@pytest.fixture(scope="module")
-def replay_slices(references: _References) -> dict[int, _ReplaySlice]:
-    """Anchor HTF globally and reuse each slice's ATR for signals and execution."""
-    full = references.candles
-    params = _PARAMS
-    full_htf = htf_bias(full, params)
-    size = len(full.ts) // _SLICE_COUNT
-    replay = {}
-    for number in range(1, _SLICE_COUNT + 1):
-        start = (number - 1) * size
-        end = len(full.ts) if number == _SLICE_COUNT else number * size
-        expected = references.summary[number - 1]
-        assert (expected["slice"], expected["start"], expected["end"]) == (
-            number,
-            start,
-            end,
-        )
-        assert expected["start_datetime"] == _datetime(full, start)
-        assert expected["end_datetime"] == _datetime(full, end - 1)
-        window = slice(start, end)
-        candles = replace(
-            full,
-            ts=full.ts[window],
-            open=full.open[window],
-            high=full.high[window],
-            low=full.low[window],
-            close=full.close[window],
-            volume=full.volume[window],
-        )
-        volatility = atr(
-            candles.high,
-            candles.low,
-            candles.close,
-            params.atr_period,
-            seed=params.atr_seed,
-        )
-        htf = full_htf[window]
-        replay[number] = _ReplaySlice(
-            candles,
-            volatility,
-            htf,
-            reference_intents(candles, volatility, params),
-            reference_intents(candles, volatility, params, htf),
-        )
-    return replay
-
-
-def _by_bar(rows: list[_Row], key: str) -> dict[int, _Row]:
+def _by_bar(rows: list[Row], key: str) -> dict[int, Row]:
     keyed = {}
     for row in rows:
         bar = row[key]
@@ -160,7 +35,7 @@ def _by_bar(rows: list[_Row], key: str) -> dict[int, _Row]:
     return keyed
 
 
-def _flatten(value: object, path: str = "") -> _Row:
+def _flatten(value: object, path: str = "") -> Row:
     if isinstance(value, dict):
         return {
             name: leaf
@@ -170,7 +45,7 @@ def _flatten(value: object, path: str = "") -> _Row:
             ).items()
         }
     if isinstance(value, list):
-        fields: _Row = {f"{path}.count": len(value)}
+        fields: Row = {f"{path}.count": len(value)}
         for index, child in enumerate(value):
             fields.update(_flatten(child, f"{path}[{index}]"))
         return fields
@@ -188,7 +63,7 @@ class _Comparison:
         if self.first is None:
             self.first = message
 
-    def compare(self, key: str, reference: _Row, python: _Row) -> None:
+    def compare(self, key: str, reference: Row, python: Row) -> None:
         """Count mismatching keys and preserve the first field and worst float diff."""
         expected, actual = _flatten(reference), _flatten(python)
         absent = sorted(expected.keys() ^ actual.keys())
@@ -210,7 +85,7 @@ class _Comparison:
         if first is not None:
             self._mismatch(first)
 
-    def compare_rows(self, reference: dict[int, _Row], python: dict[int, _Row]) -> None:
+    def compare_rows(self, reference: dict[int, Row], python: dict[int, Row]) -> None:
         """Check key membership before comparing each matching pair of rows."""
         for bar in sorted(reference.keys() | python.keys()):
             if bar not in reference:
@@ -221,7 +96,7 @@ class _Comparison:
                 self.compare(f"signal bar {bar}", reference[bar], python[bar])
 
 
-def _signal_row(intent: OrderIntent, replay: _ReplaySlice, kept: set[int]) -> _Row:
+def _signal_row(intent: OrderIntent, replay: ReplaySlice, kept: set[int]) -> Row:
     bar = intent.bar
     h4, d1 = replay.htf[bar]
     return {
@@ -242,9 +117,9 @@ def _signal_row(intent: OrderIntent, replay: _ReplaySlice, kept: set[int]) -> _R
     }
 
 
-@pytest.mark.parametrize("number", range(1, _SLICE_COUNT + 1))
+@pytest.mark.parametrize("number", range(1, SLICE_COUNT + 1))
 def test_level_1_signals(
-    number: int, references: _References, replay_slices: dict[int, _ReplaySlice]
+    number: int, references: References, replay_slices: dict[int, ReplaySlice]
 ) -> None:
     """Match each signal's executable geometry, trend risk and HTF decision."""
     replay = replay_slices[number]
@@ -255,9 +130,9 @@ def test_level_1_signals(
         row = source.copy()
         del row["slice"]
         row["risk_fraction"] = (
-            _PARAMS.with_trend_risk
+            REFERENCE_PARAMS.with_trend_risk
             if row.pop("with_master_trend")
-            else _PARAMS.against_trend_risk
+            else REFERENCE_PARAMS.against_trend_risk
         )
         if row["strategy"] in ("limit_pullback", "limit_retracement"):
             row["strategy"] = "limit"
@@ -284,7 +159,7 @@ def test_level_1_signals(
     assert comparison.first is None, f"slice {number}: {comparison.first}"
 
 
-def _trade_row(position: TradeRecord | OpenPosition) -> _Row:
+def _trade_row(position: TradeRecord | OpenPosition) -> Row:
     intent = position.intent
     if isinstance(position, TradeRecord):
         status = "closed"
@@ -320,18 +195,17 @@ def _trade_row(position: TradeRecord | OpenPosition) -> _Row:
     }
 
 
-@pytest.mark.parametrize("number", range(1, _SLICE_COUNT + 1))
+@pytest.mark.parametrize("number", range(1, SLICE_COUNT + 1))
 @pytest.mark.parametrize("mode", ["raw", "filtered"])
 def test_level_2_trades(
     number: int,
-    mode: _Pass,
-    references: _References,
-    replay_slices: dict[int, _ReplaySlice],
+    mode: Pass,
+    references: References,
+    replay_slices: dict[int, ReplaySlice],
 ) -> None:
     """Match fills and ordered exits, including realized exits on open positions."""
     replay = replay_slices[number]
-    intents = replay.raw if mode == "raw" else replay.filtered
-    result = run(replay.candles, intents, replay.atr, SimConfig.parity())
+    result = replay.results.raw if mode == "raw" else replay.results.filtered
     ref_rows = [
         {field: value for field, value in row.items() if field not in ("slice", "pass")}
         for row in references.trades

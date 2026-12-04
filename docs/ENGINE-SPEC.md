@@ -27,6 +27,7 @@
 - Per-bar order: pending fills → active (SL check, breakeven, TP1, TP2, max hold) → new signal.
 - HTF filter variant: keep signal only if H4 and D1 SMA10/21 bias (from previous closed group of 4 / 24 H1 bars) both match direction.
 - Slicing: 125,206 H1 bars split into 10 slices of N//10 (last takes remainder); signal indicators recomputed per slice (HTF bias groups use the full dataset, see Parity quirks); simulation starts at bar 200.
+  A slice shorter than 250 rows is an error (trading-copilot skipped such windows; the parity dataset has none; D-072).
 - Parity parameters (parity mode; trading-copilot ee60ee3; D-061):
   - P1 Starting balance: 1,000 account units per pass.
   - P2 Lot = balance × risk% / (|entry − SL| × 100), with the balance at market creation or limit fill; floor 0.01; no lot step, rounding or maximum. TP1 closes exactly half the current lot, which may be below 0.01.
@@ -50,7 +51,7 @@
 Source: trading-copilot commit ee60ee3b8fe7d242bba1b906313cc0a9328d08a0, script apps/backend/src/modules/pattern-detector/backtest/pattern-geometry-htf-filter.backtest.ts, run from apps/backend with the lockfile's tsx 4.22.5 on Node v24.22.3; data apps/backend/data/XAU_1h_data.csv (125,206 rows), sha256 32134013556e938925f0cc696794838178d1feb00ead86d26f7e1313e7da121f. Reproduced 2026-12-01: two byte-identical runs; every value below matches (D-061).
 Raw, per slice — PF: 0.90 1.11 1.36 0.97 1.00 1.06 0.99 0.82 1.01 1.69 | trades: 219 264 222 200 197 203 164 224 198 143 | mean PF 1.09 | worst maxDD 42.5%.
 HTF-filtered — PF: 1.43 1.37 1.09 1.26 1.64 1.25 1.32 1.09 0.72 2.21 | trades: 61 61 77 51 41 50 45 60 50 47 | mean PF 1.34 | worst maxDD 21.3%.
-Parity tolerance: PF ±0.01, trades exact. Parity mode reproduces trading-copilot quirks (no gap fill, no swap, fixed cost). Production mode must follow §1 items 4–5. Add a production-mode golden only after the parity golden passes.
+Parity tolerance: PF and mean PF ±0.01, trades exact, worst maxDD ±0.05 percentage points (D-072). Parity mode reproduces trading-copilot quirks (no gap fill, no swap, fixed cost). Production mode must follow §1 items 4–5. Add a production-mode golden only after the parity golden passes.
 
 ## §5 Data and indicators
 - Candles: ts as minute-resolution datetime without timezone; open, high, low, close, volume as float64; metadata volume_kind (tick | real | unknown), timezone (caller-supplied name, or unknown) and source sha256. Every Candles instance holds equal-length, read-only arrays (D-064).
@@ -136,3 +137,19 @@ an early stop. It also holds final balance, counters, configuration, and one
 `ExitFill` values and any swap. Exit reasons are `sl`, `breakeven_sl`, `tp1`,
 `tp2`, `max_hold`, and `end_of_data`. The R-multiple is net P&L divided by initial
 price risk × contract size × initial lots.
+
+## §7 Slicing and metrics
+
+`engine.slicing` returns one-based slice numbers with end-exclusive row bounds
+and applies those bounds to all candle columns. `engine.passes` runs the raw
+and HTF-filtered reference simulations independently for each slice. Both
+passes use the same slice-local ATR and retain HTF alignment to the first row
+of the full dataset.
+
+`engine.metrics` summarizes closed trades and the realized balance after each
+simulated bar. `MetricsConfig.parity()` selects the PF band and mean PF policy
+from §3. PF sums trade P&L left to right in close order, and mean PF sums
+unrounded PFs left to right in slice order. MaxDD seeds its peak with the
+starting balance and skips NaN bars. Drawdown input must be finite or NaN (NaN
+bars are skipped); an infinite balance or a start balance that is not finite and
+positive raises ValueError (D-072). Worst maxDD is the largest slice maxDD.
