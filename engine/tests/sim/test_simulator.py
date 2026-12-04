@@ -1,0 +1,378 @@
+"""Exercise bar-event policies with independently calculated rational expectations."""
+
+from dataclasses import replace
+from fractions import Fraction
+from typing import Literal
+
+import numpy as np
+import pytest
+from engine.data import Candles
+from engine.sim import (
+    CostModel,
+    ExitFill,
+    LotRules,
+    OrderIntent,
+    SimConfig,
+    SimResult,
+    run,
+)
+
+type OHLC = tuple[float, float, float, float]
+
+FLAT: OHLC = (100, 101, 99, 100)
+TARGETS: OHLC = (100, 124, 99, 109)
+
+
+def _run(
+    bars: list[OHLC],
+    config: SimConfig,
+    intents: list[OrderIntent],
+    atr: list[float] | None = None,
+) -> SimResult:
+    open_, high, low, close = np.asarray(bars, dtype=np.float64).reshape(-1, 4).T
+    timestamps = np.arange(len(bars)).astype("datetime64[m]")
+    candles = Candles(
+        timestamps,
+        open_,
+        high,
+        low,
+        close,
+        np.ones(len(bars)),
+        "unknown",
+        None,
+        "synthetic",
+    )
+    volatility = (
+        np.full(len(bars), np.nan) if atr is None else np.array(atr, dtype=np.float64)
+    )
+    return run(candles, intents, volatility, config)
+
+
+@pytest.fixture
+def config() -> SimConfig:
+    return replace(SimConfig.parity(), start_bar=0)
+
+
+def _market(bar: int = 0) -> OrderIntent:
+    return OrderIntent(bar, "long", "market", None, 90, 110, 120, 0.02)
+
+
+def _limit(bar: int = 0) -> OrderIntent:
+    return replace(_market(bar), kind="limit", limit_price=98, stop_loss=88)
+
+
+def _money(fill: ExitFill, gross: Fraction, cost: Fraction) -> None:
+    assert fill.gross_pnl == pytest.approx(float(gross))
+    assert fill.cost == pytest.approx(float(cost))
+    assert fill.net_pnl == pytest.approx(float(gross - cost))
+
+
+def test_limit_acts_only_from_next_bar(config: SimConfig) -> None:
+    touch: OHLC = (100, 101, 97, 100)
+    result = _run([touch, touch], config, [_limit()])
+    (position,) = result.open_at_end
+    assert position.fill_bar == 1
+    assert position.entry_price == 98
+    assert position.initial_lot == pytest.approx(float(Fraction(20, 10 * 100)))
+
+
+def test_limit_can_fill_on_final_pending_bar(config: SimConfig) -> None:
+    bars = [FLAT] * 12 + [(95, 101, 94, 100)]
+    result = _run(bars, config, [_limit()])
+    (position,) = result.open_at_end
+    assert position.fill_bar == 12
+    assert position.entry_price == 98
+    assert result.expired_orders == 0
+
+
+def test_limit_expires_after_final_pending_touch_check(config: SimConfig) -> None:
+    result = _run([FLAT] * 13 + [(95, 101, 94, 100)], config, [_limit()])
+    assert result.expired_orders == 1
+    assert not result.open_at_end
+    assert not result.trades
+
+
+def test_sl_wins_when_both_targets_are_touched(config: SimConfig) -> None:
+    result = _run([FLAT, (100, 121, 89, 110)], config, [_market()])
+    (fill,) = result.trades[0].exits
+    assert fill.reason == "sl"
+    _money(fill, Fraction(-20), Fraction(9, 10))
+
+
+@pytest.mark.parametrize(("kind", "price"), [("at_level", 90), ("at_open", 85)])
+def test_stop_gap_fill_policy(
+    config: SimConfig, kind: Literal["at_level", "at_open"], price: int
+) -> None:
+    result = _run(
+        [FLAT, (85, 121, 84, 110)], replace(config, gap_fill=kind), [_market()]
+    )
+    (fill,) = result.trades[0].exits
+    assert (fill.bar, fill.price, fill.reason) == (1, price, "sl")
+    _money(fill, (Fraction(price) - 100) * 2, Fraction(9, 10))
+
+
+@pytest.mark.parametrize(
+    ("kind", "bar", "entry"), [("signal_close", 0, 100), ("next_open", 1, 105)]
+)
+def test_market_fill_policy(
+    config: SimConfig, kind: Literal["signal_close", "next_open"], bar: int, entry: int
+) -> None:
+    result = _run(
+        [FLAT, (105, 108, 99, 104)], replace(config, market_fill=kind), [_market()]
+    )
+    (position,) = result.open_at_end
+    assert (position.fill_bar, position.entry_price) == (bar, entry)
+    assert position.initial_lot == pytest.approx(
+        float(Fraction(20, (entry - 90) * 100))
+    )
+
+
+def test_final_bar_next_open_order_is_expired(config: SimConfig) -> None:
+    result = _run([FLAT], replace(config, market_fill="next_open"), [_market()])
+    assert (result.expired_orders, result.open_at_end) == (1, ())
+
+
+def test_partial_exits_aggregate_once_with_cost_and_r_multiple(
+    config: SimConfig,
+) -> None:
+    result = _run([FLAT, (123, 124, 99, 123)], config, [_market()])
+    (trade,) = result.trades
+    tp1, tp2 = trade.exits
+    assert [(fill.reason, fill.price) for fill in trade.exits] == [
+        ("tp1", 110),
+        ("tp2", 120),
+    ]
+    cost = Fraction(45, 100)
+    _money(tp1, Fraction(10), cost)
+    _money(tp2, Fraction(20), cost)
+    net = Fraction(30) - 2 * cost
+    assert trade.net_pnl == pytest.approx(float(net))
+    assert trade.risk_money == float(Fraction(20))
+    assert trade.r_multiple == pytest.approx(float(net / 20))
+    assert result.final_balance == pytest.approx(float(1000 + net))
+
+
+@pytest.mark.parametrize("policy", ["allow", "skip"])
+def test_partial_below_minimum_policy(
+    config: SimConfig, policy: Literal["allow", "skip"]
+) -> None:
+    rules = LotRules(0.01, 0.01, None, policy)
+    intent = replace(_market(), risk_fraction=0.001)
+    result = _run([FLAT, TARGETS], replace(config, lots=rules), [intent])
+    (trade,) = result.trades
+    expected = [("tp1", Fraction(1, 200)), ("tp2", Fraction(1, 200))]
+    if policy == "skip":
+        expected = [("tp2", Fraction(1, 100))]
+    assert [(fill.reason, fill.lot) for fill in trade.exits] == [
+        (reason, float(lot)) for reason, lot in expected
+    ]
+
+
+@pytest.mark.parametrize(("cap", "initial"), [(None, "0.31"), (0.30, "0.30")])
+def test_lot_step_cap_and_stepped_partial(
+    config: SimConfig, cap: float | None, initial: str
+) -> None:
+    rules = LotRules(0.01, 0.01, cap, "skip")
+    result = _run(
+        [FLAT, TARGETS],
+        replace(config, lots=rules),
+        [replace(_market(), risk_fraction=0.319)],
+    )
+    (trade,) = result.trades
+    assert trade.initial_lot == float(Fraction(initial))
+    assert [fill.lot for fill in trade.exits] == pytest.approx(
+        [float(Fraction(15, 100)), float(Fraction(initial) - Fraction(15, 100))]
+    )
+
+
+def test_max_open_counts_pending_and_preserves_same_bar_order(
+    config: SimConfig,
+) -> None:
+    result = _run(
+        [FLAT, (100, 101, 97, 100), FLAT],
+        replace(config, max_open=1),
+        [_limit(), _market(), _market(2)],
+    )
+    assert result.skipped_by_max_open == 2
+    (position,) = result.open_at_end
+    assert position.intent == _limit()
+
+
+def test_pending_sizes_before_same_bar_exit_and_signal_sizes_after(
+    config: SimConfig,
+) -> None:
+    result = _run(
+        [FLAT, (100, 124, 97, 109)], config, [_market(), _limit(), _market(1)]
+    )
+    first, limit = result.trades
+    (market,) = result.open_at_end
+    assert limit.initial_lot == pytest.approx(float(Fraction(20, 1000)))
+    balance = Fraction(1000) + Fraction(291, 10) + Fraction(331, 10)
+    assert market.initial_lot == pytest.approx(float(balance / 50 / 1900))
+    assert first.intent == _market()
+
+
+def test_discard_retains_realized_partial_in_balance(config: SimConfig) -> None:
+    result = _run([FLAT, (100, 112, 99, 109)], config, [_market()])
+    assert result.trades == ()
+    (position,) = result.open_at_end
+    (fill,) = position.exits
+    assert fill.reason == "tp1"
+    assert position.remaining_lot == float(Fraction(1, 100))
+    assert result.final_balance == pytest.approx(
+        float(Fraction(1000 + 10) - Fraction(45, 100))
+    )
+
+
+def test_end_of_data_closes_remainder_with_cost(config: SimConfig) -> None:
+    result = _run(
+        [FLAT, (100, 112, 99, 109)],
+        replace(config, end_of_data="close_at_last_close"),
+        [_market(), _limit()],
+    )
+    assert result.open_at_end == ()
+    (trade,) = result.trades
+    partial, terminal = trade.exits
+    assert (partial.reason, terminal.reason, terminal.bar) == ("tp1", "end_of_data", 1)
+    _money(terminal, Fraction(9), Fraction(45, 100))
+    assert result.balance[1] == pytest.approx(float(Fraction(1019) - Fraction(9, 10)))
+
+
+def test_breakeven_stop_first_applies_next_bar_with_cost(config: SimConfig) -> None:
+    result = _run([FLAT, (99, 109, 98, 106), FLAT], config, [_market()], [5, 5, 5])
+    (fill,) = result.trades[0].exits
+    assert (fill.bar, fill.reason, fill.price) == (2, "breakeven_sl", 100)
+    _money(fill, Fraction(0), Fraction(9, 10))
+
+
+def test_targets_remain_eligible_on_bar_after_breakeven(config: SimConfig) -> None:
+    result = _run(
+        [FLAT, (99, 109, 98, 106), (102, 124, 101, 110)], config, [_market()], [5, 5, 5]
+    )
+    (trade,) = result.trades
+    assert [(fill.bar, fill.reason) for fill in trade.exits] == [(2, "tp1"), (2, "tp2")]
+
+
+def test_targets_remain_eligible_on_same_bar_as_breakeven(config: SimConfig) -> None:
+    result = _run([FLAT, TARGETS], config, [_market()], [5, 5])
+    (trade,) = result.trades
+    assert [(fill.bar, fill.reason) for fill in trade.exits] == [(1, "tp1"), (1, "tp2")]
+
+
+def test_hold_age_starts_on_limit_fill_bar_and_after_signal_close(
+    config: SimConfig,
+) -> None:
+    bars = [FLAT, (100, 101, 97, 100)]
+    result = _run(bars, replace(config, max_hold_bars=1), [_limit(), _market(1)])
+    (trade,) = result.trades
+    (position,) = result.open_at_end
+    assert (trade.fill_bar, trade.exits[0].bar, trade.exits[0].reason) == (
+        1,
+        1,
+        "max_hold",
+    )
+    assert position.intent == _market(1)
+    result = _run(bars + [FLAT], replace(config, max_hold_bars=1), [_market(1)])
+    (fill,) = result.trades[0].exits
+    assert (fill.bar, fill.reason) == (2, "max_hold")
+
+
+def test_spread_by_exit_bar_commission_and_swap_on_remaining_lot(
+    config: SimConfig,
+) -> None:
+    costs = CostModel(np.array([0.0, 0.2, 0.5]), 0.1, 10, -4, 6, np.ones(3, dtype=bool))
+    result = _run(
+        [FLAT, (100, 112, 99, 109), TARGETS], replace(config, costs=costs), [_market()]
+    )
+    (trade,) = result.trades
+    partial, terminal = trade.exits
+    _money(partial, Fraction(10), Fraction(40, 100))
+    _money(terminal, Fraction(20), Fraction(70, 100))
+    swap = -4 * (Fraction(2, 100) + Fraction(1, 100))
+    assert trade.swap_total == pytest.approx(float(swap))
+    assert result.final_balance == pytest.approx(
+        float(1030 - Fraction(110, 100) + swap)
+    )
+    assert not result.cost_free
+
+
+def test_short_limit_targets_and_signed_swap(config: SimConfig) -> None:
+    costs = CostModel(0, 0, 0, -4, 6, np.array([False, True, False]))
+    intent = OrderIntent(0, "short", "limit", 102, 112, 92, 82, 0.02)
+    result = _run(
+        [FLAT, (100, 103, 91, 94), (80, 101, 79, 90)],
+        replace(config, costs=costs),
+        [intent],
+    )
+    (trade,) = result.trades
+    assert (trade.fill_bar, trade.entry_price) == (1, 102)
+    assert [fill.price for fill in trade.exits] == [92, 82]
+    assert trade.swap_total == pytest.approx(float(Fraction(6, 100)))
+    assert trade.net_pnl == pytest.approx(float(Fraction(3006, 100)))
+
+
+def test_balance_stop_leaves_unsimulated_bars_nan(config: SimConfig) -> None:
+    intent = replace(_market(1), risk_fraction=1)
+    result = _run(
+        [FLAT, FLAT, (89, 101, 89, 100), TARGETS],
+        replace(config, start_bar=1),
+        [_market(), intent, _market(3)],
+    )
+    assert result.stopped_at_bar == 3
+    assert result.ignored_intents == 1
+    assert result.final_balance == pytest.approx(float(Fraction(-45)))
+    np.testing.assert_allclose(result.balance, [np.nan, 1000, -45, np.nan])
+
+
+def test_config_rejects_nonpositive_values(config: SimConfig) -> None:
+    with pytest.raises(ValueError, match="start_balance"):
+        replace(config, start_balance=0)
+    with pytest.raises(ValueError, match="contract_size"):
+        replace(config, contract_size=0)
+    with pytest.raises(ValueError, match="max_hold_bars"):
+        replace(config, max_hold_bars=0)
+    with pytest.raises(ValueError, match="max_pending_bars"):
+        replace(config, max_pending_bars=0)
+    with pytest.raises(ValueError, match="max_open"):
+        replace(config, max_open=0)
+
+
+def test_cost_validation_rejects_negative_magnitude_and_inconsistent_arrays() -> None:
+    with pytest.raises(ValueError, match="slippage"):
+        CostModel(0, -1, 0, 0, 0, None)
+    with pytest.raises(ValueError, match="lengths"):
+        CostModel(np.zeros(2), 0, 0, 0, 0, np.ones(1, dtype=bool))
+
+
+def test_runner_rejects_arrays_not_matching_candle_length(config: SimConfig) -> None:
+    with pytest.raises(ValueError, match="atr shape"):
+        _run([FLAT], config, [], [1, 2])
+    costs = replace(config.costs, rollover=np.ones(2, dtype=bool))
+    with pytest.raises(ValueError, match="rollover shape"):
+        _run([FLAT], replace(config, costs=costs), [])
+
+
+def test_runner_rejects_unsorted_or_out_of_range_intents(config: SimConfig) -> None:
+    with pytest.raises(ValueError, match="follows later bar"):
+        _run([FLAT, FLAT], config, [_market(1), _market()])
+    with pytest.raises(ValueError, match="outside"):
+        _run([FLAT], config, [_market(1)])
+
+
+def test_order_intent_requires_limit_price_exactly_for_limits() -> None:
+    with pytest.raises(ValueError, match="limit_price"):
+        replace(_market(), limit_price=98)
+    with pytest.raises(ValueError, match="limit_price"):
+        replace(_limit(), limit_price=None)
+
+
+def test_runs_compare_equal_with_nan_balances_and_distinct_cost_arrays(
+    config: SimConfig,
+) -> None:
+    bars = [FLAT, FLAT, TARGETS]
+    first_costs = CostModel(np.zeros(3), 0, 0, 0, 0, np.zeros(3, dtype=bool))
+    second_costs = CostModel(np.zeros(3), 0, 0, 0, 0, np.zeros(3, dtype=bool))
+    first = _run(bars, replace(config, start_bar=1, costs=first_costs), [_market(1)])
+    second = _run(bars, replace(config, start_bar=1, costs=second_costs), [_market(1)])
+    assert first == second
+    assert first.cost_free

@@ -59,3 +59,66 @@ Parity tolerance: PF ±0.01, trades exact. Parity mode reproduces trading-copilo
 - Parity dataset `XAU_1h_data.csv`: volume_kind tick, inferred (spot gold trades OTC; trading-copilot notes describe OANDA tick volume); source feed unknown — Hào. Timezone unknown — Hào.
 - Indicators (production): SMA; WMA with weights 1…n oldest to newest; EMA seeded with the SMA of the first n values, α = 2/(n+1); RSI with Wilder smoothing seeded with the mean of the first n changes (avg loss 0 → 100; no gain and no loss → 50); ATR with Wilder smoothing, TR[0] = high − low, seeded with the mean of TR[1..n], first value at index n. Warm-up values are NaN. SMA, WMA, EMA and RSI allow leading NaN input and reject NaN after the first valid value; true range and ATR reject any NaN. ATR needs more than n bars; with n or fewer, both seeds return all NaN. Wilder seeds (RSI, ATR) are summed left to right.
 - Parity ATR: seed = mean of TR[0..n−1], first value at index n−1 when there are more than n bars (§3 Reference strategy, P3). Indicator parity check against trading-copilot formulas: max abs diff ≤ 1e-9 and identical decision signs.
+
+## §6 Simulator
+
+`engine.sim.run(candles, intents, atr, config)` accepts `OrderIntent` values
+sorted by candle index, retaining input order within a bar. It ignores and counts
+intents before `start_bar` and rejects out-of-range indices. Entry sides and
+kinds use `Direction` and `EntryKind`. `SimConfig` contains `CostModel` and
+`LotRules`. ATR and per-bar spread and rollover arrays match candle length.
+`BoolArray` is the rollover mask type.
+
+| Field | `SimConfig.parity()` | Production |
+| --- | --- | --- |
+| `start_balance` | 1000 | Explicit positive account balance |
+| `contract_size` | 100 | Explicit positive units per lot |
+| `start_bar` | 200 | Explicit first simulated bar index |
+| `max_hold_bars` | 120 | Explicit positive holding period |
+| `max_pending_bars` | 12 | Explicit positive pending period |
+| `breakeven_atr_multiple` | 1.2 | Explicit nonnegative threshold |
+| `market_fill` | `signal_close` | `next_open` |
+| `gap_fill` | `at_level` | `at_open` |
+| `costs` | Spread 0.30, slippage 0.15, zero commission and swap, no rollover mask | Explicit spread (scalar or per bar), slippage, commission, signed swap rates, and optional rollover mask |
+| `lots` | Minimum 0.01, no step or cap, `allow` for partials | Explicit minimum, optional step and cap, and `allow` or `skip` for partials |
+| `max_open` | `None` | Optional combined cap on open positions and pending orders |
+| `end_of_data` | `discard` | Explicit `discard` or `close_at_last_close` |
+
+1. Stop before processing a bar if balance is nonpositive.
+2. Fill pending orders in creation order. Markets fill at the next open and
+   limits at their fixed price on a touch. The limit's final eligible bar is
+   the signal bar plus `max_pending_bars`. Check the touch before expiring it.
+   Size at fill as balance × risk fraction / (absolute entry-to-stop
+   distance × contract size). Floor to the configured step, cap at the
+   maximum, then raise to the minimum when those rules apply.
+3. Manage open positions in position creation order. Pending fills start at
+   age one. Check the existing SL first, then set breakeven if the favorable
+   close move reaches the configured multiple of current ATR. NaN ATR
+   prevents a breakeven adjustment. Test the adjusted stop from the next
+   bar. At TP1 close exactly half under `allow`. Under `skip`, floor half to
+   the configured step if present and retain the whole lot if that half is
+   below the minimum. Check TP2 next, then close at the bar close when holding
+   age reaches the maximum. Increment the age of survivors. TP1 and TP2
+   always fill at their specified levels, including when the bar opens at
+   a more favorable price.
+4. Apply rollover swap to survivors and process new intents. Count intents
+   rejected by the open-plus-pending cap. Signal-close entries are sized at
+   that close, first managed at age one on the next bar, and accrue swap if
+   their entry bar is a rollover. A next-open market intent on the last bar
+   counts as expired.
+
+Every exit, including partials, immediately updates balance by gross P&L less
+`(spread_at_exit + slippage) × contract_size × closed_lot +
+commission_per_lot × closed_lot`. Each marked rollover adds signed swap for
+the side × remaining lots to balance and the position's P&L. `cost_free` is
+true when all monetary cost components are zero.
+
+At the end, drop pending orders. `discard` returns remaining positions as
+`OpenPosition` snapshots and keeps realized P&L in balance.
+`close_at_last_close` closes remaining lots at the last simulated close with
+the usual exit cost. `SimResult` holds the realized balance after each
+simulated bar, with NaN for bars before the start or left unsimulated by
+an early stop. It also holds final balance, counters, configuration, and one
+`TradeRecord` per fully closed position. Each record aggregates its
+`ExitFill` values and any swap. Its R-multiple is net P&L divided by initial
+price risk × contract size × initial lots.
