@@ -1,14 +1,15 @@
 """Evaluate strategy expectancy with doubled execution costs."""
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
+from typing import cast
 
 import numpy as np
 
 from engine.data import Candles
 from engine.indicators import FloatArray
 from engine.metrics import StatsConfig, TradeStats, trade_stats
-from engine.sim import CostModel, OrderIntent, SimConfig, run
+from engine.sim import CostModel, Intent, SimConfig, TradeRecord, run
 
 _COST_FACTOR = 2.0
 
@@ -59,7 +60,7 @@ def _has_increasable_cost(costs: CostModel) -> bool:
 
 
 def cost_stress(
-    candles: Candles, intents: Sequence[OrderIntent], atr: FloatArray, config: SimConfig
+    candles: Candles, intents: Sequence[Intent], atr: FloatArray, config: SimConfig
 ) -> CostStressResult:
     """Run sorted intents at base and doubled costs.
 
@@ -75,8 +76,12 @@ def cost_stress(
     base_run = run(candles, intents, atr, config)
     stressed_run = run(candles, intents, atr, stressed_config)
     stats_config = StatsConfig.default()
-    base = trade_stats(base_run.trades, stats_config)
-    stressed = trade_stats(stressed_run.trades, stats_config)
+    # The metrics function only reads realized outcomes, regardless of intent type.
+    summarize = cast(
+        Callable[[Sequence[TradeRecord[Intent]], StatsConfig], TradeStats], trade_stats
+    )
+    base = summarize(base_run.trades, stats_config)
+    stressed = summarize(stressed_run.trades, stats_config)
     return CostStressResult(
         base=base,
         stressed=stressed,

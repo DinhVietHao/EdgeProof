@@ -5,11 +5,20 @@ from engine.sim.config import (
     CostModel,
     Direction,
     EntryKind,
+    Intent,
     LotRules,
     OrderIntent,
     SimConfig,
+    StopIntent,
 )
-from engine.sim.simulator import ExitFill, OpenPosition, SimResult, TradeRecord, run
+from engine.sim.simulator import (
+    ExitFill,
+    OpenPosition,
+    OrderEvent,
+    SimResult,
+    TradeRecord,
+    run,
+)
 
 __all__ = [
     "BoolArray",
@@ -17,11 +26,14 @@ __all__ = [
     "Direction",
     "EntryKind",
     "ExitFill",
+    "Intent",
     "LotRules",
     "OpenPosition",
+    "OrderEvent",
     "OrderIntent",
     "SimConfig",
     "SimResult",
+    "StopIntent",
     "TradeRecord",
     "run",
 ]
