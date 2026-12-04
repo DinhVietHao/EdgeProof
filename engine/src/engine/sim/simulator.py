@@ -3,6 +3,7 @@
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from fractions import Fraction
+from math import floor
 from typing import Literal
 
 import numpy as np
@@ -14,6 +15,8 @@ from engine.sim.config import LotRules, OrderIntent, SimConfig
 type _ExitReason = Literal[
     "sl", "breakeven_sl", "tp1", "tp2", "max_hold", "end_of_data"
 ]
+
+_LOT_STEP_TOLERANCE = 1e-9
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,6 +76,7 @@ class SimResult:
     skipped_by_max_open: int
     cost_free: bool
     config: SimConfig
+    rejected_at_fill: int = 0
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, SimResult):
@@ -86,6 +90,7 @@ class SimResult:
             and self.expired_orders == other.expired_orders
             and self.ignored_intents == other.ignored_intents
             and self.skipped_by_max_open == other.skipped_by_max_open
+            and self.rejected_at_fill == other.rejected_at_fill
             and self.cost_free == other.cost_free
             and self.config == other.config
         )
@@ -147,11 +152,9 @@ class _Bar:
 def _floor_to_step(lot: float, step: float | None) -> float:
     if step is None:
         return lot
-    # Decimal lot increments should retain an exact multiple such as 0.3 / 0.1.
-    decimal_step = Fraction(str(step))
-    return (
-        float((Fraction(str(lot)) // decimal_step) * decimal_step) if lot > 0 else 0.0
-    )
+    # Sizing arithmetic can land just below an intended decimal step boundary.
+    steps = floor(lot / step + _LOT_STEP_TOLERANCE)
+    return float(steps * Fraction(str(step)))
 
 
 def _partial_lot(remaining: float, rules: LotRules) -> float:
@@ -171,13 +174,16 @@ class _Simulation:
         self.trades: list[TradeRecord] = []
         self.expired = 0
         self.skipped = 0
+        self.rejected_at_fill = 0
 
     def _fill(self, intent: OrderIntent, bar: _Bar, entry: float) -> None:
-        risk_per_lot = abs(entry - intent.stop_loss) * self.config.contract_size
-        if risk_per_lot == 0:
-            raise ValueError(
-                f"entry {entry!r} equals stop_loss on fill bar {bar.index}"
-            )
+        stop_distance = entry - intent.stop_loss
+        if intent.direction == "short":
+            stop_distance = -stop_distance
+        risk_per_lot = stop_distance * self.config.contract_size
+        if not risk_per_lot > 0:
+            self.rejected_at_fill += 1
+            return
         rules = self.config.lots
         lot = _floor_to_step(
             self.balance * intent.risk_fraction / risk_per_lot, rules.lot_step
@@ -309,11 +315,11 @@ class _Simulation:
                 survivors.append(position)
         self.open = survivors
 
-    def apply_swap(self, bar: int, positions: Sequence[_Position]) -> None:
+    def apply_swap(self, bar: int) -> None:
         costs = self.config.costs
         if costs.rollover is None or not costs.rollover[bar]:
             return
-        for position in positions:
+        for position in self.open:
             rate = (
                 costs.swap_long_per_lot
                 if position.sign > 0
@@ -360,7 +366,7 @@ def run(
     """Simulate sorted intents over OHLC candles and same-length ATR in price units.
 
     Return the realized balance by bar, trades, open positions and counters.
-    Raise ValueError for incompatible lengths, invalid intent indices or zero fill risk.
+    Raise ValueError for incompatible lengths or invalid intent indices.
     """
     length = len(candles.ts)
     ignored = _validate_inputs(length, intents, atr, config)
@@ -384,12 +390,10 @@ def run(
         )
         simulation.fill_pending(bar)
         simulation.manage_open(bar)
-        existing = len(simulation.open)
-        simulation.apply_swap(index, simulation.open)
+        simulation.apply_swap(index)
         while next_intent < len(intents) and intents[next_intent].bar == index:
             simulation.submit(intents[next_intent], bar, length - 1)
             next_intent += 1
-        simulation.apply_swap(index, simulation.open[existing:])
         balance[index] = simulation.balance
         last_simulated = bar
     if last_simulated is not None:
@@ -406,4 +410,5 @@ def run(
         simulation.skipped,
         config.costs.cost_free,
         config,
+        rejected_at_fill=simulation.rejected_at_fill,
     )

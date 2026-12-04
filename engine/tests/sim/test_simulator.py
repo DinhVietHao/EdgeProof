@@ -132,6 +132,83 @@ def test_final_bar_next_open_order_is_expired(config: SimConfig) -> None:
     assert (result.expired_orders, result.open_at_end) == (1, ())
 
 
+@pytest.mark.parametrize("direction", ["long", "short"])
+def test_next_open_at_stop_is_rejected_and_later_intent_trades(
+    config: SimConfig, direction: Literal["long", "short"]
+) -> None:
+    invalid = replace(_market(), direction=direction, stop_loss=100)
+    later = _market(1)
+    result = _run(
+        [FLAT, FLAT, TARGETS],
+        replace(config, market_fill="next_open"),
+        [invalid, later],
+    )
+    assert result.rejected_at_fill == 1
+    assert result.expired_orders == 0
+    assert result.open_at_end == ()
+    np.testing.assert_array_equal(result.balance[:2], [1000, 1000])
+    (trade,) = result.trades
+    assert (trade.intent, trade.fill_bar) == (later, 2)
+
+
+@pytest.mark.parametrize(("direction", "stop"), [("long", 101), ("short", 99)])
+def test_next_open_through_stop_is_rejected(
+    config: SimConfig, direction: Literal["long", "short"], stop: float
+) -> None:
+    intent = replace(_market(), direction=direction, stop_loss=stop)
+    result = _run([FLAT, FLAT], replace(config, market_fill="next_open"), [intent])
+    assert result.rejected_at_fill == 1
+    assert result.trades == ()
+    assert result.open_at_end == ()
+    np.testing.assert_array_equal(result.balance, [1000, 1000])
+
+
+@pytest.mark.parametrize(
+    "intent",
+    [replace(_limit(), stop_loss=98), replace(_market(), stop_loss=100)],
+    ids=["limit", "signal_close"],
+)
+def test_known_price_fill_at_stop_is_rejected(
+    config: SimConfig, intent: OrderIntent
+) -> None:
+    result = _run([FLAT, (100, 101, 98, 100)], config, [intent])
+    assert result.rejected_at_fill == 1
+    assert result.trades == ()
+    assert result.open_at_end == ()
+    np.testing.assert_array_equal(result.balance, [1000, 1000])
+
+
+def test_valid_side_fill_is_rejected_if_per_lot_risk_underflows(
+    config: SimConfig,
+) -> None:
+    flat: OHLC = (1, 1, 1, 1)
+    intent = replace(_market(), stop_loss=0.99)
+    result = _run([flat], replace(config, contract_size=5e-324), [intent])
+    assert result.rejected_at_fill == 1
+    assert result.trades == ()
+    assert result.open_at_end == ()
+    assert result.final_balance == 1000
+
+
+def test_next_open_stop_touch_is_managed_on_fill_bar_at_age_one(
+    config: SimConfig,
+) -> None:
+    # The untouched control position exposes the starting age through max hold.
+    untouched = replace(_market(), stop_loss=89)
+    result = _run(
+        [FLAT, (100, 101, 90, 100)],
+        replace(config, market_fill="next_open", max_hold_bars=1),
+        [_market(), untouched],
+    )
+    stopped, held = result.trades
+    (stop,) = stopped.exits
+    (timeout,) = held.exits
+    assert result.rejected_at_fill == 0
+    assert (stopped.fill_bar, stop.bar, stop.reason, stop.price) == (1, 1, "sl", 90)
+    _money(stop, Fraction(-20), Fraction(9, 10))
+    assert (held.fill_bar, timeout.bar, timeout.reason) == (1, 1, "max_hold")
+
+
 def test_partial_exits_aggregate_once_with_cost_and_r_multiple(
     config: SimConfig,
 ) -> None:
@@ -182,6 +259,55 @@ def test_lot_step_cap_and_stepped_partial(
     assert trade.initial_lot == float(Fraction(initial))
     assert [fill.lot for fill in trade.exits] == pytest.approx(
         [float(Fraction(15, 100)), float(Fraction(initial) - Fraction(15, 100))]
+    )
+
+
+@pytest.mark.parametrize(
+    ("risk", "expected_steps"),
+    [("0.006", 3), ("0.0058", 2)],
+    ids=["decimal_boundary", "below_boundary"],
+)
+def test_stepped_sizing_retains_decimal_boundary_and_floors_below_it(
+    config: SimConfig, risk: str, expected_steps: int
+) -> None:
+    raw_lot = 1000 * Fraction(risk) / ((100 - Fraction("99.8")) * 100)
+    step = Fraction(1, 10)
+    assert raw_lot // step == expected_steps
+    intent = replace(_market(), stop_loss=99.8, risk_fraction=float(Fraction(risk)))
+    rules = LotRules(0.01, float(step), None, "skip")
+    result = _run([FLAT], replace(config, lots=rules), [intent])
+    (position,) = result.open_at_end
+    assert position.initial_lot == float(expected_steps * step)
+
+
+def test_skip_partial_retains_boundary_within_step_tolerance(config: SimConfig) -> None:
+    cap = Fraction("0.5999999999999999")
+    partial = Fraction(3, 10)
+    rules = LotRules(0.01, 0.1, float(cap), "skip")
+    intent = replace(_market(), risk_fraction=0.7)
+    result = _run([FLAT, TARGETS], replace(config, lots=rules), [intent])
+    (trade,) = result.trades
+    tp1, tp2 = trade.exits
+    assert trade.initial_lot == float(cap)
+    assert (tp1.reason, tp1.lot) == ("tp1", float(partial))
+    assert tp2.reason == "tp2"
+    assert tp2.lot == pytest.approx(float(cap - partial))
+
+
+def test_pending_limits_filling_on_same_bar_keep_creation_order(
+    config: SimConfig,
+) -> None:
+    first = _limit()
+    second = replace(_limit(1), limit_price=97)
+    result = _run([FLAT, FLAT, (100, 101, 97, 100)], config, [first, second])
+    assert [
+        (position.intent, position.fill_bar) for position in result.open_at_end
+    ] == [
+        (first, 2),
+        (second, 2),
+    ]
+    assert [position.initial_lot for position in result.open_at_end] == pytest.approx(
+        [float(Fraction(20, 10 * 100)), float(Fraction(20, 9 * 100))]
     )
 
 
@@ -277,18 +403,30 @@ def test_hold_age_starts_on_limit_fill_bar_and_after_signal_close(
     assert (fill.bar, fill.reason) == (2, "max_hold")
 
 
-def test_spread_by_exit_bar_commission_and_swap_on_remaining_lot(
+def test_spread_commission_and_swap_only_after_signal_close_entry(
     config: SimConfig,
 ) -> None:
-    costs = CostModel(np.array([0.0, 0.2, 0.5]), 0.1, 10, -4, 6, np.ones(3, dtype=bool))
+    costs = CostModel(
+        np.array([0.0, 0.0, 0.2, 0.5]),
+        0.1,
+        10,
+        -4,
+        6,
+        np.array([True, False, True, True]),
+    )
     result = _run(
-        [FLAT, (100, 112, 99, 109), TARGETS], replace(config, costs=costs), [_market()]
+        [FLAT, FLAT, (100, 112, 99, 109), TARGETS],
+        replace(config, costs=costs),
+        [_market()],
     )
     (trade,) = result.trades
     partial, terminal = trade.exits
     _money(partial, Fraction(10), Fraction(40, 100))
     _money(terminal, Fraction(20), Fraction(70, 100))
-    swap = -4 * (Fraction(2, 100) + Fraction(1, 100))
+    assert trade.fill_bar == 0
+    np.testing.assert_array_equal(result.balance[:2], [1000, 1000])
+    swap = -4 * Fraction(1, 100)
+    assert result.balance[2] == pytest.approx(float(1010 - Fraction(40, 100) + swap))
     assert trade.swap_total == pytest.approx(float(swap))
     assert result.final_balance == pytest.approx(
         float(1030 - Fraction(110, 100) + swap)
