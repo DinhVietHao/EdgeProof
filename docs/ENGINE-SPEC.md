@@ -156,3 +156,28 @@ bars are skipped); an infinite balance or a start balance that is not finite and
 positive raises ValueError (D-072). Worst maxDD is the largest slice maxDD.
 Equity maxDD applies the same rule to `SimResult.equity`. `trade_stats` reads closed trades in close order and reports count, win rate (net P&L > 0), average winning and losing R, expectancy R, breakeven win rate |avg loss R| / (avg win R + |avg loss R|), sample SD of R, t = expectancy / (SD / √n), required trades ⌈4 · (SD / expectancy)²⌉ when expectancy > 0 and SD > 0, and pooled PF over all trades with no band (at least one win and no losses → infinite, flagged; no wins and no losses → NaN). A sample is adequate when n ≥ 30 and t ≥ 2 (`StatsConfig.default()`). Production results are read in R; `MetricsConfig.parity()` serves parity only (D-074).
 `trade_stats` and `excursion_r` compute every value exactly from the float inputs in rational arithmetic and round each reported float once, square roots included; a value beyond the float range raises ValueError (D-074).
+
+## §8 Random-entry baseline
+
+`engine.baseline.random_baseline` runs the strategy once and uses closed-trade
+expectancy R from `trade_stats` with `StatsConfig.default()` as the strategy
+score `s`. A NaN strategy score raises `ValueError`. Match the count `n` of
+strategy intents at or after `start_bar` and take their direction and risk
+fraction pairs in input order. Eligible bars are in ascending order from
+`start_bar` through the penultimate candle, with finite, positive ATR. Fewer
+than `n` eligible bars raise `ValueError`.
+
+Generate `k` child seeds with `SeedSequence(root_seed).spawn(k)`. For each child,
+use `default_rng` to choose `n` eligible bars without replacement and sort the
+chosen bars. Next draw a permutation of the `n` pairs and assign them to those
+bars in order. Submit market intents using the shared candles, ATR and simulator
+configuration. At each signal close, set the stop to close minus signed ATR
+times the stop multiple. Set each target to close plus signed ATR times its
+target multiple. The sign is +1 for long and −1 for short.
+
+Calculate each baseline score with the same closed-trade expectancy. For the
+median and comparisons, treat a NaN baseline score as positive infinity.
+Count `c` baseline scores greater than or equal to `s` and report the p-value
+`(1 + c) / (k + 1)`. The strategy beats the baseline median when `s` exceeds
+that median. An edge additionally requires `(1 + c) × 20 ≤ k + 1`, the exact
+form of p ≤ 0.05 (D-076).
