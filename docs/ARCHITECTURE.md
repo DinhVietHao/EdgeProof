@@ -34,7 +34,7 @@ Makefile     Documentation checks, lint/test/ci, web build, Compose up/down.
 - engine, api and worker imports are checked by `scripts/tests/test_import_boundaries.py` (static scan of each part's `src/`; dynamic imports not covered). While api has no service/repo layer, any worker → api import fails.
 
 ## Data
-- Market data is not committed to git. Parity data source: trading-copilot repo `apps/backend/data/XAU_*_data.csv` (semicolon CSV, `Date;Open;High;Low;Close;Volume`). Source commit and file sha256: unknown — Hào (ENGINE-SPEC §4 Parity reference values).
+- Market data is not committed to git. Registered datasets are read from the directory passed by the caller (default `EDGEPROOF_DATA_DIR`) and verified by sha256 and row count (ENGINE-SPEC §5 Data and indicators). Parity data source: trading-copilot repo `apps/backend/data/XAU_*_data.csv` (semicolon CSV, `Date;Open;High;Low;Close;Volume`); source commit and file sha256 in ENGINE-SPEC §4 Parity reference values.
 - Users bring their own data/API keys (D-004).
 
 ## Split criteria (when to extract a service)
