@@ -205,7 +205,7 @@ fails. A config with no cost that ×2 increases (no positive spread, slippage or
 supplies; per-slice results are informational. The random-entry baseline (§8)
 runs at ×1. Swap is part of R and is not reported separately.
 
-## §10 Clock map and D1/W1 bars
+## §10 Clock map and D1/W1/H4 bars
 
 `engine.clock` uses a provisional clock for naive labels from `XAU_1h_data.csv`.
 Feed identity and label meaning (Q9) are **unknown — Hào**. The current
@@ -220,16 +220,34 @@ assumption is that labels mark H1 opens (`LABEL = "open"`).
 - An H1 open at or after 17:00 ET belongs to the following calendar date.
   That date keys D1, so a Sunday evening open belongs to Monday. W1 covers
   Monday–Friday session dates and uses that Monday's date as its key.
+- `build_h4` exposes `session_dates`, a NumPy `datetime64[D]` array with
+  the D1 key for each H1 row. `session_dates_at(session_dates, indices)`
+  maps an integer index array to dates with the same shape, for example to
+  recover the session dates of entry fills. It raises `ValueError` for
+  non-integer, negative, or out-of-range indices.
 - The builder raises `ValueError` unless ET H1 opens are strictly increasing
   and on whole hours with zero minutes, seconds, and microseconds. With
   whole-hour opens, the latest possible H1 open on a D1 session date is
   16:00 ET, so every constituent has closed by the scheduled 17:00 ET close
   of its D1 and W1 bars.
-- Each D1 and W1 bar has the first H1 open, highest high, lowest low, last H1
-  close, summed volume, inclusive zero-based first and last H1 indices, and
-  `n_h1`. Empty periods are omitted. Partial periods retain their actual `n_h1`.
+- H4 groups H1 bars by session date and block index
+  `k = ((ET open hour − 17) mod 24) // 4`, where `k` ranges from 0 to 5.
+  Block `k` opens at 17:00 ET on the day before the session date plus
+  `4k` hours. The six ET opens are 17:00, 21:00, 01:00, 05:00, 09:00,
+  and 13:00. Block 0 normally contains the 18:00, 19:00, and 20:00 opens
+  because of the daily break. A valid Mon–Thu 17:00 open joins block 0 of
+  the next session.
+- Each D1, W1, and H4 bar has the first H1 open, highest high, lowest low,
+  last H1 close, summed volume, inclusive zero-based first and last H1
+  indices, and `n_h1`. H4 also has the session date (`period_start`),
+  `block_index`, and `scheduled_close`. Empty periods are omitted. Partial
+  periods retain their actual `n_h1`.
 - H1 bar `i` closes at its ET open plus one hour. `last_closed_d1[i]` and
-  `last_closed_w1[i]` point to the latest represented period whose scheduled
-  close is at or before that H1 close, or `-1` if no such period exists. The
-  D1 close is 17:00 ET on the session date. The W1 close is 17:00 ET on that
-  week's Friday. Outages and early closes leave these times unchanged.
+  `last_closed_w1[i]`, along with `last_closed_h4[i]`, point to the latest
+  represented period in the corresponding timeframe whose scheduled close
+  is at or before that H1 close, or `-1` if no such period exists. The D1
+  close is 17:00 ET on the session date. The W1 close is 17:00 ET on that
+  week's Friday. H4 closes four ET wall-clock hours after its scheduled
+  open, with block 5 closing at 17:00 ET on the session date. US DST
+  transitions occur on Sunday at 02:00 ET during the weekend closure.
+  Outages and early closes leave scheduled times unchanged.

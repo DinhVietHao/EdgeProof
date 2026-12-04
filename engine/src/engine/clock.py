@@ -1,13 +1,14 @@
-"""Map provisional XAU H1 labels to ET and build session-based D1 and W1 bars."""
+"""Map provisional XAU H1 labels to ET and build session-based D1, W1 and H4 bars."""
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from itertools import groupby, pairwise
-from typing import Literal
+from typing import Literal, TypedDict
 from zoneinfo import ZoneInfo
 
 import numpy as np
+from numpy.typing import NDArray
 
 from engine.data import Candles
 
@@ -16,6 +17,9 @@ LABEL: Literal["open", "close"] = "open"
 _ATHENS_CUTOFF = datetime(2020, 10, 25)
 _LEGACY_OFFSET = timedelta(hours=7)
 _H1 = timedelta(hours=1)
+_H4_HOURS = 4
+_H4 = timedelta(hours=_H4_HOURS)
+_HOURS_PER_DAY = 24
 _DAY = timedelta(days=1)
 _SESSION_CUT = time(17)
 _SUNDAY_OPEN = time(18)
@@ -26,7 +30,7 @@ _SUNDAY = 6
 
 @dataclass(frozen=True)
 class PeriodBar:
-    """OHLCV for a session day or Monday-keyed week, in the H1 input units.
+    """OHLCV for a session-based period, in the H1 input units.
 
     The first and last H1 indices are zero-based and inclusive. `n_h1` counts
     the observed H1 bars in the period.
@@ -41,6 +45,31 @@ class PeriodBar:
     first_h1_index: int
     last_h1_index: int
     n_h1: int
+
+
+@dataclass(frozen=True)
+class H4Bar(PeriodBar):
+    """OHLCV for an H4 block keyed by session date (`period_start`) and block index.
+
+    `block_index` is zero-based within the session. `scheduled_close` is naive ET
+    wall time, even when the observed block is partial.
+    """
+
+    block_index: int
+    scheduled_close: datetime
+
+
+@dataclass(frozen=True)
+class H4Bars:
+    """H4 bars, scheduled closed indices, and a date per H1 row.
+
+    `last_closed_h4` indexes `h4` at each H1 close, with -1 before any represented
+    block closes. `session_dates` holds the D1 key of each input row as datetime64[D].
+    """
+
+    h4: tuple[H4Bar, ...]
+    last_closed_h4: tuple[int, ...]
+    session_dates: NDArray[np.datetime64]
 
 
 @dataclass(frozen=True)
@@ -99,10 +128,20 @@ def _week_start(session_day: date) -> date:
     return session_day - timedelta(days=session_day.weekday())
 
 
-def _aggregate(candles: Candles, start: date, first: int, last: int) -> PeriodBar:
+class _BarValues(TypedDict):
+    open: float
+    high: float
+    low: float
+    close: float
+    volume: float
+    first_h1_index: int
+    last_h1_index: int
+    n_h1: int
+
+
+def _aggregate(candles: Candles, first: int, last: int) -> _BarValues:
     rows = slice(first, last + 1)
-    return PeriodBar(
-        period_start=start,
+    return _BarValues(
         open=float(candles.open[first]),
         high=float(candles.high[rows].max()),
         low=float(candles.low[rows].min()),
@@ -114,13 +153,17 @@ def _aggregate(candles: Candles, start: date, first: int, last: int) -> PeriodBa
     )
 
 
-def _build_d1(candles: Candles, et_opens: Sequence[datetime]) -> tuple[PeriodBar, ...]:
-    days = (_session_day(et_open) for et_open in et_opens)
-    bars = []
-    for day, group in groupby(enumerate(days), key=lambda row: row[1]):
+def _h1_groups[Key](keys: Iterable[Key]) -> Iterator[tuple[Key, int, int]]:
+    for key, group in groupby(enumerate(keys), key=lambda row: row[1]):
         indices = [index for index, _ in group]
-        bars.append(_aggregate(candles, day, indices[0], indices[-1]))
-    return tuple(bars)
+        yield key, indices[0], indices[-1]
+
+
+def _build_d1(candles: Candles, et_opens: Sequence[datetime]) -> tuple[PeriodBar, ...]:
+    return tuple(
+        PeriodBar(day, **_aggregate(candles, first, last))
+        for day, first, last in _h1_groups(map(_session_day, et_opens))
+    )
 
 
 def _build_w1(candles: Candles, d1: Sequence[PeriodBar]) -> tuple[PeriodBar, ...]:
@@ -128,37 +171,41 @@ def _build_w1(candles: Candles, d1: Sequence[PeriodBar]) -> tuple[PeriodBar, ...
     for monday, group in groupby(d1, key=lambda bar: _week_start(bar.period_start)):
         days = list(group)
         bars.append(
-            _aggregate(candles, monday, days[0].first_h1_index, days[-1].last_h1_index)
+            PeriodBar(
+                monday,
+                **_aggregate(candles, days[0].first_h1_index, days[-1].last_h1_index),
+            )
         )
     return tuple(bars)
 
 
-def _last_closed(
-    et_closes: Sequence[datetime], bars: Sequence[PeriodBar], close_day_offset: int
-) -> tuple[int, ...]:
-    scheduled_closes = [
+def _period_closes(bars: Sequence[PeriodBar], close_day_offset: int) -> list[datetime]:
+    return [
         datetime.combine(
             bar.period_start + timedelta(days=close_day_offset), _SESSION_CUT
         )
         for bar in bars
     ]
+
+
+def _last_closed(
+    et_closes: Iterable[datetime], scheduled_closes: Sequence[datetime]
+) -> tuple[int, ...]:
     indices = []
     next_period = 0
+    period_count = len(scheduled_closes)
     for et_close in et_closes:
-        while next_period < len(bars) and scheduled_closes[next_period] <= et_close:
+        while next_period < period_count and scheduled_closes[next_period] <= et_close:
             next_period += 1
         indices.append(next_period - 1)
     return tuple(indices)
 
 
-def build_d1_w1(candles: Candles) -> HigherTimeframeBars:
-    """Aggregate XAU H1 OHLCV by ET session day and Monday–Friday week.
+def _h1_closes(et_opens: Iterable[datetime]) -> Iterator[datetime]:
+    return (et_open + _H1 for et_open in et_opens)
 
-    Take H1 candles with strictly increasing raw labels and preserve observed
-    row indices. Empty periods are omitted and partial periods use the same ET
-    close schedule as full ones. Raise ValueError for an invalid clock label
-    or ET H1 opens that are off the whole hour or fail to increase.
-    """
+
+def _validated_et_opens(candles: Candles) -> list[datetime]:
     open_offset = timedelta(0) if LABEL == "open" else -_H1
     et_opens = []
     for label in candles.ts:
@@ -169,10 +216,76 @@ def build_d1_w1(candles: Candles) -> HigherTimeframeBars:
     for previous, current in pairwise(et_opens):
         if current <= previous:
             raise ValueError(f"H1 open {current} ET must be after {previous} ET")
+    return et_opens
+
+
+def build_d1_w1(candles: Candles) -> HigherTimeframeBars:
+    """Aggregate XAU H1 OHLCV by ET session day and Monday–Friday week.
+
+    Take H1 candles with strictly increasing raw labels and preserve observed
+    row indices. Empty periods are omitted and partial periods use the same ET
+    close schedule as full ones. Raise ValueError for an invalid clock label
+    or ET H1 opens that are off the whole hour or fail to increase.
+    """
+    et_opens = _validated_et_opens(candles)
 
     d1 = _build_d1(candles, et_opens)
     w1 = _build_w1(candles, d1)
-    et_closes = [et_open + _H1 for et_open in et_opens]
+    et_closes = list(_h1_closes(et_opens))
     return HigherTimeframeBars(
-        d1, w1, _last_closed(et_closes, d1, 0), _last_closed(et_closes, w1, _FRIDAY)
+        d1,
+        w1,
+        _last_closed(et_closes, _period_closes(d1, 0)),
+        _last_closed(et_closes, _period_closes(w1, _FRIDAY)),
     )
+
+
+def _h4_block(et_open: datetime) -> int:
+    return ((et_open.hour - _SESSION_CUT.hour) % _HOURS_PER_DAY) // _H4_HOURS
+
+
+def build_h4(candles: Candles) -> H4Bars:
+    """Aggregate observed XAU H1 OHLCV into four-hour ET session blocks.
+
+    Return partial or full bars, scheduled closed indices, and H1 session
+    dates. Raise ValueError for an invalid clock label or ET H1 opens that are
+    off the whole hour or fail to increase.
+    """
+    et_opens = _validated_et_opens(candles)
+    session_days = [_session_day(et_open) for et_open in et_opens]
+    blocks = map(_h4_block, et_opens)
+    keys = zip(session_days, blocks, strict=True)
+    bars = []
+    for (day, block), first, last in _h1_groups(keys):
+        # The US clock changes on Sunday morning during the weekend closure.
+        session_open = datetime.combine(day - _DAY, _SESSION_CUT)
+        bars.append(
+            H4Bar(
+                period_start=day,
+                block_index=block,
+                scheduled_close=session_open + (block + 1) * _H4,
+                **_aggregate(candles, first, last),
+            )
+        )
+    return H4Bars(
+        tuple(bars),
+        _last_closed(_h1_closes(et_opens), [bar.scheduled_close for bar in bars]),
+        np.array(session_days, dtype="datetime64[D]"),
+    )
+
+
+def session_dates_at(
+    session_dates: NDArray[np.datetime64], indices: NDArray[np.generic]
+) -> NDArray[np.datetime64]:
+    """Map integer H1 row indices to ET dates, preserving the index array's shape.
+
+    Pass the per-H1 `session_dates` from `build_h4`. Raise ValueError for
+    non-integer, negative or out-of-range indices.
+    """
+    if indices.dtype.kind not in "iu":
+        raise ValueError(f"expected integer H1 indices, got dtype {indices.dtype}")
+    row_count = len(session_dates)
+    invalid = np.less(indices, 0) | np.greater_equal(indices, row_count)
+    if invalid.any():
+        raise ValueError(f"H1 index {indices[invalid][0]} outside [0, {row_count})")
+    return np.asarray(session_dates[indices], dtype=session_dates.dtype)
