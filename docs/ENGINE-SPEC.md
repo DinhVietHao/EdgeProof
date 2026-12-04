@@ -170,13 +170,18 @@ than `n` eligible bars raise `ValueError`.
 Generate `k` child seeds with `SeedSequence(root_seed).spawn(k)`. For each child,
 use `default_rng` to choose `n` eligible bars without replacement and sort the
 chosen bars. Next draw a permutation of the `n` pairs and assign them to those
-bars in order. Submit market intents using the shared candles, ATR and simulator
-configuration. At each signal close, set the stop to close minus signed ATR
-times the stop multiple. Set each target to close plus signed ATR times its
-target multiple. The sign is +1 for long and −1 for short.
+bars in order. For an assigned bar `i` with pair (direction, risk fraction),
+let `entry = float(close[i])`, `a = float(atr[i])` and `sign` be +1 for long
+and −1 for short. Submit a market intent with `limit_price=None`, that
+direction and risk fraction, `stop_loss = entry - sign * (a * stop_atr_multiple)`,
+`tp1 = entry + sign * (a * tp1_atr_multiple)` and
+`tp2 = entry + sign * (a * tp2_atr_multiple)`, using the shared candles, ATR
+and simulator configuration.
 
-Calculate each baseline score with the same closed-trade expectancy. For the
-median and comparisons, treat a NaN baseline score as positive infinity.
+Calculate each baseline score with the same closed-trade expectancy. Treat a
+NaN baseline score as positive infinity for the median and comparisons. The
+median is `statistics.median` of the `k` scores after that substitution, the
+mean of the two middle values when `k` is even.
 Count `c` baseline scores greater than or equal to `s` and report the p-value
 `(1 + c) / (k + 1)`. The strategy beats the baseline median when `s` exceeds
 that median. An edge additionally requires `(1 + c) × 20 ≤ k + 1`, the exact
