@@ -16,7 +16,7 @@ type _ExitReason = Literal[
     "sl", "breakeven_sl", "tp1", "tp2", "max_hold", "end_of_data"
 ]
 
-_LOT_STEP_TOLERANCE = 1e-9
+_LOT_STEP_TOLERANCE = Fraction(1, 10**9)
 
 
 @dataclass(frozen=True, slots=True)
@@ -152,9 +152,10 @@ class _Bar:
 def _floor_to_step(lot: float, step: float | None) -> float:
     if step is None:
         return lot
+    decimal_step = Fraction(str(step))
     # Sizing arithmetic can land just below an intended decimal step boundary.
-    steps = floor(lot / step + _LOT_STEP_TOLERANCE)
-    return float(steps * Fraction(str(step)))
+    steps = floor(Fraction(lot) / decimal_step + _LOT_STEP_TOLERANCE)
+    return float(steps * decimal_step)
 
 
 def _partial_lot(remaining: float, rules: LotRules) -> float:

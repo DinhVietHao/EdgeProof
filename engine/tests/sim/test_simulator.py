@@ -280,6 +280,16 @@ def test_stepped_sizing_retains_decimal_boundary_and_floors_below_it(
     assert position.initial_lot == float(expected_steps * step)
 
 
+def test_stepped_sizing_caps_lot_when_float_quotient_would_overflow(
+    config: SimConfig,
+) -> None:
+    rules = replace(config.lots, lot_step=1e-310, max_lot=0.01)
+    config = replace(config, lots=rules, end_of_data="close_at_last_close")
+    result = _run([(100, 100, 100, 100)], config, [_market()])
+    (trade,) = result.trades
+    assert trade.initial_lot == 0.01
+
+
 def test_skip_partial_retains_boundary_within_step_tolerance(config: SimConfig) -> None:
     cap = Fraction("0.5999999999999999")
     partial = Fraction(3, 10)

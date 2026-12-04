@@ -94,7 +94,8 @@ kinds use `Direction` and `EntryKind`. `SimConfig` contains `CostModel` and
    fails the `> 0` check. Increment `rejected_at_fill` without opening a
    position, recording an exit, or changing balance. Size other fills as
    balance × risk fraction / per-lot risk. With a configured step, compute
-   `n = floor(lot / step + 1e-9)` and use `float(n × Fraction(str(step)))`.
+   `n = floor(Fraction(lot) / Fraction(str(step)) + Fraction(1, 10**9))`
+   and use `float(n × Fraction(str(step)))`.
    Then cap at `max_lot` if configured and raise to `min_lot`. The cap also
    applies when a valid fill is close to SL.
 3. Manage open positions in position creation order. Pending fills start at
