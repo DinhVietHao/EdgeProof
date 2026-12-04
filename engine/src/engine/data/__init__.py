@@ -47,7 +47,11 @@ class Candles:
     source_sha256: str
 
     def __post_init__(self) -> None:
-        if self.volume_kind not in ("tick", "real", "unknown"):
+        if not isinstance(self.volume_kind, str) or self.volume_kind not in (
+            "tick",
+            "real",
+            "unknown",
+        ):
             raise CandleDataError(f"invalid volume_kind {self.volume_kind!r}")
         for name in ("ts", "open", "high", "low", "close", "volume"):
             column = getattr(self, name)

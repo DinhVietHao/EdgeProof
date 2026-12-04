@@ -66,6 +66,21 @@ def test_direct_construction_rejects_unknown_volume_kind_value() -> None:
         Candles(ts, prices, prices, prices, prices, prices, volume_kind, None, "digest")
 
 
+@pytest.mark.parametrize(
+    "volume_kind",
+    [np.array(["tick"]), np.array(["tick", "real"]), 1],
+    ids=["single-element-array", "multi-element-array", "integer"],
+)
+def test_candles_rejects_non_string_volume_kind(volume_kind: object) -> None:
+    ts = np.array(["2026-01-02T14:00"], dtype="datetime64[m]")
+    prices = np.array([10.0])
+    invalid_kind = cast(VolumeKind, volume_kind)
+    with pytest.raises(CandleDataError, match="invalid volume_kind"):
+        Candles(
+            ts, prices, prices, prices, prices, prices, invalid_kind, None, "digest"
+        )
+
+
 def test_direct_construction_keeps_immutable_copies() -> None:
     original_timestamp = np.datetime64("2026-01-02T14:00", "m")
     ts = np.array([original_timestamp])
