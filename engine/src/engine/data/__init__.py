@@ -31,7 +31,10 @@ class CandleDataError(ValueError):
 
 @dataclass(frozen=True)
 class Candles:
-    """Minute timestamps, float64 OHLCV columns, and source metadata."""
+    """Hold equal-length, immutable minute timestamps and float64 OHLCV columns.
+
+    Raise CandleDataError for invalid column shapes, dtypes, lengths, or volume kind.
+    """
 
     ts: NDArray[np.datetime64]
     open: NDArray[np.float64]
@@ -42,6 +45,25 @@ class Candles:
     volume_kind: VolumeKind
     timezone: str | None
     source_sha256: str
+
+    def __post_init__(self) -> None:
+        if self.volume_kind not in ("tick", "real", "unknown"):
+            raise CandleDataError(f"invalid volume_kind {self.volume_kind!r}")
+        for name in ("ts", "open", "high", "low", "close", "volume"):
+            column = getattr(self, name)
+            dtype = np.dtype("datetime64[m]" if name == "ts" else "float64")
+            if not isinstance(column, np.ndarray) or column.ndim != 1:
+                raise CandleDataError(f"{name}: expected a one-dimensional array")
+            if column.dtype != dtype:
+                raise CandleDataError(
+                    f"{name}: expected dtype {dtype}, got {column.dtype}"
+                )
+            if len(column) != len(self.ts):
+                raise CandleDataError(
+                    f"{name}: expected {len(self.ts)} rows, got {len(column)}"
+                )
+            # Bytes prevent callers from re-enabling writes through NumPy flags.
+            object.__setattr__(self, name, np.frombuffer(column.tobytes(), dtype=dtype))
 
 
 @dataclass(frozen=True)
@@ -137,12 +159,7 @@ def _parse(
 ) -> Candles:
     timestamps, values = _read_rows(path, raw)
     ts = np.array(timestamps, dtype="datetime64[m]")
-    columns = np.array(values, dtype=np.float64).T
-    # Bytes back these arrays so callers cannot re-enable writes on a shared buffer.
-    ts = np.frombuffer(ts.tobytes(), dtype=ts.dtype)
-    open_, high, low, close, volume = np.frombuffer(
-        columns.tobytes(), dtype=np.float64
-    ).reshape(columns.shape)
+    open_, high, low, close, volume = np.array(values, dtype=np.float64).T
     return Candles(ts, open_, high, low, close, volume, volume_kind, timezone, digest)
 
 

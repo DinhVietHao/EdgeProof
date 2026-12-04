@@ -5,7 +5,7 @@ from fractions import Fraction
 
 import numpy as np
 import pytest
-from engine.indicators import FloatArray, atr, ema, rsi, sma, true_range, wma
+from engine.indicators import AtrSeed, FloatArray, atr, ema, rsi, sma, true_range, wma
 from numpy.typing import ArrayLike
 
 # Synthetic OHLCV includes flat closes, reversals, and gaps beyond the prior range.
@@ -110,7 +110,44 @@ def test_true_range_and_both_atr_seeds_match_fraction_reference() -> None:
         _smooth(ranges, n, Fraction(1, n)),
         n - 1,
     )
-    assert np.isnan(atr(highs[:n], lows[:n], closes[:n], seed="first_bar_range")).all()
+
+
+@pytest.mark.parametrize("seed", ["talib", "first_bar_range"])
+@pytest.mark.parametrize("bar_count", [1, 2])
+def test_atr_is_all_nan_with_at_most_n_bars(seed: AtrSeed, bar_count: int) -> None:
+    _, highs, lows, closes, _ = zip(*BARS[:bar_count], strict=True)
+    np.testing.assert_array_equal(
+        atr(highs, lows, closes, 2, seed=seed), [np.nan] * bar_count
+    )
+
+
+def test_atr_seed_boundaries_with_n_plus_one_bars() -> None:
+    # True ranges are 3, 3, 4; the two seeds use different pairs.
+    highs, lows, closes = [12, 13, 16], [9, 10, 14], [11, 12, 15]
+    np.testing.assert_array_equal(
+        atr(highs, lows, closes, 2, seed="talib"), [np.nan, np.nan, 3.5]
+    )
+    np.testing.assert_array_equal(
+        atr(highs, lows, closes, 2, seed="first_bar_range"), [np.nan, 3.0, 3.5]
+    )
+
+
+@pytest.mark.parametrize(
+    ("seed", "first_seed_bar"), [("talib", 1), ("first_bar_range", 0)]
+)
+def test_atr_wilder_seed_sums_left_to_right(seed: AtrSeed, first_seed_bar: int) -> None:
+    seed_ranges = [1e16] + [1.0] * 14
+    n = len(seed_ranges)
+    highs = [0.0] * first_seed_bar + seed_ranges
+    highs = highs + [1.0] * (n + 1 - len(highs))
+    zeros = [0.0] * len(highs)
+    total = 0.0
+    for value in seed_ranges:
+        total = total + value
+
+    actual = atr(highs, zeros, zeros, n, seed=seed)
+
+    assert actual[first_seed_bar + n - 1] == total / n
 
 
 def test_sma_hand_values() -> None:
@@ -123,7 +160,15 @@ def test_sma_hand_values() -> None:
     ids=["flat", "rising", "falling"],
 )
 def test_rsi_hand_values(prices: list[int], score: int) -> None:
+    np.testing.assert_array_equal(rsi(prices[:2], 2), [np.nan, np.nan])
     np.testing.assert_array_equal(rsi(prices, 2), [np.nan, np.nan, score])
+
+
+@pytest.mark.parametrize("indicator", [sma, ema, wma, rsi])
+def test_price_indicator_is_all_nan_with_fewer_than_n_prices(
+    indicator: Indicator,
+) -> None:
+    np.testing.assert_array_equal(indicator([1, 2], 3), [np.nan, np.nan])
 
 
 @pytest.mark.parametrize("indicator", [sma, ema, wma, rsi])
@@ -139,19 +184,39 @@ def test_price_indicator_warmup_starts_at_first_valid_value(
 
 
 @pytest.mark.parametrize("indicator", [sma, ema, wma, rsi])
-def test_price_indicator_rejects_interior_nan_or_zero_period(
+def test_price_indicator_rejects_nan_after_first_valid_price(
     indicator: Indicator,
 ) -> None:
-    with pytest.raises(ValueError, match="NaN"):
-        indicator([1, np.nan, 2], 2)
-    with pytest.raises(ValueError, match="period"):
-        indicator([1, 2], 0)
+    with pytest.raises(ValueError, match="NaN after the first valid value"):
+        indicator([np.nan, 1, np.nan, 2], 2)
 
 
-def test_range_indicators_reject_any_nan_and_atr_rejects_zero_period() -> None:
-    with pytest.raises(ValueError, match="NaN"):
-        true_range([np.nan], [1], [1])
-    with pytest.raises(ValueError, match="NaN"):
-        atr([1], [1], [np.nan])
+@pytest.mark.parametrize("indicator", [sma, ema, wma, rsi])
+@pytest.mark.parametrize("n", [0, -1])
+def test_price_indicator_rejects_nonpositive_period(
+    indicator: Indicator, n: int
+) -> None:
     with pytest.raises(ValueError, match="period"):
-        atr([1], [1], [1], 0)
+        indicator([1, 2], n)
+
+
+@pytest.mark.parametrize("indicator", [true_range, atr])
+@pytest.mark.parametrize(
+    ("high", "low", "close"),
+    [([np.nan], [1], [1]), ([1], [np.nan], [1]), ([1], [1], [np.nan])],
+    ids=["high", "low", "close"],
+)
+def test_range_indicator_rejects_nan_in_any_input(
+    indicator: Callable[[ArrayLike, ArrayLike, ArrayLike], FloatArray],
+    high: ArrayLike,
+    low: ArrayLike,
+    close: ArrayLike,
+) -> None:
+    with pytest.raises(ValueError, match="NaN"):
+        indicator(high, low, close)
+
+
+@pytest.mark.parametrize("n", [0, -1])
+def test_atr_rejects_nonpositive_period(n: int) -> None:
+    with pytest.raises(ValueError, match="period"):
+        atr([1], [1], [1], n)

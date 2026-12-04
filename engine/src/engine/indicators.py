@@ -48,7 +48,10 @@ def sma(values: ArrayLike, n: int) -> FloatArray:
 
 
 def wma(values: ArrayLike, n: int) -> FloatArray:
-    """Return n-bar means weighted 1…n oldest first; reject invalid period or NaN."""
+    """Return n-bar means weighted 1…n oldest first.
+
+    Reject an invalid period or NaN after the first valid value.
+    """
     valid, result, output = _prepare(values, n)
     if len(valid) >= n:
         weights = np.arange(1, n + 1, dtype=np.float64)
@@ -75,7 +78,11 @@ def _wilder(values: FloatArray, n: int) -> FloatArray:
     result = np.full_like(values, np.nan)
     if len(values) < n:
         return result
-    average = values[:n].mean()
+    # Trading-copilot and TA-Lib accumulate seed values in chronological order.
+    total = 0.0
+    for value in values[:n]:
+        total = total + float(value)
+    average = total / n
     result[n - 1] = average
     # Wilder smoothing uses the preceding smoothed value.
     for index in range(n, len(values)):
