@@ -34,7 +34,7 @@ class ExitFill:
 
 @dataclass(frozen=True, slots=True)
 class TradeRecord:
-    """Fully closed position with all fills, signed swap, and net P&L in risk units."""
+    """Closed position with fills, signed swap, P&L in R, and price excursions."""
 
     intent: OrderIntent
     fill_bar: int
@@ -46,11 +46,13 @@ class TradeRecord:
     net_pnl: float
     risk_money: float
     r_multiple: float
+    mfe_price: float
+    mae_price: float
 
 
 @dataclass(frozen=True, slots=True)
 class OpenPosition:
-    """Snapshot of a discarded position, with lots, absolute stop and realized fills."""
+    """Discarded position with remaining lots, fills, and excursions in price units."""
 
     intent: OrderIntent
     fill_bar: int
@@ -60,15 +62,18 @@ class OpenPosition:
     stop_loss: float
     exits: tuple[ExitFill, ...]
     swap_total: float
+    mfe_price: float
+    mae_price: float
 
 
 @dataclass(frozen=True, slots=True, eq=False)
 class SimResult:
-    """Closed trades, discarded positions, account-unit balances and event counts."""
+    """Trades, discarded positions, per-bar balance and equity, and event counts."""
 
     trades: tuple[TradeRecord, ...]
     open_at_end: tuple[OpenPosition, ...]
     balance: FloatArray
+    equity: FloatArray
     final_balance: float
     stopped_at_bar: int | None
     expired_orders: int
@@ -85,6 +90,7 @@ class SimResult:
             self.trades == other.trades
             and self.open_at_end == other.open_at_end
             and np.array_equal(self.balance, other.balance, equal_nan=True)
+            and np.array_equal(self.equity, other.equity, equal_nan=True)
             and self.final_balance == other.final_balance
             and self.stopped_at_bar == other.stopped_at_bar
             and self.expired_orders == other.expired_orders
@@ -115,10 +121,29 @@ class _Position:
     tp1_done: bool = False
     exits: list[ExitFill] = field(default_factory=list)
     swap_total: float = 0.0
+    mfe_price: float = 0.0
+    mae_price: float = 0.0
 
     @property
     def sign(self) -> int:
         return 1 if self.intent.direction == "long" else -1
+
+    def gross_pnl(self, price: float, contract_size: float, lot: float) -> float:
+        return (price - self.entry) * self.sign * contract_size * lot
+
+    def record_excursion(self, favorable_price: float, adverse_price: float) -> None:
+        sign = self.sign
+        self.mfe_price = max(self.mfe_price, (favorable_price - self.entry) * sign)
+        self.mae_price = max(self.mae_price, (self.entry - adverse_price) * sign)
+
+    def record_managed_range(self, bar: _Bar) -> None:
+        # Age advances only after management, excluding signal-close fills.
+        if self.age == 1:
+            return
+        if self.sign > 0:
+            self.record_excursion(bar.high, bar.low)
+        else:
+            self.record_excursion(bar.low, bar.high)
 
     def snapshot(self) -> OpenPosition:
         return OpenPosition(
@@ -130,6 +155,8 @@ class _Position:
             self.stop,
             tuple(self.exits),
             self.swap_total,
+            self.mfe_price,
+            self.mae_price,
         )
 
 
@@ -241,7 +268,7 @@ class _Simulation:
         cost = (
             spread + costs.slippage
         ) * contract * lot + costs.commission_per_lot * lot
-        gross = (price - position.entry) * position.sign * contract * lot
+        gross = position.gross_pnl(price, contract, lot)
         net = gross - cost
         position.exits.append(ExitFill(bar, price, lot, reason, gross, cost, net))
         position.remaining_lot -= lot
@@ -251,6 +278,7 @@ class _Simulation:
         self, position: _Position, bar: int, price: float, reason: _ExitReason
     ) -> None:
         self._exit(position, position.remaining_lot, bar, (price, reason))
+        position.record_excursion(price, price)
         net = sum(fill.net_pnl for fill in position.exits) + position.swap_total
         stop = position.intent.stop_loss
         risk = (
@@ -270,6 +298,8 @@ class _Simulation:
                 net,
                 risk,
                 net / risk,
+                position.mfe_price,
+                position.mae_price,
             )
         )
 
@@ -307,9 +337,13 @@ class _Simulation:
             self._exit(position, lot, bar, (position.intent.tp1, "tp1"))
         position.tp1_done = True
 
-    def manage_open(self, bar: _Bar) -> None:
+    def manage_open(self, bar: _Bar, previous_bar: _Bar | None) -> None:
         survivors = []
         for position in self.open:
+            # A survivor's full range counts once a later bar is processed.
+            # Finish can still liquidate at the previous bar's close.
+            if previous_bar is not None:
+                position.record_managed_range(previous_bar)
             self._manage(position, bar)
             if position.remaining_lot > 0:
                 position.age += 1
@@ -331,10 +365,20 @@ class _Simulation:
             self.balance += swap
 
     def finish(self, bar: _Bar) -> None:
-        if self.config.end_of_data == "close_at_last_close":
+        if self.config.end_of_data == "discard":
             for position in self.open:
-                self._close(position, bar.index, bar.close, "end_of_data")
-            self.open.clear()
+                position.record_managed_range(bar)
+            return
+        for position in self.open:
+            self._close(position, bar.index, bar.close, "end_of_data")
+        self.open.clear()
+
+    def equity(self, close: float) -> float:
+        floating_pnl = 0.0
+        contract = self.config.contract_size
+        for position in self.open:
+            floating_pnl += position.gross_pnl(close, contract, position.remaining_lot)
+        return self.balance + floating_pnl
 
 
 def _validate_inputs(
@@ -366,13 +410,14 @@ def run(
 ) -> SimResult:
     """Simulate sorted intents over OHLC candles and same-length ATR in price units.
 
-    Return the realized balance by bar, trades, open positions and counters.
+    Return per-bar balance and equity, trades, open positions and counters.
     Raise ValueError for incompatible lengths or invalid intent indices.
     """
     length = len(candles.ts)
     ignored = _validate_inputs(length, intents, atr, config)
     simulation = _Simulation(config)
     balance = np.full(length, np.nan, dtype=np.float64)
+    equity = np.full(length, np.nan, dtype=np.float64)
     next_intent = ignored
     stopped = None
     last_simulated = None
@@ -390,20 +435,23 @@ def run(
             float(atr[index]),
         )
         simulation.fill_pending(bar)
-        simulation.manage_open(bar)
+        simulation.manage_open(bar, last_simulated)
         simulation.apply_swap(index)
         while next_intent < len(intents) and intents[next_intent].bar == index:
             simulation.submit(intents[next_intent], bar, length - 1)
             next_intent += 1
         balance[index] = simulation.balance
+        equity[index] = simulation.equity(bar.close)
         last_simulated = bar
     if last_simulated is not None:
         simulation.finish(last_simulated)
         balance[last_simulated.index] = simulation.balance
+        equity[last_simulated.index] = simulation.equity(last_simulated.close)
     return SimResult(
         tuple(simulation.trades),
         tuple(position.snapshot() for position in simulation.open),
         np.frombuffer(balance.tobytes(), dtype=balance.dtype),
+        np.frombuffer(equity.tobytes(), dtype=equity.dtype),
         simulation.balance,
         stopped,
         simulation.expired,
