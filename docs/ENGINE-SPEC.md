@@ -186,3 +186,21 @@ Count `c` baseline scores greater than or equal to `s` and report the p-value
 `(1 + c) / (k + 1)`. The strategy beats the baseline median when `s` exceeds
 that median. An edge additionally requires `(1 + c) × 20 ≤ k + 1`, the exact
 form of p ≤ 0.05 (D-076).
+
+## §9 Cost stress (D-077)
+
+`engine.cost_stress.stressed_costs(costs)` returns a new `CostModel` with
+factor 2 on every cost: spread (a scalar or every element of a per-bar array),
+slippage, commission per lot, and each swap rate that is negative. Swap rates
+that are zero or positive and the rollover mask are unchanged. A doubled value
+that is not finite raises ValueError.
+
+`engine.cost_stress.cost_stress(candles, intents, atr, config)` runs the
+simulator twice with the same candles, intents and ATR: once with `config` (×1)
+and once with its costs replaced by `stressed_costs(config.costs)` (×2). It
+returns both `TradeStats` (`StatsConfig.default()`), both `stopped_at_bar`
+values and `passes`. `passes` is true only when the ×2 expectancy in R is
+greater than zero and the ×2 run did not stop on balance; a NaN expectancy
+fails. A cost-free config raises ValueError. The unit is the run the caller
+supplies; per-slice results are informational. The random-entry baseline (§8)
+runs at ×1. Swap is part of R and is not reported separately.
