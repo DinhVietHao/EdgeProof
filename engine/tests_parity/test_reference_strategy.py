@@ -263,6 +263,7 @@ def test_level_1_signals(
             row["strategy"] = "limit"
         ref_rows.append(row)
     kept = {intent.bar for intent in replay.filtered}
+    assert replay.filtered == [intent for intent in replay.raw if intent.bar in kept]
     py_rows = [_signal_row(intent, replay, kept) for intent in replay.raw]
     comparison = _Comparison()
     comparison.compare_rows(_by_bar(ref_rows, "bar"), _by_bar(py_rows, "bar"))

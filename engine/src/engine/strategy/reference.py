@@ -1,7 +1,7 @@
 """Build order intents from trading-copilot crossovers and volume spread analysis."""
 
 from collections.abc import Sequence
-from math import isfinite
+from math import isfinite, isnan
 from typing import Literal
 
 import numpy as np
@@ -27,10 +27,15 @@ def _group_bias(
     known: list[Bias] = []
     for bar in range(len(closes)):
         previous_group = bar // group_size - 1
-        if previous_group < params.slow_period - 1:
+        if previous_group < 0:
             known.append(None)
             continue
-        known.append("bull" if fast[previous_group] > slow[previous_group] else "bear")
+        previous_fast = fast[previous_group]
+        previous_slow = slow[previous_group]
+        if isnan(previous_fast) or isnan(previous_slow):
+            known.append(None)
+            continue
+        known.append("bull" if previous_fast > previous_slow else "bear")
     return known
 
 
@@ -38,7 +43,8 @@ def htf_bias(candles: Candles, params: ReferenceParams) -> tuple[_HtfRow, ...]:
     """Return one (H4, D1) bias pair per H1 candle from the preceding closed groups.
 
     Pass the complete dataset so groups start at its first row. Slice the result
-    alongside the candles. Bias is None during SMA warm-up and bear on an SMA tie.
+    alongside the candles. Bias is None when either SMA is unavailable and bear
+    on an SMA tie.
     """
     h4 = _group_bias(candles.close, params.h4_group_size, params)
     d1 = _group_bias(candles.close, params.d1_group_size, params)

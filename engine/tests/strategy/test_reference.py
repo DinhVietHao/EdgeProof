@@ -89,6 +89,12 @@ def test_htf_uses_full_history_and_only_previous_closed_groups() -> None:
     assert bias[16] == ("bull", "bull")
 
 
+def test_htf_has_no_bias_when_previous_groups_slow_sma_is_nan() -> None:
+    candles = _candles([float("nan"), float("nan"), 10, 10, 11])
+    params = replace(_short_windows(), h4_group_size=2, d1_group_size=4)
+    assert htf_bias(candles, params)[4] == (None, None)
+
+
 def test_limit_entry_uses_low_plus_half_the_signal_range() -> None:
     params = replace(_short_windows(), fast_period=2, slow_period=3)
     candles = replace(
