@@ -11,7 +11,7 @@ help:
 	@echo "ci            Run all local CI gates"
 	@echo "lint-engine   Check engine lint, formatting and types"
 	@echo "test-engine   Run engine tests"
-	@echo "test-parity   Compare indicators against the local parity dataset"
+	@echo "test-parity   Compare indicators, signals and trades against the local parity dataset"
 	@echo "parity-reference  Regenerate the trading-copilot reference files"
 	@echo "lint-api      Check API lint, formatting and types"
 	@echo "test-api      Run API tests"

@@ -20,7 +20,7 @@
 ## §3 Reference strategy (port of trading-copilot, H1 XAUUSD)
 - Signal: SMA10 crosses SMA21 on close (bull: prev fast ≤ prev slow and fast > slow; bear mirrored).
 - VSA (rolling 20 bars, excluding current): volume climax >2.0×avg, high >1.3×, low <0.7×; spread wide >1.5×, narrow <0.7×; close position ≥0.66 near-high, ≤0.33 near-low; trend = close[i-1] vs close[i-6], ±0.1% threshold.
-  Bull-supportive: no_supply (bear bar, low vol, narrow, downtrend), selling_climax (climax, wide, downtrend, close near-high), stopping_volume (downtrend, high/climax vol, close not near-low). Bear-supportive: no_demand (bull bar, low vol, narrow, uptrend), buying_climax (climax, wide, uptrend, close near-low).
+  Bull-supportive: no_supply (not a bull bar: close ≤ open, so a doji qualifies; low vol, narrow, downtrend), selling_climax (climax, wide, downtrend, close near-high), stopping_volume (downtrend, high/climax vol, close not near-low). Bear-supportive: no_demand (bull bar: close > open; low vol, narrow, uptrend), buying_climax (climax, wide, uptrend, close near-low).
 - Trade only if a supportive VSA bar exists in bars [i-8, i] and ATR14(Wilder) > 0.
 - Geometry (advanced): entry = close; if |close − SMA10| > 1.6×ATR → limit at bar midpoint. SL 2.5×ATR, TP1 2.5×ATR (close half), TP2 5.5×ATR. Breakeven when close moves ≥ 1.2×current ATR in favor.
 - Risk 2% of balance if with SMA200 trend, else 1%; min lot 0.01; contract 100; cost (0.30 spread + 0.15 slippage) × 100 × lot per exit. Max hold 120 bars, max pending 12 bars.
