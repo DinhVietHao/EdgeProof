@@ -3,6 +3,7 @@
 from dataclasses import replace
 from math import isnan
 from sys import float_info
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -13,6 +14,8 @@ from engine.metrics import StatsConfig, trade_stats
 from engine.sim import CostModel, OrderIntent, SimConfig, run
 
 _COSTS = CostModel(0.5, 0.0, 0.0, 0.0, 0.0, None)
+_ZERO_COSTS = replace(_COSTS, spread=0.0)
+_ONE_ROLLOVER = np.array([False, True, False, False, False])
 _CONFIG = replace(SimConfig.parity(), start_bar=0, max_hold_bars=1, costs=_COSTS)
 _WINNING_INTENT = OrderIntent(0, "long", "market", None, 99, 110, 120, 0.02)
 _FLAT_INTENT = OrderIntent(2, "long", "market", None, 90, 110, 120, 0.02)
@@ -94,11 +97,48 @@ def test_overflow_is_rejected_by_cost_model(costs: CostModel, message: str) -> N
         stressed_costs(costs)
 
 
-def test_rejects_cost_free_config_before_simulating(candles: Candles) -> None:
-    config = replace(_CONFIG, costs=replace(_COSTS, spread=0.0))
-    # The runner would reject this ATR shape if invoked before the cost check.
-    with pytest.raises(ValueError, match="nonzero costs"):
-        cost_stress(candles, (), np.empty(0), config)
+@pytest.mark.parametrize(
+    "costs",
+    [
+        _ZERO_COSTS,
+        replace(_ZERO_COSTS, swap_long_per_lot=1.0, rollover=_ONE_ROLLOVER),
+        replace(_ZERO_COSTS, swap_long_per_lot=-1.0),
+        replace(_ZERO_COSTS, swap_long_per_lot=-1.0, rollover=np.zeros(5, dtype=bool)),
+    ],
+    ids=[
+        "all-zero",
+        "swap-credit-only",
+        "swap-without-mask",
+        "swap-without-marked-bar",
+    ],
+)
+def test_rejects_config_without_a_cost_x2_increases_before_simulating(
+    candles: Candles, volatility: FloatArray, costs: CostModel
+) -> None:
+    config = replace(_CONFIG, costs=costs)
+    with patch("engine.cost_stress.run", wraps=run) as run_spy:
+        with pytest.raises(
+            ValueError, match="^cost stress requires a cost that x2 increases$"
+        ):
+            cost_stress(candles, (_WINNING_INTENT,), volatility, config)
+        run_spy.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "costs",
+    [
+        replace(_ZERO_COSTS, swap_short_per_lot=-1.0, rollover=_ONE_ROLLOVER),
+        replace(_ZERO_COSTS, spread=np.array([0.0, 0.5, 0.0, 0.0, 0.0])),
+    ],
+    ids=["swap-with-marked-bar", "one-positive-spread-bar"],
+)
+def test_accepts_config_with_a_cost_x2_increases(
+    candles: Candles, volatility: FloatArray, costs: CostModel
+) -> None:
+    config = replace(_CONFIG, costs=costs)
+    result = cost_stress(candles, (_WINNING_INTENT,), volatility, config)
+
+    assert result.base.n == result.stressed.n == 1
 
 
 def test_passes_with_positive_stressed_expectancy_and_no_stop(
@@ -111,15 +151,26 @@ def test_passes_with_positive_stressed_expectancy_and_no_stop(
     assert result.passes is True
 
 
-@pytest.mark.parametrize("spread", [2.0, 2.5], ids=["zero-r", "negative-r"])
-def test_fails_with_nonpositive_stressed_expectancy(
-    candles: Candles, volatility: FloatArray, spread: float
+def test_fails_with_zero_stressed_expectancy(
+    candles: Candles, volatility: FloatArray
 ) -> None:
-    config = replace(_CONFIG, costs=replace(_COSTS, spread=spread))
+    config = replace(_CONFIG, costs=replace(_COSTS, spread=2.0))
     result = cost_stress(candles, (_WINNING_INTENT,), volatility, config)
 
     assert result.base.expectancy_r > 0
-    assert result.stressed.expectancy_r <= 0
+    assert result.stressed.expectancy_r == 0.0
+    assert result.stressed_stopped_at_bar is None
+    assert result.passes is False
+
+
+def test_fails_with_negative_stressed_expectancy(
+    candles: Candles, volatility: FloatArray
+) -> None:
+    config = replace(_CONFIG, costs=replace(_COSTS, spread=2.5))
+    result = cost_stress(candles, (_WINNING_INTENT,), volatility, config)
+
+    assert result.base.expectancy_r > 0
+    assert result.stressed.expectancy_r < 0
     assert result.stressed_stopped_at_bar is None
     assert result.passes is False
 
@@ -155,7 +206,7 @@ def test_both_stats_match_direct_simulations(
     intents = (_WINNING_INTENT, _FLAT_INTENT)
     result = cost_stress(candles, intents, volatility, _CONFIG)
     base = run(candles, intents, volatility, _CONFIG)
-    stressed_config = replace(_CONFIG, costs=stressed_costs(_CONFIG.costs))
+    stressed_config = replace(_CONFIG, costs=CostModel(1.0, 0.0, 0.0, 0.0, 0.0, None))
     stressed = run(candles, intents, volatility, stressed_config)
 
     assert result.base == trade_stats(base.trades, StatsConfig.default())

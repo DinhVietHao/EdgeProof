@@ -46,6 +46,18 @@ def stressed_costs(costs: CostModel) -> CostModel:
         )
 
 
+def _has_increasable_cost(costs: CostModel) -> bool:
+    if costs.slippage > 0 or costs.commission_per_lot > 0:
+        return True
+    if np.any(np.asarray(costs.spread) > 0):
+        return True
+    return bool(
+        (costs.swap_long_per_lot < 0 or costs.swap_short_per_lot < 0)
+        and costs.rollover is not None
+        and costs.rollover.any()
+    )
+
+
 def cost_stress(
     candles: Candles, intents: Sequence[OrderIntent], atr: FloatArray, config: SimConfig
 ) -> CostStressResult:
@@ -54,10 +66,10 @@ def cost_stress(
     Supply one ATR value per candle in price units.
     Return closed-trade stats and balance-stop bars for both runs. The stressed
     run passes when its expectancy in R is positive and its balance never stops it.
-    Raise ValueError for cost-free configs, invalid inputs, or out-of-range values.
+    Raise ValueError if no cost can increase, or for invalid or out-of-range inputs.
     """
-    if config.costs.cost_free:
-        raise ValueError("cost stress requires a config with nonzero costs")
+    if not _has_increasable_cost(config.costs):
+        raise ValueError("cost stress requires a cost that x2 increases")
 
     stressed_config = replace(config, costs=stressed_costs(config.costs))
     base_run = run(candles, intents, atr, config)

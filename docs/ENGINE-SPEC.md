@@ -201,6 +201,6 @@ and once with its costs replaced by `stressed_costs(config.costs)` (×2). It
 returns both `TradeStats` (`StatsConfig.default()`), both `stopped_at_bar`
 values and `passes`. `passes` is true only when the ×2 expectancy in R is
 greater than zero and the ×2 run did not stop on balance; a NaN expectancy
-fails. A cost-free config raises ValueError. The unit is the run the caller
+fails. A config with no cost that ×2 increases (no positive spread, slippage or commission, and no negative swap rate with a marked rollover bar) raises ValueError. The unit is the run the caller
 supplies; per-slice results are informational. The random-entry baseline (§8)
 runs at ×1. Swap is part of R and is not reported separately.
