@@ -1,6 +1,10 @@
 """Check parity and R metrics against independently calculated values."""
 
-from math import inf, isnan, nan, sqrt
+from dataclasses import replace
+from decimal import Decimal, localcontext
+from fractions import Fraction
+from math import inf, isfinite, isnan, nan, nextafter, sqrt, ulp
+from sys import float_info
 
 import numpy as np
 import pytest
@@ -8,6 +12,7 @@ from engine.metrics import (
     MetricsConfig,
     PassMetrics,
     StatsConfig,
+    _sqrt_round,
     excursion_r,
     max_drawdown_pct,
     mean_pf,
@@ -24,6 +29,44 @@ def _trade(pnl: float, r_multiple: float) -> TradeRecord:
     return TradeRecord(
         intent, 0, 100.0, 1.0, 90.0, (), 0.0, pnl, 1000.0, r_multiple, 15.0, 5.0
     )
+
+
+def _decimal_sqrt(value: Fraction) -> float:
+    with localcontext() as context:
+        context.prec = 120
+        return float((Decimal(value.numerator) / Decimal(value.denominator)).sqrt())
+
+
+@pytest.mark.parametrize("root", [Fraction(0), Fraction(9, 8), Fraction(2**300)])
+def test_sqrt_round_returns_exact_representable_roots(root: Fraction) -> None:
+    assert _sqrt_round(root**2) == float(root)
+
+
+@pytest.mark.parametrize(
+    "radicand",
+    [
+        Fraction(2),
+        Fraction(1, 3),
+        Fraction(123456789, 987654321),
+        Fraction(3, 2**2150),
+        Fraction(float_info.max) ** 2 - 1,
+    ],
+    ids=["two", "one-third", "ratio", "subnormal-root", "near-max-root"],
+)
+def test_sqrt_round_matches_high_precision_decimal(radicand: Fraction) -> None:
+    assert _sqrt_round(radicand) == _decimal_sqrt(radicand)
+
+
+def test_sqrt_round_distinguishes_midpoint_from_just_above() -> None:
+    midpoint = Fraction(1) + Fraction(1, 2**53)
+    assert _sqrt_round(midpoint**2) == 1.0
+    assert _sqrt_round(midpoint**2 + Fraction(1, 2**200)) == nextafter(1.0, inf)
+
+
+def test_sqrt_round_distinguishes_subnormal_midpoint_from_just_above() -> None:
+    midpoint_squared = Fraction(1, 2**2150)
+    assert _sqrt_round(midpoint_squared) == 0.0
+    assert _sqrt_round(midpoint_squared + Fraction(1, 2**2350)) == ulp(0.0)
 
 
 def test_pass_metrics_use_paired_curves_and_keep_parity_pf_band() -> None:
@@ -73,6 +116,13 @@ def test_trade_stats_required_trades_is_exactly_eight() -> None:
     assert trade_stats(trades, StatsConfig.default()).required_trades == 8
 
 
+def test_trade_stats_required_trades_uses_unrounded_variance() -> None:
+    # For R = 0, s, the ratio 4 * (s²/2) / (s/2)² is exactly 8 for any s > 0.
+    # Here s²/2 rounded to binary64 is above its exact value.
+    trades = [_trade(0.0, 0.0), _trade(0.1, 0.1)]
+    assert trade_stats(trades, StatsConfig.default()).required_trades == 8
+
+
 def test_trade_stats_required_trades_is_exactly_one() -> None:
     # R = 1, 2, 3 gives a mean of 2 and sample variance of 1.
     trades = [_trade(r, r) for r in (1.0, 2.0, 3.0)]
@@ -91,11 +141,53 @@ def test_trade_stats_required_trades_can_exceed_float_range() -> None:
     assert required is not None and required > 10**700
 
 
-def test_trade_stats_expectancy_adds_r_left_to_right() -> None:
+def test_trade_stats_expectancy_rounds_once_after_exact_sum() -> None:
     large_r = float(2**53)
     trades = [_trade(10.0, large_r), _trade(1.0, 1.0), _trade(1.0, 1.0)]
-    # Each 1.0 rounds away in a left fold. Python's sum() recovers both.
-    assert trade_stats(trades, StatsConfig.default()).expectancy_r == large_r / 3
+    expected = float(Fraction(2**53 + 2, 3))
+    stats = trade_stats(trades, StatsConfig.default())
+    assert stats.expectancy_r == stats.avg_win_r == expected
+
+
+@pytest.mark.parametrize("scale", [1e-200, 1e155])
+def test_trade_stats_sd_and_t_stat_at_extreme_scales(scale: float) -> None:
+    trades = [_trade(1.0, scale), _trade(1.0, 2 * scale)]
+    stats = trade_stats(trades, StatsConfig.default())
+    assert stats.sd_r == _decimal_sqrt(Fraction(scale) ** 2 / 2)
+    assert isfinite(stats.t_stat) and stats.t_stat == 3.0
+
+
+def test_trade_stats_uses_positive_variance_when_sd_rounds_to_zero() -> None:
+    trades = [_trade(1.0, ulp(0.0))] + [_trade(0.0, 0.0)] * 4
+    stats = trade_stats(trades, StatsConfig.default())
+    assert stats.expectancy_r == stats.sd_r == 0.0
+    assert stats.t_stat == 1.0
+    assert stats.required_trades == 20
+
+
+def test_trade_stats_rejects_sd_outside_float_range() -> None:
+    trades = [_trade(1.0, float_info.max), _trade(-1.0, -float_info.max)]
+    with pytest.raises(ValueError, match="sd_r"):
+        trade_stats(trades, StatsConfig.default())
+
+
+def test_trade_stats_pooled_pf_rounds_once_after_exact_sum() -> None:
+    pnls = [float(2**53), 1.0, 1.0, -1.0]
+    trades = [_trade(pnl, 0.0) for pnl in pnls]
+    assert trade_stats(trades, StatsConfig.default()).pooled_pf == float(2**53 + 2)
+
+
+@pytest.mark.parametrize(
+    "pnls",
+    [(float_info.max, -1e-300), (float_info.max, 1.0, -1.0)],
+    ids=["huge-win-tiny-loss", "above-max-by-one"],
+)
+def test_trade_stats_rejects_pooled_pf_outside_float_range(
+    pnls: tuple[float, ...],
+) -> None:
+    trades = [_trade(pnl, 0.0) for pnl in pnls]
+    with pytest.raises(ValueError, match="pooled_pf"):
+        trade_stats(trades, StatsConfig.default())
 
 
 def test_trade_stats_empty_sample_has_undefined_rates() -> None:
@@ -177,6 +269,76 @@ def test_trade_stats_adequacy_requires_both_thresholds() -> None:
 
 def test_excursion_r_divides_both_prices_by_initial_stop_distance() -> None:
     assert excursion_r(_trade(3.0, 1.0)) == (1.5, 0.5)
+
+
+def test_excursion_r_rounds_once_after_exact_distance_and_division() -> None:
+    trade = replace(
+        _trade(3.0, 1.0),
+        entry_price=1.0,
+        initial_stop=3 * 2.0**-55,
+        mfe_price=1.0,
+        mae_price=1.0,
+    )
+    assert excursion_r(trade) == (1.0, 1.0)
+
+
+def test_excursion_r_allows_exact_distance_above_float_range() -> None:
+    maximum = float_info.max
+    trade = replace(
+        _trade(3.0, 1.0),
+        entry_price=maximum,
+        initial_stop=-maximum,
+        mfe_price=maximum,
+        mae_price=maximum,
+    )
+    assert excursion_r(trade) == (0.5, 0.5)
+
+
+def test_excursion_r_rejects_zero_distance() -> None:
+    trade = replace(_trade(3.0, 1.0), initial_stop=100.0)
+    with pytest.raises(ValueError, match="distance"):
+        excursion_r(trade)
+
+
+@pytest.mark.parametrize(
+    ("prices", "field"),
+    [
+        ((inf, 90.0, 15.0, 5.0), "entry_price"),
+        ((100.0, nan, 15.0, 5.0), "initial_stop"),
+        ((100.0, 90.0, inf, 5.0), "mfe_price"),
+        ((100.0, 90.0, 15.0, nan), "mae_price"),
+    ],
+)
+def test_excursion_r_rejects_nonfinite_prices(
+    prices: tuple[float, float, float, float], field: str
+) -> None:
+    entry_price, initial_stop, mfe_price, mae_price = prices
+    trade = replace(
+        _trade(3.0, 1.0),
+        entry_price=entry_price,
+        initial_stop=initial_stop,
+        mfe_price=mfe_price,
+        mae_price=mae_price,
+    )
+    with pytest.raises(ValueError, match=field):
+        excursion_r(trade)
+
+
+@pytest.mark.parametrize(
+    ("mfe", "mae", "field"), [(1.0, 0.0, "mfe_r"), (0.0, 1.0, "mae_r")]
+)
+def test_excursion_r_rejects_out_of_range_ratio(
+    mfe: float, mae: float, field: str
+) -> None:
+    trade = replace(
+        _trade(3.0, 1.0),
+        entry_price=0.0,
+        initial_stop=ulp(0.0),
+        mfe_price=mfe,
+        mae_price=mae,
+    )
+    with pytest.raises(ValueError, match=field):
+        excursion_r(trade)
 
 
 @pytest.mark.parametrize(("pnls", "expected"), [([2.0], inf), ([0.01, -0.01], 0.0)])

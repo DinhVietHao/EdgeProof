@@ -3,11 +3,16 @@
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
-from math import ceil, inf, isfinite, isnan, nan, sqrt
+from math import ceil, inf, isfinite, isnan, isqrt, nan
+from sys import float_info
 
 from engine.sim import SimResult, TradeRecord
 
 _PARITY_PF_BAND = 0.01
+_MAX_FLOAT = Fraction(float_info.max)
+_MAX_FLOAT_SQUARED = _MAX_FLOAT**2
+_SQRT_PRECISION_BITS = float_info.mant_dig + 64
+_REQUIRED_TRADES_TARGET_T = 2
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,77 +87,122 @@ class TradeStats:
     adequate: bool
 
 
-def _sample_variance(trades: Sequence[TradeRecord], mean_r: float) -> float:
-    if len(trades) < 2:
+def _sqrt_round(x: Fraction) -> float:
+    if not x:
+        return float(x)
+    numerator, denominator = x.as_integer_ratio()
+    exponent = (numerator.bit_length() - denominator.bit_length()) // 2
+    shift = _SQRT_PRECISION_BITS - exponent
+    numerator <<= 2 * max(shift, 0)
+    denominator <<= 2 * max(-shift, 0)
+    root = isqrt(numerator // denominator)
+    # Binary64 rounding midpoints align with the scaled grid. The sticky bit
+    # distinguishes an exact midpoint from a root just above it, even subnormal.
+    sticky = root * root * denominator != numerator
+    root = (root << 1) | sticky
+    shift += 1
+    return float(Fraction(root << max(-shift, 0), 1 << max(shift, 0)))
+
+
+def _round_float(
+    value: Fraction | None, field: str, *, square_root: bool = False
+) -> float:
+    if value is None:
         return nan
-    squared_deviations = 0.0
-    for trade in trades:
-        deviation = trade.r_multiple - mean_r
-        squared_deviations += deviation * deviation
-    return squared_deviations / (len(trades) - 1)
+    limit = _MAX_FLOAT_SQUARED if square_root else _MAX_FLOAT
+    if abs(value) > limit:
+        raise ValueError(f"{field} exceeds the finite float range")
+    return _sqrt_round(value) if square_root else float(value)
 
 
-def _required_trades(mean_r: float, var_r: float, sd_r: float) -> int | None:
-    if not (mean_r > 0 and isfinite(sd_r) and sd_r > 0):
-        return None
+def _sample_statistics(
+    multiples: Sequence[Fraction], mean_r: Fraction | None
+) -> tuple[float, float, int | None]:
+    n = len(multiples)
+    if n < 2 or mean_r is None:
+        return nan, nan, None
+    squared_deviations = sum(((r - mean_r) ** 2 for r in multiples), start=Fraction())
+    variance = squared_deviations / (n - 1)
+    sd_r = _round_float(variance, "sd_r", square_root=True)
+    if not variance:
+        return sd_r, nan, None
+
+    mean_squared = mean_r**2
+    t_magnitude = _round_float(n * mean_squared / variance, "t_stat", square_root=True)
+    t_stat = -t_magnitude if mean_r < 0 else t_magnitude
     # D-074 uses a target t-statistic of 2 for the sample size estimate.
-    target_t = 2
-    return ceil(target_t**2 * Fraction(var_r) / Fraction(mean_r) ** 2)
+    required_trades = (
+        ceil(_REQUIRED_TRADES_TARGET_T**2 * variance / mean_squared)
+        if mean_r > 0
+        else None
+    )
+    return sd_r, t_stat, required_trades
+
+
+def _breakeven_win_rate(
+    avg_win_r: Fraction | None, avg_loss_r: Fraction | None
+) -> float:
+    if avg_win_r is None or avg_loss_r is None:
+        return nan
+    loss_magnitude = abs(avg_loss_r)
+    denominator = avg_win_r + loss_magnitude
+    ratio = loss_magnitude / denominator if denominator else None
+    return _round_float(ratio, "breakeven_win_rate")
+
+
+def _pooled_profit_factor(profit: Fraction, loss: Fraction) -> float:
+    if loss:
+        return _round_float(profit / loss, "pooled_pf")
+    return inf if profit else nan
 
 
 def trade_stats(trades: Sequence[TradeRecord], config: StatsConfig) -> TradeStats:
     """Summarize trades in close order using R and account-unit net P&L.
 
     Undefined float statistics are NaN and undefined required trades are None.
-    Raise ValueError for nonfinite R or net P&L.
+    TradeRecord.r_multiple is the simulator's float value. Aggregates use it
+    directly, with one rounding per reported float. Raise ValueError for
+    nonfinite R or net P&L, or for an out-of-range statistic.
     """
     n = len(trades)
     wins = losses = 0
-    total_r = winning_r = losing_r = 0.0
+    multiples = []
+    winning_r = losing_r = profit = loss = Fraction()
     for index, trade in enumerate(trades):
         r_multiple, net_pnl = trade.r_multiple, trade.net_pnl
         if not isfinite(r_multiple) or not isfinite(net_pnl):
             raise ValueError(
                 f"Nonfinite trade at index {index}: {r_multiple=}, {net_pnl=}"
             )
-        total_r += r_multiple
-        if net_pnl > 0:
+        exact_r, pnl = Fraction(r_multiple), Fraction(net_pnl)
+        multiples.append(exact_r)
+        if pnl > 0:
             wins += 1
-            winning_r += r_multiple
-        elif net_pnl < 0:
+            winning_r += exact_r
+            profit += pnl
+        elif pnl < 0:
             losses += 1
-            losing_r += r_multiple
+            losing_r += exact_r
+            loss -= pnl
 
-    win_rate = wins / n if n else nan
-    expectancy_r = total_r / n if n else nan
-    avg_win_r = winning_r / wins if wins else nan
-    avg_loss_r = losing_r / losses if losses else nan
-    loss_magnitude = abs(avg_loss_r)
-    breakeven_denominator = avg_win_r + loss_magnitude
-    breakeven_rate = (
-        loss_magnitude / breakeven_denominator if breakeven_denominator else nan
-    )
-    var_r = _sample_variance(trades, expectancy_r)
-    sd_r = sqrt(var_r)
-    t_stat = expectancy_r / (sd_r / sqrt(n)) if sd_r > 0 else nan
-    pooled_pf = (
-        profit_factor((trade.net_pnl for trade in trades), band=0.0)
-        if wins or losses
-        else nan
-    )
+    win_rate = Fraction(wins, n) if n else None
+    expectancy_r = sum(multiples, start=Fraction()) / n if n else None
+    avg_win_r = winning_r / wins if wins else None
+    avg_loss_r = losing_r / losses if losses else None
+    sd_r, t_stat, required_trades = _sample_statistics(multiples, expectancy_r)
     return TradeStats(
         n=n,
         wins=wins,
         losses=losses,
-        win_rate=win_rate,
-        avg_win_r=avg_win_r,
-        avg_loss_r=avg_loss_r,
-        expectancy_r=expectancy_r,
-        breakeven_win_rate=breakeven_rate,
+        win_rate=_round_float(win_rate, "win_rate"),
+        avg_win_r=_round_float(avg_win_r, "avg_win_r"),
+        avg_loss_r=_round_float(avg_loss_r, "avg_loss_r"),
+        expectancy_r=_round_float(expectancy_r, "expectancy_r"),
+        breakeven_win_rate=_breakeven_win_rate(avg_win_r, avg_loss_r),
         sd_r=sd_r,
         t_stat=t_stat,
-        required_trades=_required_trades(expectancy_r, var_r, sd_r),
-        pooled_pf=pooled_pf,
+        required_trades=required_trades,
+        pooled_pf=_pooled_profit_factor(profit, loss),
         no_losing_trades=wins > 0 and losses == 0,
         adequate=n >= config.min_trades and t_stat >= config.min_t_stat,
     )
@@ -161,10 +211,25 @@ def trade_stats(trades: Sequence[TradeRecord], config: StatsConfig) -> TradeStat
 def excursion_r(trade: TradeRecord) -> tuple[float, float]:
     """Return favorable and adverse price excursions in units of initial risk.
 
-    Raise ZeroDivisionError if the initial stop equals the entry price.
+    TradeRecord.r_multiple is the simulator's own float value and is not
+    recomputed here. Raise ValueError for nonfinite prices, a zero distance
+    between entry and initial stop, or an out-of-range ratio.
     """
-    risk_price = abs(trade.entry_price - trade.initial_stop)
-    return trade.mfe_price / risk_price, trade.mae_price / risk_price
+    for field, price in (
+        ("entry_price", trade.entry_price),
+        ("initial_stop", trade.initial_stop),
+        ("mfe_price", trade.mfe_price),
+        ("mae_price", trade.mae_price),
+    ):
+        if not isfinite(price):
+            raise ValueError(f"{field} must be finite, got {price}")
+    distance = abs(Fraction(trade.entry_price) - Fraction(trade.initial_stop))
+    if not distance:
+        raise ValueError("initial stop distance must be positive")
+    return (
+        _round_float(Fraction(trade.mfe_price) / distance, "mfe_r"),
+        _round_float(Fraction(trade.mae_price) / distance, "mae_r"),
+    )
 
 
 def profit_factor(net_pnls: Iterable[float], band: float) -> float:
