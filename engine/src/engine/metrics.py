@@ -67,13 +67,22 @@ def profit_factor(net_pnls: Iterable[float], band: float) -> float:
 def max_drawdown_pct(balance: Iterable[float], start_balance: float) -> float:
     """Return the largest realized peak-to-trough percentage, skipping NaN bars.
 
-    Balances are in account units. Seed the peak with positive start_balance.
+    Balances are in account units. Seed the peak with start_balance.
+    Raise ValueError for an infinite bar or a nonfinite or nonpositive start_balance.
     """
+    if not isfinite(start_balance) or start_balance <= 0:
+        raise ValueError(
+            f"start_balance must be finite and positive, got {start_balance}"
+        )
     peak = start_balance
     max_dd = 0.0
-    for bar_balance in balance:
+    for bar_index, bar_balance in enumerate(balance):
         if isnan(bar_balance):
             continue
+        if not isfinite(bar_balance):
+            raise ValueError(
+                f"Infinite balance at bar index {bar_index}: {bar_balance}"
+            )
         peak = max(peak, bar_balance)
         drawdown = (peak - bar_balance) / peak * 100
         max_dd = max(max_dd, drawdown)

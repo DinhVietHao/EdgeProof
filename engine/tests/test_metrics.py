@@ -66,3 +66,15 @@ def test_max_drawdown_skips_unsimulated_bars_and_seeds_the_peak() -> None:
     assert max_drawdown_pct([nan, 1200.0, 900.0, nan], 1000.0) == 25.0
     assert max_drawdown_pct([nan, nan], 1000.0) == 0.0
     assert worst_max_dd([10.0, 25.0, 0.0]) == 25.0
+
+
+@pytest.mark.parametrize("balance", [[nan, -inf], [1000.0, inf], [990.0, -inf]])
+def test_max_drawdown_rejects_infinite_balances(balance: list[float]) -> None:
+    with pytest.raises(ValueError, match="Infinite balance at bar index 1"):
+        max_drawdown_pct(balance, 1000.0)
+
+
+@pytest.mark.parametrize("start_balance", [0.0, -1.0, nan, inf])
+def test_max_drawdown_rejects_invalid_start_balance(start_balance: float) -> None:
+    with pytest.raises(ValueError, match="start_balance must be finite and positive"):
+        max_drawdown_pct([1000.0], start_balance)

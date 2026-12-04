@@ -150,4 +150,6 @@ of the full dataset.
 simulated bar. `MetricsConfig.parity()` selects the PF band and mean PF policy
 from §3. PF sums trade P&L left to right in close order, and mean PF sums
 unrounded PFs left to right in slice order. MaxDD seeds its peak with the
-starting balance and skips NaN bars. Worst maxDD is the largest slice maxDD.
+starting balance and skips NaN bars. Drawdown input must be finite or NaN (NaN
+bars are skipped); an infinite balance or a start balance that is not finite and
+positive raises ValueError (D-072). Worst maxDD is the largest slice maxDD.
