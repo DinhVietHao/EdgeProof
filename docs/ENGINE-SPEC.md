@@ -215,11 +215,16 @@ assumption is that labels mark H1 opens (`LABEL = "open"`).
   timezone database. From that cutoff onward, interpret the raw label as
   `Europe/Athens` wall time and convert with `zoneinfo` to `America/New_York`.
   The result is naive ET wall time. Raise `ValueError` for an ambiguous or
-  nonexistent Athens label, or one that maps to Saturday ET or Sunday before
-  17:00 ET.
+  nonexistent Athens label, or one that maps to the weekend closure from
+  Friday 17:00 ET inclusive to Sunday 18:00 ET exclusive.
 - An H1 open at or after 17:00 ET belongs to the following calendar date.
   That date keys D1, so a Sunday evening open belongs to Monday. W1 covers
   Monday–Friday session dates and uses that Monday's date as its key.
+- The builder raises `ValueError` unless ET H1 opens are strictly increasing
+  and on whole hours with zero minutes, seconds, and microseconds. With
+  whole-hour opens, the latest possible H1 open on a D1 session date is
+  16:00 ET, so every constituent has closed by the scheduled 17:00 ET close
+  of its D1 and W1 bars.
 - Each D1 and W1 bar has the first H1 open, highest high, lowest low, last H1
   close, summed volume, inclusive zero-based first and last H1 indices, and
   `n_h1`. Empty periods are omitted. Partial periods retain their actual `n_h1`.

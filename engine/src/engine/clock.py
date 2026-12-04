@@ -18,6 +18,7 @@ _LEGACY_OFFSET = timedelta(hours=7)
 _H1 = timedelta(hours=1)
 _DAY = timedelta(days=1)
 _SESSION_CUT = time(17)
+_SUNDAY_OPEN = time(18)
 _FRIDAY = 4
 _SATURDAY = 5
 _SUNDAY = 6
@@ -61,15 +62,18 @@ def raw_to_et(label: datetime | np.datetime64) -> datetime:
 
     NumPy timestamps can be passed directly from `Candles.ts` (minute units).
     Raise ValueError for invalid labels, ambiguous or nonexistent Athens wall
-    times, or ET labels on Saturday or before 17:00 on Sunday.
+    times, or ET labels from Friday 17:00 inclusive to Sunday 18:00 exclusive.
     """
     raw = label.item() if isinstance(label, np.datetime64) else label
     if not isinstance(raw, datetime) or raw.tzinfo is not None:
         raise ValueError(f"expected a naive XAU timestamp, got {label!r}")
 
     et = raw - _LEGACY_OFFSET if raw < _ATHENS_CUTOFF else _athens_to_et(raw)
-    if et.weekday() == _SATURDAY or (
-        et.weekday() == _SUNDAY and et.time() < _SESSION_CUT
+    weekday = et.weekday()
+    if (
+        (weekday == _FRIDAY and et.time() >= _SESSION_CUT)
+        or weekday == _SATURDAY
+        or (weekday == _SUNDAY and et.time() < _SUNDAY_OPEN)
     ):
         raise ValueError(f"XAU timestamp {raw} maps to closed market time {et} ET")
     return et
@@ -120,12 +124,8 @@ def _build_d1(candles: Candles, et_opens: Sequence[datetime]) -> tuple[PeriodBar
 
 
 def _build_w1(candles: Candles, d1: Sequence[PeriodBar]) -> tuple[PeriodBar, ...]:
-    # A Friday evening label would map to a Saturday session outside W1.
-    weekdays = (bar for bar in d1 if bar.period_start.weekday() <= _FRIDAY)
     bars = []
-    for monday, group in groupby(
-        weekdays, key=lambda bar: _week_start(bar.period_start)
-    ):
+    for monday, group in groupby(d1, key=lambda bar: _week_start(bar.period_start)):
         days = list(group)
         bars.append(
             _aggregate(candles, monday, days[0].first_h1_index, days[-1].last_h1_index)
@@ -157,10 +157,15 @@ def build_d1_w1(candles: Candles) -> HigherTimeframeBars:
     Take H1 candles with strictly increasing raw labels and preserve observed
     row indices. Empty periods are omitted and partial periods use the same ET
     close schedule as full ones. Raise ValueError for an invalid clock label
-    or H1 opens that fail to increase after conversion.
+    or ET H1 opens that are off the whole hour or fail to increase.
     """
     open_offset = timedelta(0) if LABEL == "open" else -_H1
-    et_opens = [raw_to_et(label) + open_offset for label in candles.ts]
+    et_opens = []
+    for label in candles.ts:
+        et_open = raw_to_et(label) + open_offset
+        if et_open.minute or et_open.second or et_open.microsecond:
+            raise ValueError(f"H1 open {et_open} ET must be on a whole hour")
+        et_opens.append(et_open)
     for previous, current in pairwise(et_opens):
         if current <= previous:
             raise ValueError(f"H1 open {current} ET must be after {previous} ET")

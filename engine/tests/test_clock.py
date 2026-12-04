@@ -1,12 +1,13 @@
 """Exercise the provisional XAU clock and scheduled D1/W1 closes."""
 
 from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import numpy as np
 import pytest
 from engine.clock import LABEL, PeriodBar, build_d1_w1, raw_to_et
-from engine.data import Candles
+from engine.data import Candles, read_candles_csv
 
 
 def _candles(*labels: str) -> Candles:
@@ -31,10 +32,10 @@ def _candles(*labels: str) -> Candles:
         ("2020-10-26T00:00", "2020-10-25T18:00"),
         ("2021-03-15T00:00", "2021-03-14T18:00"),
         ("2021-03-22T00:00", "2021-03-21T18:00"),
-        ("2021-03-29T00:00", "2021-03-28T17:00"),
-        ("2021-10-25T00:00", "2021-10-24T17:00"),
+        ("2021-03-29T01:00", "2021-03-28T18:00"),
+        ("2021-10-25T01:00", "2021-10-24T18:00"),
         ("2021-11-01T00:00", "2021-10-31T18:00"),
-        ("2021-11-08T00:00", "2021-11-07T17:00"),
+        ("2021-11-08T01:00", "2021-11-07T18:00"),
     ],
     ids=[
         "pre-cutoff",
@@ -54,17 +55,115 @@ def test_raw_to_et_maps_cutoff_and_us_eu_dst_weeks(raw: str, et: str) -> None:
 @pytest.mark.parametrize(
     ("raw", "reason"),
     [
-        ("2020-10-24T12:00", "closed market time"),
-        ("2021-03-20T12:00", "closed market time"),
-        ("2021-03-21T22:59", "closed market time"),
         ("2021-03-28T03:30", "nonexistent Europe/Athens"),
         ("2021-10-31T03:30", "ambiguous Europe/Athens"),
     ],
-    ids=["legacy-saturday", "athens-saturday", "sunday-before-open", "gap", "fold"],
+    ids=["gap", "fold"],
 )
 def test_raw_to_et_rejects_invalid_labels(raw: str, reason: str) -> None:
     with pytest.raises(ValueError, match=reason):
         raw_to_et(datetime.fromisoformat(raw))
+
+
+@pytest.mark.parametrize(
+    ("raw", "et"),
+    [
+        pytest.param("2020-10-17T00:00", "2020-10-16 17:00", id="legacy-fri-1700"),
+        pytest.param("2020-10-17T06:00", "2020-10-16 23:00", id="legacy-fri-2300"),
+        pytest.param("2020-10-17T19:00", "2020-10-17 12:00", id="legacy-sat"),
+        pytest.param("2020-10-19T00:00", "2020-10-18 17:00", id="legacy-sun-1700"),
+        pytest.param("2020-10-19T00:59", "2020-10-18 17:59", id="legacy-sun-1759"),
+        pytest.param("2021-03-19T23:00", "2021-03-19 17:00", id="athens-fri-1700"),
+        pytest.param("2021-03-20T05:00", "2021-03-19 23:00", id="athens-fri-2300"),
+        pytest.param("2021-03-20T18:00", "2021-03-20 12:00", id="athens-sat"),
+        pytest.param("2021-03-21T23:00", "2021-03-21 17:00", id="athens-sun-1700"),
+        pytest.param("2021-03-21T23:59", "2021-03-21 17:59", id="athens-sun-1759"),
+    ],
+)
+def test_weekend_closure_rejects_et_labels(raw: str, et: str) -> None:
+    with pytest.raises(ValueError, match=f"closed market time {et}:00 ET"):
+        build_d1_w1(_candles(raw))
+
+
+@pytest.mark.parametrize(
+    ("raw", "et", "session_day", "week_start"),
+    [
+        pytest.param(
+            "2020-10-16T23:00",
+            "2020-10-16T16:00",
+            "2020-10-16",
+            "2020-10-12",
+            id="legacy-fri-1600",
+        ),
+        pytest.param(
+            "2020-10-19T01:00",
+            "2020-10-18T18:00",
+            "2020-10-19",
+            "2020-10-19",
+            id="legacy-sun-1800",
+        ),
+        pytest.param(
+            "2020-10-20T00:00",
+            "2020-10-19T17:00",
+            "2020-10-20",
+            "2020-10-19",
+            id="legacy-mon-1700",
+        ),
+        pytest.param(
+            "2021-03-19T22:00",
+            "2021-03-19T16:00",
+            "2021-03-19",
+            "2021-03-15",
+            id="athens-fri-1600",
+        ),
+        pytest.param(
+            "2021-03-22T00:00",
+            "2021-03-21T18:00",
+            "2021-03-22",
+            "2021-03-22",
+            id="athens-sun-1800",
+        ),
+        pytest.param(
+            "2021-03-22T23:00",
+            "2021-03-22T17:00",
+            "2021-03-23",
+            "2021-03-22",
+            id="athens-mon-1700",
+        ),
+    ],
+)
+def test_session_boundaries_accept_et_opens(
+    raw: str, et: str, session_day: str, week_start: str
+) -> None:
+    candles = _candles(raw)
+    assert raw_to_et(candles.ts[0]) == datetime.fromisoformat(et)
+
+    result = build_d1_w1(candles)
+    assert [bar.period_start for bar in result.d1] == [date.fromisoformat(session_day)]
+    assert [bar.period_start for bar in result.w1] == [date.fromisoformat(week_start)]
+
+
+def test_builder_rejects_overlapping_h1_opens_loaded_from_csv(tmp_path: Path) -> None:
+    path = tmp_path / "overlapping.csv"
+    path.write_text(
+        "Date;Open;High;Low;Close;Volume\n"
+        "2020.10.23 23:30;1;1;1;1;1\n"
+        "2020.10.23 23:45;2;2;2;2;2\n",
+        encoding="utf-8",
+    )
+    candles = read_candles_csv(path, volume_kind="tick", timezone=None)
+    assert list(candles.ts) == [
+        np.datetime64("2020-10-23T23:30", "m"),
+        np.datetime64("2020-10-23T23:45", "m"),
+    ]
+
+    with pytest.raises(ValueError, match="H1 open 2020-10-23 16:30:00 ET.*whole hour"):
+        build_d1_w1(candles)
+
+
+def test_builder_rejects_single_off_hour_h1_open() -> None:
+    with pytest.raises(ValueError, match="H1 open 2021-03-19 16:30:00 ET.*whole hour"):
+        build_d1_w1(_candles("2021-03-19T22:30"))
 
 
 @pytest.mark.parametrize(
@@ -103,12 +202,11 @@ def test_session_bars_aggregate_ohlcv_and_turn_over_at_1700_et() -> None:
     assert LABEL == "open"
     result = build_d1_w1(
         _candles(
-            "2020-10-19T00:00",  # Sunday 17:00 ET belongs to Monday.
-            "2020-10-19T01:00",
+            "2020-10-19T01:00",  # Sunday 18:00 ET belongs to Monday.
+            "2020-10-19T02:00",
             "2020-10-19T23:00",  # Monday 16:00 ET closes at 17:00.
             "2020-10-20T00:00",  # Monday 17:00 ET belongs to Tuesday.
             "2020-10-23T23:00",  # Friday 16:00 ET closes the week.
-            "2020-10-24T00:00",  # Friday 17:00 ET is outside Monday–Friday W1.
             "2020-10-26T00:00",
         )
     )
@@ -119,15 +217,14 @@ def test_session_bars_aggregate_ohlcv_and_turn_over_at_1700_et() -> None:
         date(2020, 10, 19),
         date(2020, 10, 20),
         date(2020, 10, 23),
-        date(2020, 10, 24),
         date(2020, 10, 26),
     ]
     assert [bar.period_start for bar in result.w1] == [
         date(2020, 10, 19),
         date(2020, 10, 26),
     ]
-    assert result.last_closed_d1 == (-1, -1, 0, 0, 2, 2, 3)
-    assert result.last_closed_w1 == (-1, -1, -1, -1, 0, 0, 0)
+    assert result.last_closed_d1 == (-1, -1, 0, 0, 2, 2)
+    assert result.last_closed_w1 == (-1, -1, -1, -1, 0, 0)
 
 
 def test_early_close_friday_waits_for_scheduled_d1_and_w1_close() -> None:
