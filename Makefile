@@ -12,6 +12,7 @@ help:
 	@echo "lint-engine   Check engine lint, formatting and types"
 	@echo "test-engine   Run engine tests"
 	@echo "test-parity   Compare indicators against the local parity dataset"
+	@echo "parity-reference  Regenerate the trading-copilot reference files"
 	@echo "lint-api      Check API lint, formatting and types"
 	@echo "test-api      Run API tests"
 	@echo "lint-worker   Check worker lint, formatting and types"
@@ -35,7 +36,7 @@ test: test-web
 
 ci: check-docs lint test
 
-.PHONY: lint-engine test-engine test-parity lint-api test-api lint-worker test-worker lint-scripts test-scripts
+.PHONY: lint-engine test-engine test-parity parity-reference lint-api test-api lint-worker test-worker lint-scripts test-scripts
 
 lint-engine:
 	uv run --locked --managed-python ruff check engine
@@ -47,6 +48,26 @@ test-engine:
 
 test-parity:
 	uv run --locked --managed-python pytest engine/tests_parity
+
+parity-reference:
+	@set -eu; \
+	: "$${TRADING_COPILOT_DIR:?Set TRADING_COPILOT_DIR to the pinned trading-copilot checkout}"; \
+	: "$${EDGEPROOF_DATA_DIR:?Set EDGEPROOF_DATA_DIR to the local parity data directory}"; \
+	producer=$$(realpath "$$TRADING_COPILOT_DIR"); \
+	data=$$(realpath "$$EDGEPROOF_DATA_DIR"); \
+	head=$$(git -C "$$producer" rev-parse HEAD) || { echo "Cannot read trading-copilot HEAD" >&2; exit 1; }; \
+	if [ "$$head" != ee60ee3b8fe7d242bba1b906313cc0a9328d08a0 ]; then \
+		echo "Expected trading-copilot HEAD ee60ee3b8fe7d242bba1b906313cc0a9328d08a0, got $$head" >&2; exit 1; \
+	fi; \
+	status=$$(git -C "$$producer" status --porcelain); \
+	if [ -n "$$status" ]; then echo "The trading-copilot checkout is dirty" >&2; exit 1; fi; \
+	cd "$$producer/apps/backend"; \
+	TRADING_COPILOT_DIR="$$producer" ./node_modules/.bin/tsx \
+		"$(CURDIR)/engine/tests_parity/reference/trading_copilot_trades.ts" \
+		"$$data/XAU_1h_data.csv" "$$data/parity"; \
+	sha256sum "$$data/parity/trading-copilot-ee60ee3-signals.jsonl" \
+		"$$data/parity/trading-copilot-ee60ee3-trades.jsonl" \
+		"$$data/parity/trading-copilot-ee60ee3-summary.json"
 
 lint-api:
 	uv run --locked --managed-python ruff check api
