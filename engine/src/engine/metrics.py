@@ -82,27 +82,22 @@ class TradeStats:
     adequate: bool
 
 
-def _sample_sd(trades: Sequence[TradeRecord], mean_r: float) -> float:
+def _sample_variance(trades: Sequence[TradeRecord], mean_r: float) -> float:
     if len(trades) < 2:
         return nan
     squared_deviations = 0.0
     for trade in trades:
         deviation = trade.r_multiple - mean_r
         squared_deviations += deviation * deviation
-    return sqrt(squared_deviations / (len(trades) - 1))
+    return squared_deviations / (len(trades) - 1)
 
 
-def _required_trades(mean_r: float, sd_r: float) -> int | None:
+def _required_trades(mean_r: float, var_r: float, sd_r: float) -> int | None:
     if not (mean_r > 0 and isfinite(sd_r) and sd_r > 0):
         return None
     # D-074 uses a target t-statistic of 2 for the sample size estimate.
     target_t = 2
-    scaled = target_t * (sd_r / mean_r)
-    estimate = scaled * scaled
-    if 0 < estimate < inf:
-        return ceil(estimate)
-    # Preserve the integer result when the estimate overflows or underflows.
-    return ceil((target_t * Fraction(sd_r) / Fraction(mean_r)) ** 2)
+    return ceil(target_t**2 * Fraction(var_r) / Fraction(mean_r) ** 2)
 
 
 def trade_stats(trades: Sequence[TradeRecord], config: StatsConfig) -> TradeStats:
@@ -137,7 +132,8 @@ def trade_stats(trades: Sequence[TradeRecord], config: StatsConfig) -> TradeStat
     breakeven_rate = (
         loss_magnitude / breakeven_denominator if breakeven_denominator else nan
     )
-    sd_r = _sample_sd(trades, expectancy_r)
+    var_r = _sample_variance(trades, expectancy_r)
+    sd_r = sqrt(var_r)
     t_stat = expectancy_r / (sd_r / sqrt(n)) if sd_r > 0 else nan
     pooled_pf = (
         profit_factor((trade.net_pnl for trade in trades), band=0.0)
@@ -155,7 +151,7 @@ def trade_stats(trades: Sequence[TradeRecord], config: StatsConfig) -> TradeStat
         breakeven_win_rate=breakeven_rate,
         sd_r=sd_r,
         t_stat=t_stat,
-        required_trades=_required_trades(expectancy_r, sd_r),
+        required_trades=_required_trades(expectancy_r, var_r, sd_r),
         pooled_pf=pooled_pf,
         no_losing_trades=wins > 0 and losses == 0,
         adequate=n >= config.min_trades and t_stat >= config.min_t_stat,

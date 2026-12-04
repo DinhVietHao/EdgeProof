@@ -67,6 +67,18 @@ def test_trade_stats_mixed_sample_uses_sample_sd() -> None:
     assert not stats.no_losing_trades
 
 
+def test_trade_stats_required_trades_is_exactly_eight() -> None:
+    # R = 0, 2 gives a mean of 1 and sample variance of 2.
+    trades = [_trade(0.0, 0.0), _trade(2.0, 2.0)]
+    assert trade_stats(trades, StatsConfig.default()).required_trades == 8
+
+
+def test_trade_stats_required_trades_is_exactly_one() -> None:
+    # R = 1, 2, 3 gives a mean of 2 and sample variance of 1.
+    trades = [_trade(r, r) for r in (1.0, 2.0, 3.0)]
+    assert trade_stats(trades, StatsConfig.default()).required_trades == 1
+
+
 def test_trade_stats_rounds_required_trades_up() -> None:
     # R = 2, 1, 0, -1 gives a mean of 1/2 and sample variance 5/3.
     trades = [_trade(r, r) for r in (2.0, 1.0, 0.0, -1.0)]
