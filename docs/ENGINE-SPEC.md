@@ -51,3 +51,11 @@ Source: trading-copilot commit ee60ee3b8fe7d242bba1b906313cc0a9328d08a0, script 
 Raw, per slice — PF: 0.90 1.11 1.36 0.97 1.00 1.06 0.99 0.82 1.01 1.69 | trades: 219 264 222 200 197 203 164 224 198 143 | mean PF 1.09 | worst maxDD 42.5%.
 HTF-filtered — PF: 1.43 1.37 1.09 1.26 1.64 1.25 1.32 1.09 0.72 2.21 | trades: 61 61 77 51 41 50 45 60 50 47 | mean PF 1.34 | worst maxDD 21.3%.
 Parity tolerance: PF ±0.01, trades exact. Parity mode reproduces trading-copilot quirks (no gap fill, no swap, fixed cost). Production mode must follow §1 items 4–5. Add a production-mode golden only after the parity golden passes.
+
+## §5 Data and indicators
+- Candles: ts (minute resolution, no timezone), open, high, low, close, volume as float64; metadata volume_kind (tick | real | unknown), timezone (IANA name or unknown) and source sha256 (D-064).
+- Loader (fail closed): header `Date;Open;High;Low;Close;Volume`, Date `YYYY.MM.DD HH:MM`, finite numbers, strictly increasing timestamps, high ≥ max(open, close), low ≤ min(open, close), volume ≥ 0. Registered datasets also match sha256 and row count. Missing bars are not filled.
+- Registered datasets are read from the directory in `EDGEPROOF_DATA_DIR` and never committed.
+- Parity dataset `XAU_1h_data.csv`: volume_kind tick, inferred (spot gold trades OTC; trading-copilot notes describe OANDA tick volume); source feed unknown — Hào. Timezone unknown — Hào.
+- Indicators (production): SMA; WMA with weights 1…n oldest to newest; EMA seeded with the SMA of the first n values, α = 2/(n+1); RSI with Wilder smoothing seeded with the mean of the first n changes (avg loss 0 → 100; no gain and no loss → 50); ATR with Wilder smoothing, TR[0] = high − low, seeded with the mean of TR[1..n], first value at index n. Warm-up values are NaN; leading NaN input is allowed, later NaN input is rejected.
+- Parity ATR: seed = mean of TR[0..n−1], first value at index n−1 (§3 Reference strategy, P3). Indicator parity check against trading-copilot formulas: max abs diff ≤ 1e-9 and identical decision signs; bit identity is not required because summation order differs.

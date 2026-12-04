@@ -5,6 +5,7 @@ Run from the repository root:
 - Format check: `uv run --locked --managed-python ruff format --check engine`
 - Type check: `uv run --locked --managed-python mypy engine`
 - Test: `uv run --locked --managed-python pytest engine/tests`
+- Parity indicator test (needs `EDGEPROOF_DATA_DIR`): `make test-parity`
 
 Read [ENGINE-SPEC §1 Invariants](../docs/ENGINE-SPEC.md#1-invariants-must-hold-each-needs-a-test)
 and [§2 Golden / parity tests](../docs/ENGINE-SPEC.md#2-golden--parity-tests).

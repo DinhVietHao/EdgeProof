@@ -11,6 +11,7 @@ help:
 	@echo "ci            Run all local CI gates"
 	@echo "lint-engine   Check engine lint, formatting and types"
 	@echo "test-engine   Run engine tests"
+	@echo "test-parity   Compare indicators against the local parity dataset"
 	@echo "lint-api      Check API lint, formatting and types"
 	@echo "test-api      Run API tests"
 	@echo "lint-worker   Check worker lint, formatting and types"
@@ -34,7 +35,7 @@ test: test-web
 
 ci: check-docs lint test
 
-.PHONY: lint-engine test-engine lint-api test-api lint-worker test-worker lint-scripts test-scripts
+.PHONY: lint-engine test-engine test-parity lint-api test-api lint-worker test-worker lint-scripts test-scripts
 
 lint-engine:
 	uv run --locked --managed-python ruff check engine
@@ -43,6 +44,9 @@ lint-engine:
 
 test-engine:
 	uv run --locked --managed-python pytest engine/tests
+
+test-parity:
+	uv run --locked --managed-python pytest engine/tests_parity
 
 lint-api:
 	uv run --locked --managed-python ruff check api
