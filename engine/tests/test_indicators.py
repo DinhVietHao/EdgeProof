@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 from fractions import Fraction
+from math import fsum
 
 import numpy as np
 import pytest
@@ -152,6 +153,27 @@ def test_atr_wilder_seed_sums_left_to_right(seed: AtrSeed, first_seed_bar: int) 
 
 def test_sma_hand_values() -> None:
     np.testing.assert_array_equal(sma([1, 2, 3, 4], 2), [np.nan, 1.5, 2.5, 3.5])
+
+
+def test_sma_sums_each_window_oldest_to_newest() -> None:
+    prices = [1e16, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, -1e16, 3.0]
+    n = 9
+    actual = sma(prices, n)
+
+    assert np.isnan(actual[: n - 1]).all()
+    for end in range(n, len(prices) + 1):
+        window = prices[end - n : end]
+        total = 0.0
+        for value in window:
+            total += value
+
+        # The first window distinguishes the reference fold from other reductions.
+        if end == n:
+            assert total != np.sum(window)
+            assert total / n != np.mean(window)
+            assert total != fsum(window)
+            assert total != sum(window)
+        assert actual[end - 1] == total / n
 
 
 @pytest.mark.parametrize(
