@@ -137,6 +137,7 @@ an early stop. It also holds final balance, counters, configuration, and one
 `ExitFill` values and any swap. Exit reasons are `sl`, `breakeven_sl`, `tp1`,
 `tp2`, `max_hold`, and `end_of_data`. The R-multiple is net P&L divided by initial
 price risk × contract size × initial lots.
+`SimResult.equity` holds, at every bar where `balance` is written, that balance plus the gross floating P&L of lots still open at the bar's close ((close − entry) × side × contract size × remaining lots); pending orders add nothing, and positions dropped by `discard` stay in the last bar's equity. Trade records and open positions carry MFE and MAE in price units (≥ 0): each managed bar before the final exit adds its full high and low; the final exit bar adds only the exit price (D-074).
 
 ## §7 Slicing and metrics
 
@@ -153,3 +154,4 @@ unrounded PFs left to right in slice order. MaxDD seeds its peak with the
 starting balance and skips NaN bars. Drawdown input must be finite or NaN (NaN
 bars are skipped); an infinite balance or a start balance that is not finite and
 positive raises ValueError (D-072). Worst maxDD is the largest slice maxDD.
+Equity maxDD applies the same rule to `SimResult.equity`. `trade_stats` reads closed trades in close order and reports count, win rate (net P&L > 0), average winning and losing R, expectancy R, breakeven win rate |avg loss R| / (avg win R + |avg loss R|), sample SD of R, t = expectancy / (SD / √n), required trades ⌈4 · (SD / expectancy)²⌉ when expectancy > 0 and SD > 0, and pooled PF over all trades with no band (at least one win and no losses → infinite, flagged; no wins and no losses → NaN). A sample is adequate when n ≥ 30 and t ≥ 2 (`StatsConfig.default()`). Production results are read in R; `MetricsConfig.parity()` serves parity only (D-074).

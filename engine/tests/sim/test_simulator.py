@@ -61,6 +61,85 @@ def _limit(bar: int = 0) -> OrderIntent:
     return replace(_market(bar), kind="limit", limit_price=98, stop_loss=88)
 
 
+def _short_market() -> OrderIntent:
+    return replace(_market(), direction="short", stop_loss=110, tp1=90, tp2=80)
+
+
+def test_equity_equals_balance_while_only_a_pending_order_exists(
+    config: SimConfig,
+) -> None:
+    result = _run([FLAT, FLAT], config, [_limit()])
+    assert result.trades == ()
+    assert result.open_at_end == ()
+    np.testing.assert_array_equal(result.equity, result.balance)
+    with pytest.raises(ValueError, match="WRITEABLE"):
+        result.equity.setflags(write=True)
+
+
+@pytest.mark.parametrize(
+    ("intent", "managed_bar"),
+    [(_market(), (100, 109, 98, 106)), (_short_market(), (100, 102, 91, 94))],
+    ids=["long", "short"],
+)
+def test_equity_marks_signal_close_position_and_keeps_discarded_float(
+    config: SimConfig, intent: OrderIntent, managed_bar: OHLC
+) -> None:
+    result = _run([(100, 160, 80, 100), managed_bar], config, [intent])
+    (position,) = result.open_at_end
+    assert position.fill_bar == 0
+    np.testing.assert_array_equal(result.balance, [1000, 1000])
+    # Entry at 100 contributes zero on bar 0 and a favorable 6 × 100 × .02 on bar 1.
+    np.testing.assert_array_equal(result.equity, [1000, 1012])
+    assert (position.mfe_price, position.mae_price) == (9, 2)
+
+
+@pytest.mark.parametrize(
+    ("intent", "partial_bar", "stop_bar"),
+    [
+        (_market(), (100, 114, 96, 107), (100, 125, 84, 100)),
+        (_short_market(), (100, 104, 86, 93), (100, 116, 75, 100)),
+    ],
+    ids=["long", "short"],
+)
+def test_excursions_use_full_partial_bar_and_only_sl_price_on_final_bar(
+    config: SimConfig, intent: OrderIntent, partial_bar: OHLC, stop_bar: OHLC
+) -> None:
+    result = _run([(100, 160, 80, 100), partial_bar, stop_bar], config, [intent])
+    (trade,) = result.trades
+    assert [(fill.bar, fill.reason) for fill in trade.exits] == [(1, "tp1"), (2, "sl")]
+    assert (trade.mfe_price, trade.mae_price) == (14, 10)
+    # Balance gains a net 9.55 at TP1. Equity adds 7 for the remaining .01 lot.
+    assert result.balance[1] == pytest.approx(1009.55)
+    assert result.equity[1] == pytest.approx(1016.55)
+    assert result.equity[2] == result.balance[2]
+
+
+def test_max_hold_excursions_use_only_final_close(config: SimConfig) -> None:
+    bars = [FLAT, (100, 103, 98, 100), (100, 119, 91, 96)]
+    result = _run(bars, replace(config, max_hold_bars=2), [_market()])
+    (trade,) = result.trades
+    assert [fill.reason for fill in trade.exits] == ["tp1", "max_hold"]
+    assert (trade.mfe_price, trade.mae_price) == (3, 4)
+
+
+def test_early_balance_stop_finish_uses_only_final_close(config: SimConfig) -> None:
+    bars = [FLAT, (100, 106, 89, 95), TARGETS]
+    large_long = replace(_market(), risk_fraction=1)
+    short = replace(_short_market(), stop_loss=120, tp1=85)
+    result = _run(
+        bars, replace(config, end_of_data="close_at_last_close"), [large_long, short]
+    )
+    assert result.stopped_at_bar == 2
+    assert result.open_at_end == ()
+    stopped, liquidated = result.trades
+    assert stopped.exits[-1].reason == "sl"
+    assert liquidated.exits[-1].reason == "end_of_data"
+    assert (liquidated.mfe_price, liquidated.mae_price) == (5, 0)
+    # The long costs 1045. The short nets 5 - .45 on the last simulated bar.
+    np.testing.assert_allclose(result.balance, [1000, -40.45, np.nan])
+    np.testing.assert_array_equal(result.equity, result.balance)
+
+
 def _money(fill: ExitFill, gross: Fraction, cost: Fraction) -> None:
     assert fill.gross_pnl == pytest.approx(float(gross))
     assert fill.cost == pytest.approx(float(cost))
@@ -358,6 +437,8 @@ def test_discard_retains_realized_partial_in_balance(config: SimConfig) -> None:
     assert result.final_balance == pytest.approx(
         float(Fraction(1000 + 10) - Fraction(45, 100))
     )
+    assert (position.mfe_price, position.mae_price) == (12, 1)
+    assert result.equity[-1] == pytest.approx(1018.55)
 
 
 def test_end_of_data_closes_remainder_with_cost(config: SimConfig) -> None:
@@ -372,6 +453,8 @@ def test_end_of_data_closes_remainder_with_cost(config: SimConfig) -> None:
     assert (partial.reason, terminal.reason, terminal.bar) == ("tp1", "end_of_data", 1)
     _money(terminal, Fraction(9), Fraction(45, 100))
     assert result.balance[1] == pytest.approx(float(Fraction(1019) - Fraction(9, 10)))
+    assert (trade.mfe_price, trade.mae_price) == (9, 0)
+    np.testing.assert_array_equal(result.equity, result.balance)
 
 
 def test_breakeven_stop_first_applies_next_bar_with_cost(config: SimConfig) -> None:
@@ -470,6 +553,7 @@ def test_balance_stop_leaves_unsimulated_bars_nan(config: SimConfig) -> None:
     assert result.ignored_intents == 1
     assert result.final_balance == pytest.approx(float(Fraction(-45)))
     np.testing.assert_allclose(result.balance, [np.nan, 1000, -45, np.nan])
+    np.testing.assert_array_equal(result.equity, result.balance)
 
 
 def test_config_rejects_nonpositive_values(config: SimConfig) -> None:
@@ -523,4 +607,5 @@ def test_runs_compare_equal_with_nan_balances_and_distinct_cost_arrays(
     first = _run(bars, replace(config, start_bar=1, costs=first_costs), [_market(1)])
     second = _run(bars, replace(config, start_bar=1, costs=second_costs), [_market(1)])
     assert first == second
+    assert first != replace(second, equity=np.array([np.nan, 1000, 1000]))
     assert first.cost_free
