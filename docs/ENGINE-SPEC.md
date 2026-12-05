@@ -794,3 +794,55 @@ hit is a failure.
 ### H-044B Growing pullbacks
 
 Return `report_only` without evaluating candles.
+
+## §16 Validation report
+
+`engine.cards.assemble_validation_report(inputs, verdicts, provenance)`
+assembles a frozen report from completed results keyed by versioned
+hypothesis ID. Supply the ×1 and ×2 card runs (§12 Card runs), the ×1
+baseline (§13 Card baselines), the book-claim result (§15 Book-claim
+checks), and the verdicts in declared family order (§14 Card verdicts).
+The assembler reads no datasets and performs no evaluations.
+
+Provenance records the dataset SHA-256, row count, first and last raw
+bar timestamps, Git HEAD SHA, installed engine version, Python and NumPy
+versions, ordered family with M and card version tags, rules package,
+root seed, k, D-089 ×1 cost parameters and the ×2 factor (§9 Cost stress).
+Every card records all V1–V6 fields, including the yearly rows and gap
+flags, both runs' counters, the ×2 count and mean R, all baseline fields
+and its ordered replicate records, and the book-claim populations
+including pooled counts and shares.
+
+Report the declared family and any superseded versions. Report required
+draw and available pool counts as integers for each side and identify
+the ET years carrying a gap flag from §14. When the ×1 spread and
+slippage are constant across all bars, include a note with both values.
+Include the batch's declared disclosures. For batch 1, these cover the
+H-043 anchor correction after an engineering run (D-098, D-100), the
+provisional H1 label clock (D-083), and the unavailable M15 checks (D-085).
+
+The JSON renderer sorts keys and preserves round-trip float values using
+Python's float representation. Encode positive infinity as the string
+`"+inf"` and raise `ValueError` naming the field for NaN or negative
+infinity. Both formats use UTF-8, LF and a trailing newline. Markdown
+displays R and p with four decimals using Python format. Its single
+plain-language verdict sentence per card reads “Edge beats its own random
+baseline after Holm correction, with enough trades and stable years.”
+for a pass, “No demonstrated edge:” followed by the deciding checks
+for a fail, and “Not enough evidence either way:” followed by the
+deciding checks for an inconclusive verdict. Markdown is never used as
+input to calculations.
+
+Run the batch from a clean checkout with
+`uv run --locked --managed-python python -m engine.cards.batch1 --data-dir <dir> --out-dir <dir> [--k N]`.
+The runner verifies Git status and HEAD and loads the registered
+`XAU_1h_data.csv` from the supplied data directory. Batch 1 declares
+H-041@R11, H-042@R11, H-043@R11, H-044A@R11, and H-044B@R11 in that order
+with M = 5 and no superseded versions. Its rules package is R12a. Each
+baseline and book claim uses root seed 2026, and k defaults to 2000.
+The runner uses `card_costs` and `card_sim_config` at ×1 and applies
+`stressed_costs` at ×2. It writes `batch1-report.json`,
+`batch1-report.md` and `batch1-runlog.json` in the supplied output
+directory. The reports contain no wall-clock or timing values, so
+identical inputs produce identical report bytes. Elapsed time appears
+only in the run log.
