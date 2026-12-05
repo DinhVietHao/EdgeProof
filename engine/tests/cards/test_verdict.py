@@ -5,6 +5,8 @@ from dataclasses import replace
 from datetime import datetime
 from fractions import Fraction
 from math import inf, nextafter, sqrt
+from random import Random
+from sys import float_info
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -27,6 +29,7 @@ from engine.cards import (
     card_verdicts,
     run_card,
 )
+from engine.cards._verdict import _sqrt_report_float
 from engine.clock import build_h4
 from engine.cost_stress import stressed_costs
 from engine.data import Candles
@@ -154,6 +157,58 @@ def test_sample_rule_boundaries(
     """Use the sample SD and enforce the inclusive count floor."""
     data, fills = _years({2011: returns})
     assert _evaluate(data, card_input, fills).sample == expected
+
+
+@pytest.mark.parametrize(
+    ("second_return", "expected_sd"),
+    [
+        (0.1, 0.07071067811865475),
+        (1e-200, 7.071067811865475e-201),
+        (1e200, 7.071067811865475e199),
+    ],
+    ids=["ordinary", "variance-underflows", "variance-overflows"],
+)
+def test_sample_sd_rounds_the_exact_variance_root(
+    card_input: CardVerdictInput, second_return: float, expected_sd: float
+) -> None:
+    """Keep the correctly rounded SD across the range of the exact variance."""
+    data, fills = _years({2011: [0.0, second_return]})
+    assert _evaluate(data, card_input, fills).sample.sd == expected_sd
+
+
+def test_fraction_square_root_rounds_at_exact_squared_midpoints() -> None:
+    """Verify random roots and midpoint ties using exact rational bounds."""
+    rng = Random(2026)
+    variances = [
+        Fraction(rng.getrandbits(180), rng.randrange(1 << 179, 1 << 180))
+        * Fraction(2) ** (2 * rng.randint(-1075, 1023))
+        for _ in range(1024)
+    ]
+    # Include ties and values closer to a midpoint than the integer step.
+    for lower in (0.0, 1.0, nextafter(1.0, inf)):
+        midpoint = (Fraction(lower) + Fraction(nextafter(lower, inf))) / 2
+        offset = midpoint**2 / (1 << 120)
+        variances.extend((midpoint**2 - offset, midpoint**2, midpoint**2 + offset))
+
+    for variance in variances:
+        root = _sqrt_report_float(variance)
+        exact_root = Fraction(root)
+        lower_midpoint = (Fraction(nextafter(root, -inf)) + exact_root) / 2
+        upper_midpoint = (exact_root + Fraction(nextafter(root, inf))) / 2
+        assert lower_midpoint <= 0 or variance >= lower_midpoint**2
+        assert variance <= upper_midpoint**2
+        if lower_midpoint >= 0 and variance == lower_midpoint**2:
+            assert root == float(lower_midpoint)
+        if variance == upper_midpoint**2:
+            assert root == float(upper_midpoint)
+
+
+def test_fraction_square_root_rounds_at_overflow_boundary() -> None:
+    """Return infinity at the midpoint beyond the largest finite float."""
+    largest = Fraction(float_info.max)
+    midpoint = (largest + (1 << float_info.max_exp)) / 2
+    assert _sqrt_report_float(midpoint**2 - 1) == float_info.max
+    assert _sqrt_report_float(midpoint**2) == inf
 
 
 @pytest.mark.parametrize(
@@ -454,6 +509,18 @@ def test_holm_rejects_at_exact_alpha(
     raw_p = 1 / (k + 1)
     assert boundary.holm == HolmResult(raw_p, raw_p, 1, 0.05, "pass")
     assert boundary.verdict == "pass"
+
+
+def test_holm_uses_completed_replays_when_configured_k_is_larger(
+    card_input: CardVerdictInput,
+) -> None:
+    """Use the 18 completed replays to decide V4 with configured k of 39."""
+    data, fills = _years({2011: [1.0] * 100})
+    completed = _with_baseline_tail(card_input, 0, 18)
+    item = replace(completed, baseline=replace(completed.baseline, k=39))
+    result = _evaluate(data, item, fills)
+    assert result.sample.status == "pass"
+    assert result.holm == HolmResult(1 / 19, 1 / 19, 1, 1 / 19, "fail")
 
 
 def test_exact_tail_matches_reported_baseline_p_for_each_replay_outcome() -> None:

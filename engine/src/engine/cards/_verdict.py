@@ -6,7 +6,8 @@ from dataclasses import dataclass
 from datetime import UTC, timedelta
 from fractions import Fraction
 from itertools import pairwise
-from math import inf, sqrt
+from math import inf, isqrt
+from sys import float_info
 from typing import Literal
 from zoneinfo import ZoneInfo
 
@@ -21,6 +22,7 @@ from engine.sim import StopIntent, TradeRecord
 
 _MIN_SAMPLE = 100
 _SAMPLE_SD_MULTIPLIER = 2
+_SQRT_BIT_WIDTH = 2 * float_info.mant_dig + 3
 _MIN_YEAR_TRADES = 10
 _MIN_QUALIFYING_YEARS = 8
 _POSITIVE_YEAR_NUMERATOR = 3
@@ -147,6 +149,28 @@ def _nonnegative_report_float(value: Fraction) -> float:
         return inf
 
 
+def _sqrt_report_float(value: Fraction) -> float:
+    """Round the square root of a nonnegative fraction to binary64.
+
+    Return infinity when the correctly rounded result exceeds the finite range.
+    """
+    numerator, denominator = value.numerator, value.denominator
+    # CPython statistics.stdev uses round-to-odd with at least two extra bits
+    # to preserve the side of each float midpoint through the final rounding.
+    shift = (numerator.bit_length() - denominator.bit_length() - _SQRT_BIT_WIDTH) // 2
+    if shift >= 0:
+        denominator <<= 2 * shift
+    else:
+        numerator <<= -2 * shift
+
+    root = isqrt(numerator // denominator)
+    rounded = root | (root * root * denominator != numerator)
+    try:
+        return (rounded << shift) / 1 if shift >= 0 else rounded / (1 << -shift)
+    except OverflowError:
+        return inf
+
+
 def _sample_rule(returns: Sequence[float]) -> SampleRule:
     n = len(returns)
     if not n:
@@ -157,7 +181,7 @@ def _sample_rule(returns: Sequence[float]) -> SampleRule:
     deviations = (value - mean for value in exact)
     sum_squared = sum((deviation * deviation for deviation in deviations), Fraction())
     variance = sum_squared / (n - 1) if n > 1 else None
-    sd = sqrt(_nonnegative_report_float(variance)) if variance is not None else None
+    sd = _sqrt_report_float(variance) if variance is not None else None
     reported_mean = float(mean)
     if mean <= 0:
         return SampleRule(n, reported_mean, sd, None, "fail")
