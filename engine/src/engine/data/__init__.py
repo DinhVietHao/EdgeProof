@@ -20,9 +20,29 @@ type VolumeKind = Literal["tick", "real", "unknown"]
 type Prices = tuple[float, float, float, float, float]
 
 _HEADER = ["Date", "Open", "High", "Low", "Close", "Volume"]
-_DATE_PATTERN = re.compile(r"[0-9]{4}\.[0-9]{2}\.[0-9]{2} [0-9]{2}:[0-9]{2}")
+_HEADER_TEXT = ";".join(_HEADER)
+_DATE_SHAPE = r"[0-9]{4}\.[0-9]{2}\.[0-9]{2} [0-9]{2}:[0-9]{2}"
+_DATE_PATTERN = re.compile(_DATE_SHAPE)
 _DATE_FORMAT = "%Y.%m.%d %H:%M"
 _DATA_DIR_ENV = "EDGEPROOF_DATA_DIR"
+
+# The bulk reader handles unquoted ASCII records with short, plain decimals.
+# Bounding the field width also lets it honor csv.reader's active field limit.
+_PLAIN_DIGITS = 16
+_PLAIN_FIELD_LIMIT = 2 * _PLAIN_DIGITS + 2  # Sign, decimal point, and both digit runs.
+_DIGITS = rb"[0-9]{1,%d}" % _PLAIN_DIGITS
+_PLAIN_NUMBER = rb"-?" + _DIGITS + rb"(?:\." + _DIGITS + rb")?"
+_PLAIN_HEADER = re.compile(rb"(?:\xef\xbb\xbf)?" + _HEADER_TEXT.encode() + rb"\r?\n")
+_PLAIN_ROWS = re.compile(
+    rb"(?:(?!0000)"
+    + _DATE_SHAPE.encode()
+    + (b";" + _PLAIN_NUMBER) * 5
+    + rb"(?:\r?\n|\Z))+"
+)
+_SCAN_BYTES = 256 * 1024
+_PRICE_FIELDS = [(name.lower(), np.float64) for name in _HEADER[1:]]
+_PLAIN_DTYPE = np.dtype([("date", "S16"), *_PRICE_FIELDS])
+_VALIDATED_DTYPE = np.dtype([("ts", "datetime64[m]"), *_PRICE_FIELDS])
 
 
 class CandleDataError(ValueError):
@@ -134,8 +154,8 @@ def _csv_rows(path: Path, raw: bytes) -> Iterator[tuple[str, list[str]]]:
         stream = io.StringIO(raw.decode("utf-8-sig"), newline="")
     except UnicodeDecodeError as error:
         raise CandleDataError(f"{path}: {error}") from error
-    if stream.readline().rstrip("\r\n") != ";".join(_HEADER):
-        raise CandleDataError(f"{path}: expected header {';'.join(_HEADER)}")
+    if stream.readline().rstrip("\r\n") != _HEADER_TEXT:
+        raise CandleDataError(f"{path}: expected header {_HEADER_TEXT}")
     reader = csv.reader(stream, delimiter=";", strict=True)
     try:
         for row in reader:
@@ -144,27 +164,93 @@ def _csv_rows(path: Path, raw: bytes) -> Iterator[tuple[str, list[str]]]:
         raise CandleDataError(f"{path}:{reader.line_num + 1}: {error}") from error
 
 
-def _read_rows(path: Path, raw: bytes) -> tuple[list[datetime], list[Prices]]:
-    timestamps: list[datetime] = []
-    values: list[Prices] = []
+def _validated_rows(
+    path: Path, raw: bytes
+) -> Iterator[tuple[datetime, float, float, float, float, float]]:
+    previous: datetime | None = None
     for location, row in _csv_rows(path, raw):
         timestamp, prices = _parse_row(row, location)
-        if timestamps and timestamp <= timestamps[-1]:
+        if previous is not None and timestamp <= previous:
             raise CandleDataError(f"{location}: Date {row[0]!r} is not increasing")
-        timestamps.append(timestamp)
-        values.append(prices)
-    if not values:
+        previous = timestamp
+        yield (timestamp, *prices)
+    if previous is None:
         raise CandleDataError(f"{path}: expected at least one data row")
-    return timestamps, values
+
+
+def _plain_data_start(raw: bytes) -> int | None:
+    header = _PLAIN_HEADER.match(raw)
+    if header is None or header.end() == len(raw):
+        return None
+    start = header.end()
+    offset = start
+    # Match blocks ending on record boundaries to bound the regex's working memory.
+    while offset < len(raw):
+        end = len(raw)
+        if end - offset > _SCAN_BYTES:
+            end = raw.rfind(b"\n", offset, offset + _SCAN_BYTES) + 1
+        if end <= offset or _PLAIN_ROWS.fullmatch(raw, offset, end) is None:
+            return None
+        offset = end
+    return start
+
+
+def _read_plain_columns(
+    raw: bytes,
+) -> tuple[NDArray[np.datetime64], NDArray[np.void]] | None:
+    if csv.field_size_limit() < _PLAIN_FIELD_LIMIT:
+        return None
+    start = _plain_data_start(raw)
+    if start is None:
+        return None
+    stream = io.BytesIO(raw)
+    stream.seek(start)
+    try:
+        rows = np.loadtxt(
+            stream,
+            delimiter=";",
+            comments=None,
+            dtype=_PLAIN_DTYPE,
+            ndmin=1,
+            encoding="ascii",
+        )
+        # The lexical pass requires four year digits and excludes NumPy's year zero.
+        ts = np.strings.replace(rows["date"], b".", b"-").astype("datetime64[m]")
+    except ValueError:
+        return None
+    open_, high, low, close = (rows[name] for name in ("open", "high", "low", "close"))
+    # The bounded plain decimals are finite. Check the remaining candle invariants.
+    if (
+        np.any(ts[1:] <= ts[:-1])
+        or np.any(high < np.maximum(open_, close))
+        or np.any(low > np.minimum(open_, close))
+        or np.any(rows["volume"] < 0)
+    ):
+        return None
+    return ts, rows
 
 
 def _parse(
     path: Path, raw: bytes, digest: str, volume_kind: VolumeKind, timezone: str | None
 ) -> Candles:
-    timestamps, values = _read_rows(path, raw)
-    ts = np.array(timestamps, dtype="datetime64[m]")
-    open_, high, low, close, volume = np.array(values, dtype=np.float64).T
-    return Candles(ts, open_, high, low, close, volume, volume_kind, timezone, digest)
+    plain = _read_plain_columns(raw)
+    if plain is None:
+        # Use strict CSV rules and preserve the original first-error diagnostics.
+        rows = np.fromiter(_validated_rows(path, raw), dtype=_VALIDATED_DTYPE)
+        ts = rows["ts"]
+    else:
+        ts, rows = plain
+    return Candles(
+        ts,
+        rows["open"],
+        rows["high"],
+        rows["low"],
+        rows["close"],
+        rows["volume"],
+        volume_kind,
+        timezone,
+        digest,
+    )
 
 
 def read_candles_csv(
