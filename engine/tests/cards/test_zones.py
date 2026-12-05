@@ -304,7 +304,7 @@ def test_h042_removes_dead_zone_before_same_bar_overlapping_fix(
     bottom, top = (10, 12) if side == "long" else (88, 90)
     incoming_bottom, incoming_top = (11, 12) if side == "long" else (88, 89)
     original_breakout = 20 if flipped else 19
-    opposite = "short" if side == "long" else "long"
+    opposite: Direction = "short" if side == "long" else "long"
     original_side = opposite if flipped else side
     assert result.zones == (
         Zone(0, bottom, top, 17, (), original_breakout, original_side, flipped),
