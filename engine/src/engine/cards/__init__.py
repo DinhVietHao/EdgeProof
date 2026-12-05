@@ -1,4 +1,4 @@
-"""Batch-1 research signals and runs, and H-001 swing state."""
+"""Batch-1 research signals, runs and verdicts, and H-001 swing state."""
 
 from collections.abc import Iterable
 
@@ -30,12 +30,28 @@ from engine.cards._types import (
     _Prices,
     _SideBars,
 )
+from engine.cards._verdict import (
+    BookClaimStatus,
+    CardVerdict,
+    CardVerdictInput,
+    CostStressReport,
+    HolmResult,
+    QualifyingYearsCheck,
+    RecentYearsCheck,
+    SampleRule,
+    VerdictCheck,
+    VerdictStatus,
+    YearlyStability,
+    YearResult,
+    card_verdicts,
+)
 from engine.clock import build_h4
 from engine.data import Candles
 from engine.indicators import atr
 
 __all__ = [
     "Batch1Signals",
+    "BookClaimStatus",
     "Card",
     "CardBaselineReplicate",
     "CardBaselineResult",
@@ -43,13 +59,25 @@ __all__ = [
     "CardRunCounters",
     "CardSignal",
     "CardTrade",
+    "CardVerdict",
+    "CardVerdictInput",
+    "CostStressReport",
+    "HolmResult",
     "Pivot",
+    "QualifyingYearsCheck",
+    "RecentYearsCheck",
+    "SampleRule",
     "SwingSeries",
+    "VerdictCheck",
+    "VerdictStatus",
+    "YearResult",
+    "YearlyStability",
     "Zone",
     "batch1_signals",
     "card_baseline",
     "card_costs",
     "card_sim_config",
+    "card_verdicts",
     "run_card",
     "swing_series",
 ]

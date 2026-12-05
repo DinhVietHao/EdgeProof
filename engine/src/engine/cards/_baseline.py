@@ -1,5 +1,6 @@
 """Seeded, side-matched random baselines for batch-1 card runs."""
 
+from collections.abc import Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import partial
@@ -23,7 +24,7 @@ from engine.cards._types import Card, CardSignal, FloatArray
 from engine.clock import build_h4
 from engine.data import Candles
 from engine.indicators import atr
-from engine.sim import SimConfig
+from engine.sim import SimConfig, StopIntent, TradeRecord
 
 _DEFAULT_REPLICATES = 2_000
 
@@ -107,13 +108,16 @@ class _Sampling:
                 )
 
 
-def _score(run: CardRun) -> tuple[float | None, int]:
-    returns = [
-        trade.r_multiple
-        for trade in run.sim.trades
-        if trade.exits[-1].reason in ("sl", "tp")
-    ]
+def _scored_trades(run: CardRun) -> Iterator[TradeRecord[StopIntent]]:
+    return (trade for trade in run.sim.trades if trade.exits[-1].reason in ("sl", "tp"))
+
+
+def _score_returns(returns: Sequence[float]) -> tuple[float | None, int]:
     return (fmean(returns) if returns else None), len(returns)
+
+
+def _score(run: CardRun) -> tuple[float | None, int]:
+    return _score_returns([trade.r_multiple for trade in _scored_trades(run)])
 
 
 def _draw(
