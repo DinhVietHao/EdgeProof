@@ -74,6 +74,8 @@ is the rollover mask type.
 | Field | `SimConfig.parity()` | Production |
 | --- | --- | --- |
 | `start_balance` | 1000 | Explicit positive account balance |
+| `sizing_balance` | `None` | `None` uses realized balance at each fill. A finite positive value supplies a fixed sizing balance in account units. |
+| `stop_on_ruin` | `True` | Stop before a bar when realized balance is nonpositive. `False` allows processing through the last bar. |
 | `contract_size` | 100 | Explicit positive units per lot |
 | `start_bar` | 200 | Explicit first simulated bar index |
 | `max_hold_bars` | 120 | Explicit positive holding period or `None` for no holding cap |
@@ -86,7 +88,8 @@ is the rollover mask type.
 | `max_open` | `None` | Optional combined cap on open positions and pending orders |
 | `end_of_data` | `discard` | Explicit `discard` or `close_at_last_close` |
 
-1. Stop before processing a bar if balance is nonpositive.
+1. If `stop_on_ruin` is `True`, stop before processing a bar when balance is
+   nonpositive.
 2. Fill pending orders in creation order. Markets fill at the next open and
    limits at their fixed price on a touch. The limit's final eligible bar is
    the signal bar plus `max_pending_bars`. Check the touch before expiring it.
@@ -96,11 +99,15 @@ is the rollover mask type.
    short, or if per-lot risk (absolute fill-to-stop distance × contract size)
    fails the `> 0` check. Increment `rejected_at_fill` without opening a
    position, recording an exit, or changing balance. Size other fills as
-   balance × risk fraction / per-lot risk. With a configured step, compute
+   sizing basis × risk fraction / per-lot risk. Use `sizing_balance` when
+   supplied and the current realized balance otherwise. With a configured step,
+   compute
    `n = floor(Fraction(lot) / Fraction(str(step)) + Fraction(1, 10**9))`
    and use `float(n × Fraction(str(step)))`.
    Then cap at `max_lot` if configured and raise to `min_lot`. The cap also
    applies when a valid fill is close to SL.
+   For a non-finite raw lot, skip the step floor and use the configured
+   `max_lot` before applying `min_lot`, or raise `ValueError` if no cap exists.
 3. Manage open positions in position creation order. Pending fills start at
    age one. Limit, SL, and TP touches include equality. Check the existing
    SL first. `at_level` exits at SL. With `at_open`, use the open only if it
@@ -466,8 +473,8 @@ mirrors the colours and uses highs.
 from `batch1_signals` and runs one card with a fresh policy on `run_policy`
 (§6 Simulator). The policy consumes simulator events in order before it
 evaluates that bar's signals. It uses the signal's bid entry and stop in a
-`StopIntent` for the next bar, with 1% of balance at risk and a single full
-target at 2R. Count each final-bar signal in `no_next_bar` and exclude it
+`StopIntent` for the next bar, with 1% of the sizing basis at risk and a
+single full target at 2R. Count each final-bar signal in `no_next_bar` and exclude it
 from lifecycle selection.
 
 ### Execution costs and preset (D-089)
@@ -482,8 +489,13 @@ three when bar i's session date is Wednesday. Long swap is zero on other
 bars. A multi-day data gap or holiday produces one rollover charge at the
 observed session transition.
 
-`card_sim_config(costs)` starts at bar zero with 10,000 in balance and
-100 units per lot. The minimum and increment are both 0.01 lots, with no
+`card_sim_config(costs)` starts at bar zero with 10,000 in balance, a fixed
+sizing balance of 10,000, and 100 units per lot. With `stop_on_ruin=False`,
+the run processes through the last bar even if balance is nonpositive.
+Balance and equity metrics use fixed-risk, non-compounding sizing. The minimum
+lot can raise initial money risk above the 1% target. Net R per trade is
+independent of lot size because both net P&L and initial money risk scale by
+lot size. The minimum and increment are both 0.01 lots, with no
 maximum lot. Stops gap-fill at the open, breakeven is off and holding time
 is uncapped. A single slot covers open positions and pending orders. The
 simulator discards open positions at the end of the run. For ×2, pass the

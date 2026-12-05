@@ -26,8 +26,9 @@ def _nonnegative(name: str, value: float) -> None:
 
 @dataclass(frozen=True, slots=True)
 class OrderIntent:
-    """Submit absolute price levels at a bar index and risk a fraction of balance.
+    """Submit absolute price levels at a bar index.
 
+    risk_fraction is a fraction of the sizing basis.
     Raise ValueError for invalid order kinds, price levels, or risk fractions.
     """
 
@@ -62,7 +63,7 @@ class StopIntent:
     """Submit a one-bar stop entry with bid levels and a target in initial R.
 
     The signal index is zero-based, levels are in price units, and
-    risk_fraction is a fraction of balance. Raise ValueError for invalid
+    risk_fraction is a fraction of the sizing basis. Raise ValueError for invalid
     direction, geometry or multipliers. The runner validates the signal index.
     """
 
@@ -246,6 +247,8 @@ class LotRules:
 class SimConfig:
     """Set account balance, units per lot, bar counts, fill and exit policies.
 
+    Size from current balance unless sizing_balance supplies fixed account units.
+    With stop_on_ruin enabled, skip further bars after balance falls to zero or below.
     Raise ValueError for invalid numeric parameters or policies. The runner
     validates candle-relative array lengths.
     """
@@ -262,9 +265,12 @@ class SimConfig:
     lots: LotRules
     max_open: int | None
     end_of_data: Literal["discard", "close_at_last_close"]
+    sizing_balance: float | None = None
+    stop_on_ruin: bool = True
 
     def __post_init__(self) -> None:
         _positive("start_balance", self.start_balance)
+        self._validate_sizing_balance()
         _positive("contract_size", self.contract_size)
         _nonnegative("breakeven_atr_multiple", self.breakeven_atr_multiple)
         if not isinstance(self.start_bar, int) or self.start_bar < 0:
@@ -279,6 +285,14 @@ class SimConfig:
                 raise ValueError(f"{name} must be a positive integer, got {value!r}")
         self._validate_policies()
 
+    def _validate_sizing_balance(self) -> None:
+        value = self.sizing_balance
+        if value is None:
+            return
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"invalid sizing_balance {value!r}")
+        _positive("sizing_balance", value)
+
     def _validate_policies(self) -> None:
         if self.market_fill not in ("signal_close", "next_open"):
             raise ValueError(f"invalid market_fill {self.market_fill!r}")
@@ -286,6 +300,8 @@ class SimConfig:
             raise ValueError(f"invalid gap_fill {self.gap_fill!r}")
         if self.end_of_data not in ("discard", "close_at_last_close"):
             raise ValueError(f"invalid end_of_data {self.end_of_data!r}")
+        if not isinstance(self.stop_on_ruin, bool):
+            raise ValueError(f"invalid stop_on_ruin {self.stop_on_ruin!r}")
 
     @classmethod
     def parity(cls) -> SimConfig:

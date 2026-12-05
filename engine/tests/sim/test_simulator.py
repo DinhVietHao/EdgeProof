@@ -11,10 +11,12 @@ from engine.indicators import FloatArray
 from engine.sim import (
     CostModel,
     ExitFill,
+    Intent,
     LotRules,
     OrderIntent,
     SimConfig,
     SimResult,
+    StopIntent,
     run,
 )
 from numpy.typing import NDArray
@@ -25,12 +27,12 @@ FLAT: OHLC = (100, 101, 99, 100)
 TARGETS: OHLC = (100, 124, 99, 109)
 
 
-def _run(
+def _run[IntentT: Intent](
     bars: list[OHLC],
     config: SimConfig,
-    intents: list[OrderIntent],
+    intents: list[IntentT],
     atr: list[float] | None = None,
-) -> SimResult:
+) -> SimResult[IntentT]:
     open_, high, low, close = np.asarray(bars, dtype=np.float64).reshape(-1, 4).T
     timestamps = np.arange(len(bars)).astype("datetime64[m]")
     candles = Candles(
@@ -371,6 +373,32 @@ def test_stepped_sizing_caps_lot_when_float_quotient_would_overflow(
     assert trade.initial_lot == 0.01
 
 
+@pytest.mark.parametrize("fixed_basis", [True, False], ids=["fixed", "realized"])
+@pytest.mark.parametrize("cap", [0.5, None], ids=["capped", "uncapped"])
+def test_raw_lot_overflow_uses_cap_or_raises(
+    config: SimConfig, fixed_basis: bool, cap: float | None
+) -> None:
+    config = replace(
+        config,
+        start_balance=1000.0 if fixed_basis else 1e308,
+        sizing_balance=1e308 if fixed_basis else None,
+        contract_size=1.0,
+        lots=LotRules(0.01, 0.01, cap, "allow"),
+        costs=CostModel(0, 0, 0, 0, 0, None),
+        end_of_data="close_at_last_close",
+    )
+    bars = [(100.0, 100.0, 100.0, 100.0)] * 2
+    intent = OrderIntent(0, "long", "market", None, 99.9990234375, 101, 102, 0.01)
+    if cap is None:
+        with pytest.raises(
+            ValueError, match="Lot sizing overflow: raw lot inf requires max_lot"
+        ):
+            _run(bars, config, [intent])
+        return
+    (trade,) = _run(bars, config, [intent]).trades
+    assert trade.initial_lot == 0.5
+
+
 def test_skip_partial_retains_boundary_within_step_tolerance(config: SimConfig) -> None:
     cap = Fraction("0.5999999999999999")
     partial = Fraction(3, 10)
@@ -427,6 +455,35 @@ def test_pending_sizes_before_same_bar_exit_and_signal_sizes_after(
     balance = Fraction(1000) + Fraction(291, 10) + Fraction(331, 10)
     assert market.initial_lot == pytest.approx(float(balance / 50 / 1900))
     assert first.intent == _market()
+
+
+@pytest.mark.parametrize(
+    ("intent", "market_fill"),
+    [
+        (_market(), "signal_close"),
+        (_market(), "next_open"),
+        (_limit(), "next_open"),
+        (StopIntent(0, "long", 100, 90, 2, 0.02), "next_open"),
+    ],
+    ids=["market-at-close", "market-at-open", "limit", "stop"],
+)
+def test_fixed_sizing_balance_preserves_lot_after_a_loss(
+    config: SimConfig, intent: Intent, market_fill: Literal["signal_close", "next_open"]
+) -> None:
+    bars = [FLAT, (100, 101, 97, 100), (100, 101, 87, 100), FLAT, (100, 101, 97, 100)]
+    intents = [intent, replace(intent, bar=3)]
+    config = replace(
+        config, market_fill=market_fill, costs=CostModel(0, 0, 0, 0, 0, None)
+    )
+
+    fixed = _run(bars, replace(config, sizing_balance=2000), intents)
+    assert fixed.balance[2] == 960
+    assert fixed.trades[0].initial_lot == fixed.open_at_end[0].initial_lot == 0.04
+
+    default = _run(bars, config, intents)
+    assert default.balance[2] == 980
+    assert default.trades[0].initial_lot == 0.02
+    assert default.open_at_end[0].initial_lot == pytest.approx(0.0196)
 
 
 def test_discard_retains_realized_partial_in_balance(config: SimConfig) -> None:
@@ -640,6 +697,22 @@ def test_config_rejects_nonpositive_values(config: SimConfig) -> None:
         replace(config, max_pending_bars=0)
     with pytest.raises(ValueError, match="max_open"):
         replace(config, max_open=0)
+
+
+@pytest.mark.parametrize("value", [0, -1, np.nan, np.inf, -np.inf, "100", True])
+def test_config_rejects_invalid_sizing_balance(
+    config: SimConfig, value: object
+) -> None:
+    with pytest.raises(ValueError, match="sizing_balance"):
+        replace(config, sizing_balance=cast(float, value))
+
+
+@pytest.mark.parametrize("value", [0, 1, "false", None])
+def test_config_rejects_non_boolean_stop_on_ruin(
+    config: SimConfig, value: object
+) -> None:
+    with pytest.raises(ValueError, match="stop_on_ruin"):
+        replace(config, stop_on_ruin=cast(bool, value))
 
 
 def test_cost_validation_rejects_negative_magnitude_and_inconsistent_arrays() -> None:
