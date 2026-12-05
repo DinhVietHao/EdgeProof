@@ -323,3 +323,113 @@ assumption is that labels mark H1 opens (`LABEL = "open"`).
   open, with block 5 closing at 17:00 ET on the session date. US DST
   transitions occur on Sunday at 02:00 ET during the weekend closure.
   Outages and early closes leave scheduled times unchanged.
+
+## §11 Card signals (batch 1)
+
+D-086 and the R11c research package define the candle-only primaries
+H-041@R11, H-042@R11, H-043@R11, H-044A@R11 and H-044B@R11.
+
+### H-001 three-bar swing
+
+- Compute state after each bar on H1 and on the ET H4 bars from §10. State
+  starts undefined (0). With at least three previous bars, a high strictly
+  above their highest high is an up-break and a low strictly below their
+  lowest low is a down-break. One break sets the direction (UP = 1,
+  DOWN = −1). Neither break preserves the state.
+- An outside bar breaks both levels. From UP or DOWN, it turns the state
+  only when its close moves strictly in the new direction relative to
+  the previous close. From undefined, a higher close sets UP and a lower
+  close sets DOWN. Mark an outside bar that leaves the state unchanged.
+- A pivot low is the minimum low from the turn to DOWN through the turn to
+  UP, inclusive. A pivot high is the maximum high from the turn to UP
+  through the turn to DOWN, inclusive. An extreme tied across several
+  bars uses the first index. The opposite turn confirms the pivot. For H4,
+  the confirming block is visible when its scheduled close is at or before
+  the H1 signal bar's close.
+
+### Common signal rules
+
+- Bullish means close > open, bearish means close < open, and a doji has
+  neither colour. Range is high − low. A zero-range bar qualifies as
+  neither a trend bar nor a signal bar.
+- At each signal bar s, use its Wilder ATR(14) with the production seed.
+  A NaN ATR suppresses the signal. On bid prices, enter long at
+  high(s) + 0.02 × ATR(s) with a stop at low(s) − 0.02 × ATR(s).
+  Enter short at low(s) − 0.02 × ATR(s) with a stop at high(s) + 0.02 × ATR(s).
+- The H1 swing state after the setup's anchor must be UP for a long or
+  DOWN for a short. An undefined state suppresses the signal. If a card
+  qualifies in both directions on the same bar, emit both (long before short)
+  and count one conflict for that card; candle-only detection does not resolve it.
+
+### H-041 failed congestion breakout
+
+An inside bar closes within the previous bar's range, including both edges.
+Congestion is a run of at least three consecutive inside bars. The first bar
+after that run breaks out when its close is strictly outside the immediately
+preceding bar's range. The anchor is the bar before the breakout. The next
+bar signals in the opposite direction to the breakout if its candle colour
+matches that direction. Its strength is `strong` for a body at least as large
+as the breakout body, `medium` for a smaller body above half that size,
+or `weak` for a body at most half that size.
+
+### H-042 congestion zone retest
+
+- Fix the zone when the congestion ends. Its bounds are the minimum and
+  maximum closes of the inside bars. Live overlapping zones merge,
+  including edge contact. The union records its parents and requires a
+  fresh breakout on a later bar.
+- The first later bar with low > top breaks out long. A bar with
+  high < bottom breaks out short. Anchor to the breakout bar and allow
+  signals through breakout index + 50. An unbroken zone has no expiry.
+- A bar beyond the opposite edge (high < bottom for a long zone, or
+  low > top for a short zone) flips a broken zone. This invalidation bar
+  becomes the anchor and starts a new 50-bar life for the opposite side.
+  A later invalidation kills the flipped zone. A merged zone may flip once.
+  Expired and killed zones are excluded from merges. On a bar that fixes a
+  zone, process expiry and directional changes of existing zones, then
+  merge, then evaluate signals.
+- A retest touches when low ≤ top and high ≥ bottom. A long retest needs
+  at least one of these patterns. The short predicates mirror the prices,
+  colours and wick direction.
+
+  - `engulfing` needs a bearish predecessor and a bullish signal bar with
+    open ≤ prior close, close ≥ prior open, and a strictly larger body.
+  - `piercing` needs a bearish predecessor and a bullish signal bar with
+    open < prior low and close > the midpoint of the prior body.
+  - `pin_bar` needs a lower wick at least twice the body and at least
+    60% of the range, with any candle colour. The lower wick is
+    min(open, close) − low.
+
+- For each side, select the most recently fixed or merged zone among the
+  live, broken or flipped, unexpired, touched zones with matching anchor
+  state. Include all matched pattern tags and add `merged` and `flipped`
+  as applicable.
+
+### H-043 failed counter-trend bars
+
+A trend bar has a body strictly greater than half its range. For a long
+signal, find the maximal run of one or more bearish trend bars ending on
+the preceding bar. Each run bar needs a range at least half its own ATR(14).
+The anchor immediately precedes the run. The signal bar needs a strictly
+lower low than its predecessor and must fall outside the bearish trend-bar
+predicate. Tag a bullish trend signal bar `full_reversal`. The short signal
+mirrors the colours and uses highs.
+
+### H-044 shrinking and growing pullbacks
+
+- For longs, three consecutive bars p1, p2, p3 form a pattern when both
+  low extensions are positive. Extension e2 = low(p1) − low(p2), and
+  e3 = low(p2) − low(p3). H-044A requires e3 < e2 and keeps the limit at
+  low(p3). H-044B requires e3 > e2. Each immediately following bar with
+  an extension strictly larger than the preceding one joins and moves
+  the limit to its own low. The first non-joining bar closes the pattern
+  to further joins.
+- The anchor is p1 − 1. Kill the pattern before testing the signal if the
+  current high < its limit. A surviving pattern can signal on a bullish
+  bar or a bar with a lower wick at least half its range. H-044A can signal
+  on p3. H-044B excludes every bar in the pattern and requires a visible
+  H4 pivot low at the signal. The pattern's minimum low must be at or
+  above that pivot.
+- The short predicates mirror prices, extensions, H4 pivots and colour.
+  Include every eligible pattern for the side, newest first, with the
+  newest pattern's anchor recorded on the signal.
