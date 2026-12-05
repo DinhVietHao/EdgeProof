@@ -19,6 +19,7 @@ from engine.cards import (
 from engine.cards._book_claims import (
     _Band,
     _claim_status,
+    _counts,
     _Outcome,
     _two_proportion_z,
     _zone_draw,
@@ -117,6 +118,39 @@ def test_h042_card_uses_one_first_touch_in_fixed_life(
 
 
 @pytest.mark.parametrize("side", SIDES)
+def test_h042_card_first_touch_gap_fails_before_recovery(
+    side: Direction, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    zones = batch1_signals(candles(_BROKEN, side)).zones
+    # Keep the breakout generation eligible so the gap tests its outcome,
+    # independent of the live-zone flip that a gap would otherwise cause.
+    monkeypatch.setattr(
+        "engine.cards._book_claims._retests", lambda *_: (zones, (), ())
+    )
+    gap = (8, 9, 7, 8)
+    recovery = (14, 15, 13, 14)
+    data = candles((*_BROKEN, gap, *(recovery,) * 49), side)
+    result = card_book_claim("H-042", data, root_seed=2026)
+    assert result.primary.pooled == _on_side(result.primary, side) == BookClaimCounts(1)
+
+
+@pytest.mark.parametrize("side", SIDES)
+@pytest.mark.parametrize(
+    ("trailing_bars", "expected"),
+    [(2, BookClaimCounts(1, 1)), (1, BookClaimCounts(excluded_past_end=1))],
+    ids=["ends_on_last_bar", "ends_one_past_last_bar"],
+)
+def test_h042_card_counts_touch_window_at_end_of_data(
+    side: Direction, trailing_bars: int, expected: BookClaimCounts
+) -> None:
+    clear = (15, 16, 13, 15)
+    touch = (12, 12, 11, 12)
+    data = candles((*_BROKEN, *(clear,) * 48, touch, *(clear,) * trailing_bars), side)
+    result = card_book_claim("H-042", data, root_seed=2026)
+    assert result.primary.pooled == _on_side(result.primary, side) == expected
+
+
+@pytest.mark.parametrize("side", SIDES)
 def test_h042_merged_generation_counts_separately(side: Direction) -> None:
     data = candles(
         (
@@ -175,6 +209,34 @@ class _RepeatedIndex:
 
 _DRAW_BAR: Bar = (10, 11, 9, 10)
 _DRAW_TOUCH: Bar = (9, 10, 8, 9)
+
+
+@pytest.mark.parametrize("side", SIDES)
+def test_h042_control_first_touch_gap_fails_before_recovery(side: Direction) -> None:
+    # The draw band is [6, 8] in the buy fixture, so the first touch gaps below it.
+    gap = (5, 5, 4, 5)
+    bars = _control_fixture((_DRAW_BAR, gap, *(_DRAW_BAR,) * 49), side)
+    rng = _RepeatedIndex(0)
+    outcome = _zone_draw(bars, (2, 2), 0, cast(Generator, rng), {})
+    assert rng.calls == 1
+    assert _counts([outcome]) == BookClaimCounts(1)
+
+
+@pytest.mark.parametrize("side", SIDES)
+@pytest.mark.parametrize(
+    ("trailing_bars", "expected"),
+    [(2, BookClaimCounts(1, 1)), (1, BookClaimCounts(excluded_past_end=1))],
+    ids=["ends_on_last_bar", "ends_one_past_last_bar"],
+)
+def test_h042_control_counts_touch_window_at_end_of_data(
+    side: Direction, trailing_bars: int, expected: BookClaimCounts
+) -> None:
+    rows = (*(_DRAW_BAR,) * 49, _DRAW_TOUCH, *(_DRAW_BAR,) * trailing_bars)
+    bars = _control_fixture(rows, side)
+    rng = _RepeatedIndex(0)
+    outcome = _zone_draw(bars, (2, 2), 0, cast(Generator, rng), {})
+    assert rng.calls == 1
+    assert _counts([outcome]) == expected
 
 
 @pytest.mark.parametrize(
@@ -384,6 +446,23 @@ def test_h044a_control_counts_equal_or_growing_pattern_without_signal(
     result = card_book_claim("H-044A", data, root_seed=2026)
     assert result.primary.pooled == _EMPTY
     assert _on_side(result.control, side) == BookClaimCounts(1, 1)
+
+
+@pytest.mark.parametrize("side", SIDES)
+@pytest.mark.parametrize("p3_low", [5, 4], ids=["card", "control"])
+def test_h044a_limit_equality_allows_later_strict_target_hit(
+    side: Direction, p3_low: float
+) -> None:
+    p3 = (6, 10, p3_low, 9)
+    limit_touch = (8, 12, p3_low, 8)
+    target_hit = (8, 14, p3_low + 1, 8)
+    window = (limit_touch, target_hit, *((8, 13, 6, 8),) * 8)
+    data = candles((*BASE, UP_BAR, *_PULLBACK[:2], p3, *window), side)
+    result = card_book_claim("H-044A", data, root_seed=2026)
+    observed = result.primary if p3_low == 5 else result.control
+    other = result.control if p3_low == 5 else result.primary
+    assert observed.pooled == _on_side(observed, side) == BookClaimCounts(1, 1)
+    assert other.pooled == _EMPTY
 
 
 def test_claim_requires_a_strictly_larger_pooled_share() -> None:
