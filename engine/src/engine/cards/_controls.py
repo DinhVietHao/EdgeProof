@@ -80,7 +80,9 @@ def _congestion_controls(bars: _SideBars) -> Iterator[CardSignal]:
             yield bars.signal(index, _Setup("H-041", anchor))
 
 
-def _trend_controls(bars: _SideBars) -> Iterator[CardSignal]:
+def _trend_controls(bars: _SideBars, lag: int | None) -> Iterator[CardSignal]:
+    if lag is None:
+        return
     prices = bars.prices
     trend = prices.body > _TREND_BODY_FRACTION * prices.span
     countertrend = (
@@ -88,11 +90,11 @@ def _trend_controls(bars: _SideBars) -> Iterator[CardSignal]:
         & (prices.close < prices.open)
         & (prices.span >= _MIN_COUNTERTREND_ATR * bars.atr)
     )
-    for index in range(1, len(bars.atr) - 1):
-        anchor = index - 1
+    for index in range(lag, len(bars.atr) - 1):
+        anchor = index - lag
         if (
             not trend[index]
-            and not countertrend[anchor]
+            and not countertrend[index - 1]
             and bars.matches(anchor)
             and _eligible_bar(bars, index)
         ):
@@ -206,8 +208,8 @@ class _ControlBars:
             return _zone_controls(self.long, self.short, lags)
         if card == "H-043":
             return _ControlPools(
-                tuple(_trend_controls(self.long)),
-                tuple(_trend_controls(self.short)),
+                tuple(_trend_controls(self.long, lags[0])),
+                tuple(_trend_controls(self.short, lags[1])),
             )
         h4 = self.h4
         swing = swing_series(

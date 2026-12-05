@@ -575,8 +575,12 @@ at the anchor excludes the candidate.
   half up and floored at one bar. Report no lag and draw no controls for
   a side without placements. A flipped-zone order uses its recorded
   invalidation bar as the anchor for this calculation.
-- **H-043.** Read the side after s − 1. The signal body's size must be at
-  most half its range. Exclude s if s − 1 is a qualifying counter-trend
+- **H-043.** For each side read the H-001 state after anchor s − L, with L
+  equal to the median signal-to-anchor lag of the card's placed orders
+  at ×1, rounded half up and floored at one bar. Report no lag and draw no
+  controls for a side without placements. The card's anchor is the bar
+  before the counter-trend run ending at s − 1. The signal body's size must
+  be at most half its range. Exclude s if s − 1 is a qualifying counter-trend
   trend bar for that side. For a buy this is a bearish bar with body
   greater than half its range and range at least half its own ATR.
   A sell mirrors the colour. There is no extension requirement.
@@ -632,7 +636,7 @@ with p = 1. With no draws, the replicate list is empty, the exceedance
 count is zero and the median is absent.
 
 The result carries the card, score, number of scored trades, placed
-counts by side, H-042 anchor lags, pool sizes and overlap-tagged
+counts by side, H-042 and H-043 anchor lags, pool sizes and overlap-tagged
 signal counts by side, blocked and inconclusive flags, replicate scores
 and closed, placed and busy-skipped counts, exceedance count, p,
 median, root seed and k.

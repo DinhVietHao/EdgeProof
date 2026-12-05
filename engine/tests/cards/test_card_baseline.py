@@ -21,10 +21,11 @@ from engine.cards._baseline import (
 from engine.cards._controls import _ControlPools
 from engine.cards._run import _CardPolicy
 from engine.clock import build_h4
+from engine.sim import Direction
 from numpy.random import SeedSequence, default_rng
 
-from ._fixtures import BASE, UP_BAR, Bar, candles
-from .test_failures import _BREAKOUT, _CONGESTION
+from ._fixtures import BASE, SIDES, UP_BAR, Bar, candles
+from .test_failures import _BREAKOUT, _CONGESTION, _RUN
 from .test_run import _HOLD, _QUIET, _SHORT_TP, _SL, _TP, _config, _signal
 
 
@@ -108,6 +109,25 @@ def test_baseline_places_unfilled_orders_and_attributes_skips_by_event() -> None
         == 1
     )
     assert policy.placed_signals(run.sim.events) == (expired, filled)
+
+
+@pytest.mark.parametrize("side", SIDES)
+@pytest.mark.parametrize(
+    ("next_bar", "closed", "pool_size"),
+    [((10, 20, 9, 12), 1, 7), ((7, 9, 7, 8), 0, 6)],
+    ids=["filled", "expired"],
+)
+def test_h043_baseline_uses_the_placed_anchor_and_omits_the_unplaced_side(
+    side: Direction, next_bar: Bar, closed: int, pool_size: int
+) -> None:
+    rows = (*BASE, UP_BAR, *_RUN, (9, 10, 6, 7), next_bar, *((12, 14, 11, 12),) * 8)
+    result = card_baseline("H-043", candles(rows, side), root_seed=0, k=1)
+    long = (result.n_long, result.lag_long, result.pool_long)
+    short = (result.n_short, result.lag_short, result.pool_short)
+    placed, unplaced = (long, short) if side == "long" else (short, long)
+    assert placed == (1, 3, pool_size)
+    assert unplaced == (0, None, 0)
+    assert result.closed == len(result.replicates) == closed
 
 
 def test_baseline_seed_order_side_draw_order_and_worker_counts_agree() -> None:
