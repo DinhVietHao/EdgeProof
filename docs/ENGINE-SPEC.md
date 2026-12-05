@@ -63,19 +63,20 @@ Parity tolerance: PF and mean PF ±0.01, trades exact, worst maxDD ±0.05 percen
 
 ## §6 Simulator
 
-`engine.sim.run(candles, intents, atr, config)` accepts `OrderIntent` values
-sorted by candle index, retaining input order within a bar. It ignores and counts
-intents before `start_bar` and rejects out-of-range indices. Entry sides and
-kinds use `Direction` and `EntryKind`. `SimConfig` contains `CostModel` and
-`LotRules`. ATR and per-bar spread and rollover arrays match candle length.
-`BoolArray` is the rollover mask type.
+`engine.sim.run(candles, intents, atr, config)` accepts market and limit
+`OrderIntent` values and `StopIntent` values sorted by candle index, retaining
+input order within a bar. It ignores and counts intents before `start_bar` and
+rejects out-of-range indices. Entry sides use `Direction`. Market and limit
+kinds use `EntryKind`. `SimConfig` contains `CostModel` and `LotRules`. ATR
+and per-bar spread and rollover arrays match candle length. `BoolArray` is
+the rollover mask type.
 
 | Field | `SimConfig.parity()` | Production |
 | --- | --- | --- |
 | `start_balance` | 1000 | Explicit positive account balance |
 | `contract_size` | 100 | Explicit positive units per lot |
 | `start_bar` | 200 | Explicit first simulated bar index |
-| `max_hold_bars` | 120 | Explicit positive holding period |
+| `max_hold_bars` | 120 | Explicit positive holding period or `None` for no holding cap |
 | `max_pending_bars` | 12 | Explicit positive pending period |
 | `breakeven_atr_multiple` | 1.2 | Explicit nonnegative threshold |
 | `market_fill` | `signal_close` | `next_open` |
@@ -89,6 +90,7 @@ kinds use `Direction` and `EntryKind`. `SimConfig` contains `CostModel` and
 2. Fill pending orders in creation order. Markets fill at the next open and
    limits at their fixed price on a touch. The limit's final eligible bar is
    the signal bar plus `max_pending_bars`. Check the touch before expiring it.
+   Stop entries follow the next-bar rules below.
    For every fill, including signal-close entries, reject the order before
    sizing if its price is at or below SL for a long or at or above SL for a
    short, or if per-lot risk (absolute fill-to-stop distance × contract size)
@@ -103,41 +105,111 @@ kinds use `Direction` and `EntryKind`. `SimConfig` contains `CostModel` and
    age one. Limit, SL, and TP touches include equality. Check the existing
    SL first. `at_level` exits at SL. With `at_open`, use the open only if it
    is strictly below SL for a long or strictly above SL for a short, and use
-   SL otherwise. Then set breakeven if the favorable close move reaches the
-   configured multiple of current ATR. NaN ATR
+   SL otherwise. For market and limit entries, then set breakeven if the
+   favorable close move reaches the configured multiple of current ATR. NaN ATR
    prevents a breakeven adjustment. Test the adjusted stop from the next
    bar. At TP1 close exactly half under `allow`. Under `skip`, apply the same
    step floor to half if a step is configured and retain the whole lot if that
-   half is below the minimum. Check TP2 next, then close at the bar close when holding
-   age reaches the maximum. Increment the age of survivors. TP1 and TP2
-   always fill at their specified levels, including when the bar opens at
-   a more favorable price.
+   half is below the minimum. Check TP2 next. Stop-entry positions use a single
+   full target after the SL check. All targets fill at their levels, including
+   on a more favorable open. After the target checks, close at the executable
+   bar close when holding age reaches a configured maximum. Increment the age
+   of survivors.
    Apply rollover swap to positions that survive management.
-4. Process new intents. Count intents rejected by the open-plus-pending cap.
+4. Process new intents. Count intents skipped by the open-plus-pending cap.
    Signal-close entries are sized at
    that close and first become eligible for management (at age one) and swap
    on the next bar. A next-open market intent on the last bar
    counts as expired.
 
-Every exit, including partials, immediately updates balance by gross P&L less
+Market and limit exits, including partials, immediately update balance by gross P&L less
 `(spread_at_exit + slippage) × contract_size × closed_lot +
+commission_per_lot × closed_lot`. Stop entries incorporate spread in execution
+prices, so their exits charge only `slippage × contract_size × closed_lot +
 commission_per_lot × closed_lot`. Each marked rollover adds signed swap for
 the side × remaining lots to balance and the position's P&L. `cost_free` is
 true when all monetary cost components are zero.
 
-At the end, drop pending orders. `discard` returns remaining positions as
+At the end, expire pending orders as described under Order events.
+`discard` returns remaining positions as
 `OpenPosition` snapshots and keeps realized P&L in balance.
-`close_at_last_close` closes remaining lots at the last simulated close with
+`close_at_last_close` closes remaining lots at the last simulated executable close with
 the usual exit cost, including after an early balance stop. `stopped_at_bar`
 is the index of the first bar skipped due to nonpositive balance, or `None`
 if no bar was skipped for that reason. `SimResult` holds the realized balance
 after each simulated bar, with NaN for bars before the start or left unsimulated by
 an early stop. It also holds final balance, counters, configuration, and one
 `TradeRecord` per fully closed position. Each record aggregates its
-`ExitFill` values and any swap. Exit reasons are `sl`, `breakeven_sl`, `tp1`,
-`tp2`, `max_hold`, and `end_of_data`. The R-multiple is net P&L divided by initial
+`ExitFill` values and any swap. Exit reasons are `sl`, `breakeven_sl`, `tp`,
+`tp1`, `tp2`, `max_hold`, and `end_of_data`. The R-multiple is net P&L divided by initial
 price risk × contract size × initial lots.
-`SimResult.equity` holds, at every bar where `balance` is written, that balance plus the gross floating P&L of lots still open at the bar's close ((close − entry) × side × contract size × remaining lots); pending orders add nothing, and positions dropped by `discard` stay in the last bar's equity. Trade records and open positions carry MFE and MAE in price units (≥ 0): each managed bar before the final exit adds its full high and low; the final exit bar adds only the exit price (D-074).
+`SimResult.equity` holds, at every bar where `balance` is written, that balance
+plus the gross floating P&L of lots still open at the executable bar close
+((close − entry) × side × contract size × remaining lots). Pending orders add
+nothing, and positions dropped by `discard` stay in the last bar's equity.
+Trade records and open positions carry MFE and MAE in price units (≥ 0). Each
+managed bar before the final exit adds its full executable high and low. The
+final exit bar adds only the exit price (D-074).
+
+### Stop entries
+
+`StopIntent` takes the direction, zero-based signal bar `s`, bid-side
+`entry_level` and `stop_level`, positive `target_multiple` (`k`), and
+`risk_fraction`. Levels and multiples must be finite. A long entry is above
+its stop and a short entry is below its stop. The signal index must satisfy
+`0 ≤ s < candle_count − 1`. Invalid inputs raise `ValueError`.
+
+Candles are bid OHLC. At placement, use spread on bar `s` to set the long
+ask trigger to `entry_level + spread_s` and the short ask SL to
+`stop_level + spread_s`. The long SL and short trigger stay at their bid
+levels. Compare ask levels with bid OHLC plus the spread of the bar being
+tested. Compare bid levels directly with bid OHLC. Equality counts.
+
+| Execution rule | Long | Short |
+| --- | --- | --- |
+| Entry at the open if through or at the trigger | Ask open ≥ trigger | Bid open ≤ trigger |
+| Otherwise enter at trigger on touch | Ask high ≥ trigger | Bid low ≤ trigger |
+| Protective SL touch | Bid low ≤ SL | Ask high ≥ SL |
+| Full target touch | Bid high ≥ target | Ask low ≤ target |
+
+Only bar `s + 1` is eligible. An untouched stop expires on that bar even
+if `max_pending_bars` is larger. The bid-level ordering validated at intent
+construction makes stop-intent `R` positive. `R = abs(fill − SL)` is the
+initial risk per unit, including spread once. Use it for sizing and the
+R-multiple denominator.
+Reject a fill with nonpositive risk, or with a nonfinite per-lot risk or
+target. The full target is `fill + k × R` in bid prices for a long and
+`fill − k × R` in ask prices for a short.
+
+Starting on the fill bar, test SL first and use `gap_fill` with the bid open
+for a long or ask open for a short. Then test the target, exiting the full
+position at the target price with reason `tp`. Breakeven is disabled for
+stop-entry positions regardless of the ATR setting. The fill bar counts as
+age one for `max_hold_bars`. Holding-period and end-of-data closes, equity,
+and excursions use bid prices for longs and ask prices for shorts. The
+configured end-of-data policy applies. Cost stress (§9 Cost stress) replays
+the same stop intents and derives levels using the doubled spread input.
+
+### Order events
+
+`SimResult.events` lists events in processing order for both intent types.
+Each event carries its kind, the intent's zero-based position in the input
+sequence, and the event bar. `placed` marks submission. `filled` records
+the entry price. Each placed intent has exactly one subsequent terminal
+event, either `filled`, `expired`, or `rejected`. A rejection discovered
+at fill follows `placed` and records the reason, such as `nonfinite_geometry`
+or `nonpositive_risk`. The combined cap (`max_open=1` for card runs) emits
+`skipped_busy` for an intent arriving while the cap is full. That intent
+has no placement or terminal event.
+
+Ordinary expiries record their existing bar without a reason. When a run
+ends with pending orders, emit `expired` for each in input order at the
+last processed bar. The reason is `balance_stop` if a bar was skipped
+because the balance was nonpositive, or `end_of_data` when data runs out.
+`expired_orders` counts only ordinary expiries.
+
+`closed` records a full close with its price and reason. For stop-entry
+positions, the close reasons are `sl`, `tp`, `max_hold` and `end_of_data`.
 
 ## §7 Slicing and metrics
 

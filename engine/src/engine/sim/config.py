@@ -57,6 +57,44 @@ class OrderIntent:
         _positive("risk_fraction", self.risk_fraction)
 
 
+@dataclass(frozen=True, slots=True)
+class StopIntent:
+    """Submit a one-bar stop entry with bid levels and a target in initial R.
+
+    The signal index is zero-based, levels are in price units, and
+    risk_fraction is a fraction of balance. Raise ValueError for invalid
+    direction, geometry or multipliers. The runner validates the signal index.
+    """
+
+    bar: int
+    direction: Direction
+    entry_level: float
+    stop_level: float
+    target_multiple: float
+    risk_fraction: float
+
+    def __post_init__(self) -> None:
+        if self.direction not in ("long", "short"):
+            raise ValueError(f"invalid direction {self.direction!r}")
+        if not isfinite(self.entry_level) or not isfinite(self.stop_level):
+            raise ValueError(
+                f"non-finite stop entry/SL levels {self.entry_level!r}, "
+                f"{self.stop_level!r}"
+            )
+        if self.entry_level == self.stop_level or (
+            (self.entry_level > self.stop_level) != (self.direction == "long")
+        ):
+            raise ValueError(
+                f"invalid {self.direction} stop entry/SL levels "
+                f"{self.entry_level!r}, {self.stop_level!r}"
+            )
+        _positive("target_multiple", self.target_multiple)
+        _positive("risk_fraction", self.risk_fraction)
+
+
+type Intent = OrderIntent | StopIntent
+
+
 @dataclass(frozen=True, slots=True, eq=False)
 class CostModel:
     """Set spread and slippage in price units and commission and swap per lot.
@@ -105,6 +143,15 @@ class CostModel:
         object.__setattr__(
             self, "rollover", np.frombuffer(rollover.tobytes(), dtype=rollover.dtype)
         )
+
+    def spread_at(self, bar: int) -> float:
+        """Return spread in price units at a bar index.
+
+        Raise IndexError when the index exceeds the length of a per-bar spread.
+        """
+        if isinstance(self.spread, np.ndarray):
+            return float(self.spread[bar])
+        return self.spread
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, CostModel):
@@ -174,7 +221,7 @@ class SimConfig:
     start_balance: float
     contract_size: float
     start_bar: int
-    max_hold_bars: int
+    max_hold_bars: int | None
     max_pending_bars: int
     breakeven_atr_multiple: float
     market_fill: Literal["signal_close", "next_open"]
@@ -190,10 +237,9 @@ class SimConfig:
         _nonnegative("breakeven_atr_multiple", self.breakeven_atr_multiple)
         if not isinstance(self.start_bar, int) or self.start_bar < 0:
             raise ValueError(f"invalid start_bar {self.start_bar!r}")
-        periods = {
-            "max_hold_bars": self.max_hold_bars,
-            "max_pending_bars": self.max_pending_bars,
-        }
+        periods = {"max_pending_bars": self.max_pending_bars}
+        if self.max_hold_bars is not None:
+            periods["max_hold_bars"] = self.max_hold_bars
         if self.max_open is not None:
             periods["max_open"] = self.max_open
         for name, value in periods.items():
