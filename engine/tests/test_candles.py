@@ -1,5 +1,6 @@
 """Exercise candle parsing and registered dataset integrity checks."""
 
+import csv
 from hashlib import sha256
 from pathlib import Path
 from typing import cast
@@ -205,3 +206,241 @@ def test_missing_data_dir_names_required_variable(
     monkeypatch.delenv("EDGEPROOF_DATA_DIR", raising=False)
     with pytest.raises(CandleDataError, match="EDGEPROOF_DATA_DIR"):
         load_registered("XAU_1h_data.csv")
+
+
+@pytest.mark.parametrize(
+    "endings",
+    [
+        ("\n", "\n", "\n"),
+        ("\r\n", "\r\n", "\r\n"),
+        ("\r", "\r", "\r"),
+        ("\r\n", "\n", ""),
+    ],
+    ids=["lf", "crlf", "bare-cr", "mixed-no-final-newline"],
+)
+def test_csv_record_endings(tmp_path: Path, endings: tuple[str, ...]) -> None:
+    path = tmp_path / "candles.csv"
+    raw = "".join(
+        line.rstrip("\n") + ending
+        for line, ending in zip((HEADER, FIRST, SECOND), endings, strict=True)
+    ).encode()
+    path.write_bytes(raw)
+    candles = read_candles_csv(path, volume_kind="tick", timezone=None)
+    np.testing.assert_array_equal(
+        candles.ts,
+        [np.datetime64("2026-01-02T14:00"), np.datetime64("2026-01-05T14:00")],
+    )
+    np.testing.assert_array_equal(candles.open, [10.0, 12.0])
+    assert candles.source_sha256 == sha256(raw).hexdigest()
+
+
+@pytest.mark.parametrize(
+    "volume",
+    ['"\r\n +1.2e1\t "', "\u2003+１_２.\u00a0", "12.", ".12e2", '"12"'],
+)
+def test_csv_accepts_quoted_fields_and_python_float_syntax(
+    tmp_path: Path, volume: str
+) -> None:
+    path = tmp_path / "candles.csv"
+    path.write_bytes((HEADER + f'"0001.01.01 00:00";-2;-2;-2;-2;{volume}\n').encode())
+    candles = read_candles_csv(path, volume_kind="tick", timezone=None)
+    np.testing.assert_array_equal(candles.ts, [np.datetime64("0001-01-01T00:00")])
+    np.testing.assert_array_equal(candles.volume, [12.0])
+    np.testing.assert_array_equal(
+        (candles.open, candles.high, candles.low, candles.close), [[-2.0]] * 4
+    )
+
+
+@pytest.mark.parametrize("volume", ["-0", "-1e-999"])
+def test_csv_preserves_negative_zero_and_binary64_rounding(
+    tmp_path: Path, volume: str
+) -> None:
+    path = tmp_path / "candles.csv"
+    halfway = "1.00000000000000011102230246251565404236316680908203125"
+    path.write_text(
+        HEADER
+        + f"2000.02.29 00:00;{halfway};2;0;1;{volume}\n"
+        + "9999.12.31 23:59;1;1;1;1;-0\n",
+        encoding="utf-8",
+    )
+    candles = read_candles_csv(path, volume_kind="tick", timezone=None)
+    assert (candles.open == 1.0).all()
+    assert (candles.volume == 0.0).all()
+    assert np.signbit(candles.volume).all()
+    assert candles.ts[0] == np.datetime64("2000-02-29T00:00")
+    assert candles.ts[1] == np.datetime64("9999-12-31T23:59")
+
+
+def test_csv_plain_decimal_fields_preserve_float_bits(tmp_path: Path) -> None:
+    path = tmp_path / "candles.csv"
+    fields = (
+        "9007199254740993",
+        "9007199254740995",
+        "-0.000",
+        "1.0000000000000002",
+        "-0",
+    )
+    path.write_text(HEADER + "0001.01.01 00:00;" + ";".join(fields), encoding="utf-8")
+    candles = read_candles_csv(path, volume_kind="tick", timezone=None)
+    columns = (candles.open, candles.high, candles.low, candles.close, candles.volume)
+    assert (
+        b"".join(column.tobytes() for column in columns)
+        == np.array([float(field) for field in fields], dtype=np.float64).tobytes()
+    )
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b"",
+        b"\xef\xbb\xbf",
+        b"\n",
+        b" " + HEADER.encode(),
+        HEADER.replace("Volume", "Volume ").encode(),
+        HEADER.replace(";", ",").encode(),
+        HEADER.replace("Open;High", "High;Open").encode(),
+        b"\xef\xbb\xbf\xef\xbb\xbf" + HEADER.encode(),
+    ],
+)
+def test_csv_requires_exact_first_header_line(tmp_path: Path, raw: bytes) -> None:
+    path = tmp_path / "candles.csv"
+    path.write_bytes(raw)
+    with pytest.raises(CandleDataError) as error:
+        read_candles_csv(path, volume_kind="tick", timezone=None)
+    assert str(error.value) == f"{path}: expected header {HEADER.rstrip()}"
+
+
+def test_csv_rejects_invalid_utf8_before_inspecting_header(tmp_path: Path) -> None:
+    path = tmp_path / "candles.csv"
+    path.write_bytes(b"not a header\n\xff")
+    with pytest.raises(CandleDataError, match="utf-8.*invalid start byte"):
+        read_candles_csv(path, volume_kind="tick", timezone=None)
+
+
+def test_csv_header_without_line_ending_has_no_data(tmp_path: Path) -> None:
+    path = tmp_path / "candles.csv"
+    path.write_text(HEADER.rstrip("\n"), encoding="utf-8")
+    with pytest.raises(CandleDataError, match="at least one data row"):
+        read_candles_csv(path, volume_kind="tick", timezone=None)
+
+
+@pytest.mark.parametrize(
+    ("content", "diagnostic"),
+    [
+        ("\n" + FIRST, "2: expected six fields, got 0"),
+        (FIRST + "\n" + SECOND, "3: expected six fields, got 0"),
+        (FIRST + "\r\n", "3: expected six fields, got 0"),
+        (" \t\n", "2: expected six fields, got 1"),
+        (FIRST.rstrip("\n") + ";\n", "2: expected six fields, got 7"),
+        (FIRST.replace(";0", ';"0"x'), "2: ';' expected after '\"'"),
+        (FIRST.replace(";0", ';"0'), "2: unexpected end of data"),
+        (FIRST.replace(";0", ';"\r\n1""2"'), "3: invalid OHLCV number"),
+        (FIRST.replace(";0", ';0"'), "2: invalid OHLCV number"),
+        (FIRST.replace(";0", ";\ufeff0"), "2: invalid OHLCV number"),
+        (FIRST.replace(";0", ";#0"), "2: invalid OHLCV number"),
+    ],
+)
+def test_csv_preserves_strict_tokenization_and_line_numbers(
+    tmp_path: Path, content: str, diagnostic: str
+) -> None:
+    path = tmp_path / "candles.csv"
+    path.write_bytes((HEADER + content).encode())
+    with pytest.raises(CandleDataError) as error:
+        read_candles_csv(path, volume_kind="tick", timezone=None)
+    assert str(error.value).startswith(f"{path}:{diagnostic}")
+
+
+def test_csv_honors_active_field_size_limit(tmp_path: Path) -> None:
+    path = tmp_path / "candles.csv"
+    path.write_text(HEADER + FIRST, encoding="utf-8")
+    previous_limit = csv.field_size_limit(15)
+    try:
+        with pytest.raises(CandleDataError, match="field larger than field limit"):
+            read_candles_csv(path, volume_kind="tick", timezone=None)
+    finally:
+        csv.field_size_limit(previous_limit)
+
+
+@pytest.mark.parametrize(
+    "date",
+    [
+        "026.01.02 14:00",
+        "2026.01.2 14:00",
+        "2026.01.02 4:00",
+        "2026.01.02 14:0",
+        "2026.01.02 14:00:00",
+        " 2026.01.02 14:00",
+        "2026.01.02 14:00 ",
+        "2026-01-02 14:00",
+        "２０２６.01.02 14:00",
+        "2026.00.02 14:00",
+        "2026.13.02 14:00",
+        "2026.01.00 14:00",
+        "1900.02.29 14:00",
+        "0000.01.02 14:00",
+        "2026.01.02 24:00",
+        "2026.01.02 14:60",
+    ],
+)
+def test_csv_rejects_other_date_shapes_and_out_of_range_parts(
+    tmp_path: Path, date: str
+) -> None:
+    path = tmp_path / "candles.csv"
+    path.write_text(HEADER + f"{date};10;14;8;12;0\n", encoding="utf-8")
+    with pytest.raises(CandleDataError, match="invalid Date"):
+        read_candles_csv(path, volume_kind="tick", timezone=None)
+
+
+@pytest.mark.parametrize(
+    "volume", ["", " ", "0x10", "1,000", "1,2", "1__2", "1\0", "12x"]
+)
+def test_csv_rejects_invalid_float_syntax(tmp_path: Path, volume: str) -> None:
+    path = tmp_path / "candles.csv"
+    path.write_text(HEADER + FIRST.replace(";0", f";{volume}"), encoding="utf-8")
+    with pytest.raises(CandleDataError, match="invalid OHLCV number"):
+        read_candles_csv(path, volume_kind="tick", timezone=None)
+
+
+@pytest.mark.parametrize("volume", ["-Infinity", "1e999", "+NaN"])
+def test_csv_rejects_non_finite_python_float_variants(
+    tmp_path: Path, volume: str
+) -> None:
+    path = tmp_path / "candles.csv"
+    path.write_text(HEADER + FIRST.replace(";0", f";{volume}"), encoding="utf-8")
+    with pytest.raises(CandleDataError, match="non-finite OHLCV value"):
+        read_candles_csv(path, volume_kind="tick", timezone=None)
+
+
+@pytest.mark.parametrize(
+    ("content", "diagnostic"),
+    [
+        (FIRST.replace("2026", "bad!").replace(";0", ";") + '"', "2: invalid Date"),
+        (FIRST.replace(";10", ";nan").replace(";0", ";x"), "2: invalid OHLCV number"),
+        (FIRST.replace(";14", ";1").replace(";0", ";inf"), "2: non-finite OHLCV value"),
+        (FIRST.replace(";14", ";1").replace(";0", ";-1"), "2: inconsistent OHLC"),
+        (FIRST + FIRST.replace(";0", ";-1") + "\n", "3: negative volume"),
+        (FIRST + FIRST + '"', "3: Date '2026.01.02 14:00' is not increasing"),
+    ],
+)
+def test_csv_reports_first_validation_failure(
+    tmp_path: Path, content: str, diagnostic: str
+) -> None:
+    path = tmp_path / "candles.csv"
+    path.write_text(HEADER + content, encoding="utf-8")
+    invalid_kind = cast(VolumeKind, "contracts")
+    with pytest.raises(CandleDataError) as error:
+        read_candles_csv(path, volume_kind=invalid_kind, timezone=None)
+    assert str(error.value).startswith(f"{path}:{diagnostic}")
+
+
+def test_csv_wraps_file_read_errors(tmp_path: Path) -> None:
+    path = tmp_path / "missing.csv"
+    with pytest.raises(CandleDataError, match="missing[.]csv: .*No such file"):
+        read_candles_csv(path, volume_kind="tick", timezone=None)
+
+
+def test_registered_rejects_unknown_name(tmp_path: Path) -> None:
+    with pytest.raises(
+        CandleDataError, match="unknown registered dataset 'missing[.]csv'"
+    ):
+        load_registered("missing.csv", tmp_path)
