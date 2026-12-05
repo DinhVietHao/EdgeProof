@@ -373,6 +373,32 @@ def test_stepped_sizing_caps_lot_when_float_quotient_would_overflow(
     assert trade.initial_lot == 0.01
 
 
+@pytest.mark.parametrize("fixed_basis", [True, False], ids=["fixed", "realized"])
+@pytest.mark.parametrize("cap", [0.5, None], ids=["capped", "uncapped"])
+def test_raw_lot_overflow_uses_cap_or_raises(
+    config: SimConfig, fixed_basis: bool, cap: float | None
+) -> None:
+    config = replace(
+        config,
+        start_balance=1000.0 if fixed_basis else 1e308,
+        sizing_balance=1e308 if fixed_basis else None,
+        contract_size=1.0,
+        lots=LotRules(0.01, 0.01, cap, "allow"),
+        costs=CostModel(0, 0, 0, 0, 0, None),
+        end_of_data="close_at_last_close",
+    )
+    bars = [(100.0, 100.0, 100.0, 100.0)] * 2
+    intent = OrderIntent(0, "long", "market", None, 99.9990234375, 101, 102, 0.01)
+    if cap is None:
+        with pytest.raises(
+            ValueError, match="Lot sizing overflow: raw lot inf requires max_lot"
+        ):
+            _run(bars, config, [intent])
+        return
+    (trade,) = _run(bars, config, [intent]).trades
+    assert trade.initial_lot == 0.5
+
+
 def test_skip_partial_retains_boundary_within_step_tolerance(config: SimConfig) -> None:
     cap = Fraction("0.5999999999999999")
     partial = Fraction(3, 10)

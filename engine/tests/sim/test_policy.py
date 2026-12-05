@@ -13,6 +13,7 @@ from engine.sim import (
     CostModel,
     Direction,
     Intent,
+    LotRules,
     OrderEvent,
     OrderIntent,
     SimConfig,
@@ -62,6 +63,36 @@ class _PrecomputedPolicy:
     def on_bar(self, bar: int, events: Sequence[OrderEvent]) -> Sequence[Intent]:
         self.calls[bar] = tuple(events)
         return self.intents_by_bar.get(bar, ())
+
+
+@pytest.mark.parametrize("fixed_basis", [True, False], ids=["fixed", "realized"])
+@pytest.mark.parametrize("cap", [0.5, None], ids=["capped", "uncapped"])
+def test_policy_raw_lot_overflow_uses_cap_or_raises(
+    fixed_basis: bool, cap: float | None
+) -> None:
+    config = replace(
+        SimConfig.parity(),
+        start_bar=0,
+        start_balance=1000.0 if fixed_basis else 1e308,
+        sizing_balance=1e308 if fixed_basis else None,
+        contract_size=1.0,
+        lots=LotRules(0.01, 0.01, cap, "allow"),
+        costs=CostModel(0, 0, 0, 0, 0, None),
+        end_of_data="close_at_last_close",
+    )
+    candles = _candles([(100.0, 100.0, 100.0, 100.0)] * 2)
+    policy = _PrecomputedPolicy(
+        [OrderIntent(0, "long", "market", None, 99.9990234375, 101, 102, 0.01)]
+    )
+    atr = np.ones(len(candles.ts))
+    if cap is None:
+        with pytest.raises(
+            ValueError, match="Lot sizing overflow: raw lot inf requires max_lot"
+        ):
+            run_policy(candles, policy, atr, config)
+        return
+    (trade,) = run_policy(candles, policy, atr, config).trades
+    assert trade.initial_lot == 0.5
 
 
 def test_policy_sees_same_bar_sl_and_deferred_submission_events() -> None:

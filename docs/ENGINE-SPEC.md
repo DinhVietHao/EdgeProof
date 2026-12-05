@@ -106,6 +106,8 @@ is the rollover mask type.
    and use `float(n × Fraction(str(step)))`.
    Then cap at `max_lot` if configured and raise to `min_lot`. The cap also
    applies when a valid fill is close to SL.
+   For a non-finite raw lot, skip the step floor and use the configured
+   `max_lot` before applying `min_lot`, or raise `ValueError` if no cap exists.
 3. Manage open positions in position creation order. Pending fills start at
    age one. Limit, SL, and TP touches include equality. Check the existing
    SL first. `at_level` exits at SL. With `at_open`, use the open only if it

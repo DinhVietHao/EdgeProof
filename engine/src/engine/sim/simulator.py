@@ -323,9 +323,14 @@ class _Simulation[IntentT: Intent]:
         sizing_balance = self.config.sizing_balance
         if sizing_balance is None:
             sizing_balance = self.balance
-        lot = _floor_to_step(
-            sizing_balance * risk_fraction / risk_per_lot, rules.lot_step
-        )
+        raw_lot = sizing_balance * risk_fraction / risk_per_lot
+        if not isfinite(raw_lot):
+            if rules.max_lot is None:
+                raise ValueError(
+                    f"Lot sizing overflow: raw lot {raw_lot} requires max_lot"
+                )
+            return max(rules.max_lot, rules.min_lot)
+        lot = _floor_to_step(raw_lot, rules.lot_step)
         if rules.max_lot is not None:
             lot = min(lot, rules.max_lot)
         return max(lot, rules.min_lot)
