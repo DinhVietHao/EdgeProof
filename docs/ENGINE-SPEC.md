@@ -245,7 +245,8 @@ positions, the close reasons are `sl`, `tp`, `max_hold` and `end_of_data`.
 
 `engine.slicing` returns one-based slice numbers with end-exclusive row bounds
 and applies those bounds to all candle columns. `engine.passes` runs the raw
-and HTF-filtered reference simulations independently for each slice. Both
+and HTF-filtered reference simulations independently for each slice, applying
+the same bounds to per-bar spread, rollover, and long and short swap arrays. Both
 passes use the same slice-local ATR and retain HTF alignment to the first row
 of the full dataset.
 

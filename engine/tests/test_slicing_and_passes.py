@@ -5,8 +5,9 @@ from dataclasses import replace
 import numpy as np
 import pytest
 from engine.data import Candles
+from engine.indicators import atr
 from engine.passes import run_reference_passes
-from engine.sim import SimConfig
+from engine.sim import SimConfig, run
 from engine.slicing import SliceBounds, candle_window, slice_bounds
 from engine.strategy import ReferenceParams
 
@@ -77,3 +78,45 @@ def test_reference_passes_align_per_bar_costs_to_each_slice(candles: Candles) ->
         for sim in (result.raw, result.filtered):
             np.testing.assert_array_equal(sim.config.costs.spread, spread[window])
             np.testing.assert_array_equal(sim.config.costs.rollover, rollover[window])
+
+
+def test_reference_passes_slice_swap_arrays_for_both_passes(candles: Candles) -> None:
+    parity = SimConfig.parity()
+    params = ReferenceParams.parity()
+    spread = np.arange(len(candles.ts), dtype=np.float64)
+    rollover = spread % 2 == 0
+    swap_long = -spread - 1
+    swap_short = 2 * spread + 1
+    costs = replace(
+        parity.costs,
+        spread=spread,
+        rollover=rollover,
+        swap_long_per_lot=swap_long,
+        swap_short_per_lot=swap_short,
+    )
+
+    slices = run_reference_passes(candles, params, replace(parity, costs=costs), 2, 3)
+
+    assert tuple(result.bounds for result in slices) == (
+        SliceBounds(1, 0, 3),
+        SliceBounds(2, 3, 7),
+    )
+    for result in slices:
+        window = slice(result.bounds.start, result.bounds.end)
+        expected_costs = replace(
+            parity.costs,
+            spread=spread[window],
+            rollover=rollover[window],
+            swap_long_per_lot=swap_long[window],
+            swap_short_per_lot=swap_short[window],
+        )
+        expected_config = replace(parity, costs=expected_costs)
+        local = candle_window(candles, result.bounds)
+        volatility = atr(
+            local.high, local.low, local.close, params.atr_period, seed=params.atr_seed
+        )
+        assert result.raw.config.costs == result.filtered.config.costs == expected_costs
+        assert result.raw == run(local, result.raw_intents, volatility, expected_config)
+        assert result.filtered == run(
+            local, result.filtered_intents, volatility, expected_config
+        )
