@@ -193,11 +193,12 @@ class _CardPolicy(Policy[StopIntent]):
         self,
         card: Card,
         signals: Sequence[CardSignal],
-        zones: Sequence[Zone],
+        zones: Sequence[Zone] | None,
         length: int,
     ) -> None:
         self._card = card
-        self._zone_fills = _ZoneFills(zones)
+        self._zone_fills = _ZoneFills(zones) if zones is not None else None
+        self.signal_count = len(signals)
         self._used_patterns: set[int] = set()
         self._signals: dict[int, list[CardSignal]] = defaultdict(list)
         for signal in signals:
@@ -222,7 +223,7 @@ class _CardPolicy(Policy[StopIntent]):
                 self._use_pattern(self.submissions[event.intent_index])
 
     def _record_fill(self, selection: _Selection) -> None:
-        if self._card == "H-042":
+        if self._zone_fills is not None:
             self._zone_fills.record(selection.signal)
         elif self._card == "H-044A":
             self._use_pattern(selection)
@@ -232,12 +233,12 @@ class _CardPolicy(Policy[StopIntent]):
         self._used_patterns.add(selection.setup_id)
 
     def _select(self, signal: CardSignal) -> _Selection | None:
-        if self._card == "H-042":
+        if self._zone_fills is not None:
             if self._zone_fills.available(signal):
                 return _Selection(signal, signal.setup_ids[0])
             self.dropped_l1 += 1
             return None
-        if self._card in ("H-041", "H-043"):
+        if self._card in ("H-041", "H-042", "H-043"):
             return _Selection(signal, None)
         for pattern in signal.setup_ids:
             if pattern not in self._used_patterns:
@@ -251,7 +252,8 @@ class _CardPolicy(Policy[StopIntent]):
     def on_bar(self, bar: int, events: Sequence[OrderEvent]) -> Sequence[StopIntent]:
         """Consume events in order and return the surviving stop intent, if any."""
         self._consume(events)
-        self._zone_fills.inherit(bar)
+        if self._zone_fills is not None:
+            self._zone_fills.inherit(bar)
         allowed = [
             selection
             for signal in self._signals.get(bar, ())
@@ -265,6 +267,14 @@ class _CardPolicy(Policy[StopIntent]):
         selection = allowed[0]
         self.submissions.append(selection)
         return (selection.intent(),)
+
+    def placed_signals(self, events: Sequence[OrderEvent]) -> tuple[CardSignal, ...]:
+        """Return the original candidates for placements, in submission order."""
+        return tuple(
+            self.submissions[event.intent_index].signal
+            for event in events
+            if event.kind == "placed"
+        )
 
 
 def _trade_tags(
@@ -333,12 +343,22 @@ def run_card(
     clock labels, simulation inputs or out-of-range signal indices.
     """
     candidates = signals.signals[card]
-    zones = signals.zones if card == "H-042" else ()
+    zones = signals.zones if card == "H-042" else None
     policy = _CardPolicy(card, candidates, zones, len(candles.ts))
     dates = build_h4(candles).session_dates
+    return _run_card_policy(candles, policy, atr, config, dates)
+
+
+def _run_card_policy(
+    candles: Candles,
+    policy: _CardPolicy,
+    atr: FloatArray,
+    config: SimConfig,
+    dates: NDArray[np.datetime64],
+) -> CardRun:
     sim = run_policy(candles, policy, atr, config)
     return CardRun(
         sim,
         _trade_tags(sim.events, policy.submissions, dates),
-        _summarize(sim, policy, len(candidates)),
+        _summarize(sim, policy, policy.signal_count),
     )

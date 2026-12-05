@@ -542,3 +542,97 @@ session date for the trade year (Y1).
 `filled`, `expired`, `rejected`, `closed_tp`, `closed_sl` and
 `open_discarded`. Count outcomes from the simulator's event history and
 discarded positions from its open snapshots.
+
+## §13 Card baselines
+
+`engine.cards.card_baseline(card, candles, root_seed=..., k=2000, workers=1)`
+compares one batch-1 card with random draws from its own control pools.
+Run the card at ×1 costs (§12 Card runs). Count its placed orders by
+side, including placements that expire or are rejected at fill. Score the
+card and each replay by mean net R across trades closed by SL or TP. The
+open positions discarded at the end do not enter the score.
+
+### Control pools
+
+A candidate is one signal bar and side. Bar s needs a following bar,
+positive range, and finite, positive Wilder ATR(14). Use the same bid
+entry and stop offsets as §11 Card signals (0.02 × ATR beyond the signal
+bar's high and low, with short levels mirrored). An undefined H1 state
+at the anchor excludes the candidate.
+
+- **H-041.** Read the side from H-001 after s − 2. Exclude s when s − 1 is
+  the breakout bar of a congestion of at least three inside bars. Any
+  signal bar colour qualifies.
+- **H-042.** Use the engulfing, piercing or pin-bar predicates from §11.
+  For a buy, measure from the bar's low to every active zone. For a sell,
+  use the bar's high. Distance is zero within the interval and the
+  gap to the nearest edge outside it. All distances must be at least one
+  ATR. Active zones include broken zones and live flipped zones through
+  50 bars after their latest breakout or flip, and unbroken zones through
+  50 bars after they were fixed. Apply zone transitions and merges before
+  testing distance. For each side use anchor s − L, with L equal to the
+  median signal-to-anchor lag of the card's placed orders at ×1, rounded
+  half up and floored at one bar. Report no lag and draw no controls for
+  a side without placements. A flipped-zone order uses its recorded
+  invalidation bar as the anchor for this calculation.
+- **H-043.** Read the side after s − 1. The signal body's size must be at
+  most half its range. Exclude s if s − 1 is a qualifying counter-trend
+  trend bar for that side. For a buy this is a bearish bar with body
+  greater than half its range and range at least half its own ATR.
+  A sell mirrors the colour. There is no extension requirement.
+- **H-044A and H-044B.** Use three consecutive pattern bars, p1 through p3,
+  with both extensions positive. Fix the limit at low(p3) for a buy.
+  The anchor is p1 − 1 and its H1 state must match the side. A buy signal
+  needs a bullish bar or a lower wick at least half its range. Kill the
+  pattern before signal evaluation if the bar's high is strictly below
+  the limit. Mirror prices and colour for sells. Include all valid patterns
+  on the signal in newest-first order.
+  - **A control.** Require e3 ≥ e2 and allow p3 to be the signal. Tag a
+    candidate `growing` if it carries any strictly growing pattern.
+  - **B control.** Require e3 ≤ e2. The pattern has no joins and its bars
+    cannot signal for that pattern. Require the latest visible H4 pivot
+    low for a buy and exclude the pattern if its minimum low is strictly
+    below the pivot. Visibility begins at the scheduled close of the
+    confirming H4 bar, including equality with the signal's H1 close.
+    A missing pivot excludes the pattern. Use the mirrored comparison to
+    a pivot high for a sell. Tag a candidate `shrinking` if it carries
+    any strictly shrinking pattern.
+  - Equal positive extensions qualify in both pools when the other
+    conditions for each variant hold.
+
+### Sampling and replay
+
+Require a nonnegative integer root seed and a positive integer replicate
+count k. Generate child seeds with `SeedSequence(root_seed).spawn(k)`.
+Each replicate uses `default_rng` on its child seed. Draw without
+replacement from the pools ordered by signal bar. Draw the card's placed
+long count first and sort the selected long indices. Then draw and sort
+the short indices using the same generator and the placed short count.
+Results are ordered by child seed index for any worker count.
+
+Replay the sampled signals through the card run layer at ×1 costs with
+the same sizing, next-bar stop order, one slot for a pending order or
+position, and 2R exit. H-041, H-042 and H-043 controls have no setup
+lifecycle. H-044A consumes a control pattern on the first fill (L2).
+H-044B consumes a control pattern after its first TP and can re-enter
+after SL while valid (L3). Both select the first eligible pattern from
+the newest-first list (L4). Retain the card run's side conflict and busy
+handling (L5 and L6) and final-bar eligibility. Skipped draws are not
+replaced.
+
+### Inference
+
+Let s be the card's ×1 score. A replay without an SL or TP close scores
+positive infinity. Report count = number of replicate scores ≥ s,
+p = (1 + count) / (k + 1), and the median from `statistics.median`.
+If the card has no scored trade, report it as inconclusive with p = 1
+and skip draws. If either pool is smaller than its required draw for a
+scored card, flag the baseline as blocked and the card as inconclusive
+with p = 1. With no draws, the replicate list is empty, the exceedance
+count is zero and the median is absent.
+
+The result carries the card, score, number of scored trades, placed
+counts by side, H-042 anchor lags, pool sizes and overlap-tagged
+signal counts by side, blocked and inconclusive flags, replicate scores
+and closed, placed and busy-skipped counts, exceedance count, p,
+median, root seed and k.
