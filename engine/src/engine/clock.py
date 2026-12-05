@@ -1,14 +1,15 @@
-"""Map provisional XAU H1 labels to ET and build session-based D1, W1 and H4 bars."""
+"""Map XAU bar-open labels to ET and build minute and session-based bars."""
 
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from itertools import groupby, pairwise
-from typing import Literal, TypedDict
+from math import gcd
+from typing import Literal, TypedDict, cast
 from zoneinfo import ZoneInfo
 
 import numpy as np
-from numpy.typing import NDArray
+from numpy.typing import ArrayLike, NDArray
 
 from engine.data import Candles
 
@@ -26,6 +27,24 @@ _SUNDAY_OPEN = time(18)
 _FRIDAY = 4
 _SATURDAY = 5
 _SUNDAY = 6
+_MINUTE_WIDTHS = (5, 15, 30, 60)
+_ATTOSECONDS_PER_SECOND = 10**18
+_ATTOSECONDS_PER_MINUTE = 60 * _ATTOSECONDS_PER_SECOND
+_ATTOSECONDS_PER_UNIT = {
+    "W": 7 * 24 * 60 * _ATTOSECONDS_PER_MINUTE,
+    "D": 24 * 60 * _ATTOSECONDS_PER_MINUTE,
+    "h": 60 * _ATTOSECONDS_PER_MINUTE,
+    "m": _ATTOSECONDS_PER_MINUTE,
+    "s": _ATTOSECONDS_PER_SECOND,
+    "ms": 10**15,
+    "us": 10**12,
+    "ns": 10**9,
+    "ps": 10**6,
+    "fs": 10**3,
+    "as": 1,
+}
+_INT64_MIN = -(2**63)
+_INT64_MAX = 2**63 - 1
 
 
 @dataclass(frozen=True)
@@ -86,6 +105,43 @@ class HigherTimeframeBars:
     last_closed_w1: tuple[int, ...]
 
 
+@dataclass(frozen=True)
+class MinuteBars:
+    """Hold observed N-minute bars and their clock and source-row metadata.
+
+    `minutes` is the bucket width. `candles` has raw bucket-start labels in
+    minutes and OHLCV in the M1 input units. `n_m1` counts the observed rows.
+    `first_m1` and `last_m1` are inclusive zero-based M1 indices (all int64).
+    `et_open` and `scheduled_close`
+    are naive ET wall times in minutes. `session_date` holds the ET session day
+    as datetime64[D]. All arrays are read-only.
+    """
+
+    minutes: int
+    candles: Candles
+    n_m1: NDArray[np.int64]
+    first_m1: NDArray[np.int64]
+    last_m1: NDArray[np.int64]
+    et_open: NDArray[np.datetime64]
+    scheduled_close: NDArray[np.datetime64]
+    session_date: NDArray[np.datetime64]
+
+    def __post_init__(self) -> None:
+        for name in (
+            "n_m1",
+            "first_m1",
+            "last_m1",
+            "et_open",
+            "scheduled_close",
+            "session_date",
+        ):
+            column: NDArray[np.int64] | NDArray[np.datetime64] = getattr(self, name)
+            # As in Candles, bytes prevent writes from being re-enabled.
+            object.__setattr__(
+                self, name, np.frombuffer(column.tobytes(), dtype=column.dtype)
+            )
+
+
 def raw_to_et(label: datetime | np.datetime64) -> datetime:
     """Convert a naive XAU timestamp to a naive New York wall time.
 
@@ -122,6 +178,132 @@ def _athens_to_et(raw: datetime) -> datetime:
 
 def _session_day(et_open: datetime) -> date:
     return et_open.date() + _DAY if et_open.time() >= _SESSION_CUT else et_open.date()
+
+
+def _minute_group_starts(labels: NDArray[np.datetime64]) -> NDArray[np.int64]:
+    starts = np.empty(labels.size, dtype=np.bool_)
+    starts[:1] = True
+    starts[1:] = labels[1:] != labels[:-1]
+    return np.flatnonzero(starts).astype(np.int64, copy=False)
+
+
+def _minute_et_labels(ts: NDArray[np.datetime64]) -> NDArray[np.datetime64]:
+    # Clock offsets, Athens transitions, and the weekend closure boundaries
+    # apply to whole raw hours.
+    raw_hours = ts.astype("datetime64[h]")
+    first_in_hour = _minute_group_starts(raw_hours)
+    hour_labels = raw_hours[first_in_hour].astype("datetime64[m]")
+    et_hours = np.fromiter(
+        (raw_to_et(label) for label in hour_labels),
+        dtype="datetime64[us]",
+        count=len(hour_labels),
+    )
+    offsets = et_hours - hour_labels
+    off_hour = offsets % np.timedelta64(1, "h") != np.timedelta64(0, "us")
+    if off_hour.any():
+        bad_hour = hour_labels[off_hour][0]
+        raise ValueError(f"raw hour {bad_hour} must map to ET by a whole-hour offset")
+    rows_per_hour = np.diff(first_in_hour, append=ts.size)
+    row_offsets = np.repeat(offsets.astype("timedelta64[m]"), rows_per_hour)
+    return np.asarray(ts + row_offsets, dtype=ts.dtype)
+
+
+def build_minute_bars(m1: Candles, minutes: int) -> MinuteBars:
+    """Aggregate XAU M1 OHLCV into observed 5, 15, 30 or 60 minute bars.
+
+    Each left-closed bucket starts at the floor of its raw bar-open labels.
+    Missing minutes leave partial buckets or gaps. Return the observed data and
+    scheduled ET times. Raise ValueError for invalid widths, out-of-order or
+    invalid clock labels, or a clock mapping that fails to align the buckets.
+    """
+    if type(minutes) is not int or minutes not in _MINUTE_WIDTHS:
+        raise ValueError(
+            f"minutes must be an integer in {_MINUTE_WIDTHS}, got {minutes!r}"
+        )
+
+    ts = m1.ts
+    if np.isnat(ts).any():
+        raise ValueError("M1 labels must be valid timestamps, got NaT")
+    if np.any(ts[1:] <= ts[:-1]):
+        raise ValueError("M1 labels must be strictly increasing")
+
+    bucket_dtype = np.dtype(f"datetime64[{minutes}m]")
+    raw_buckets = ts.astype(bucket_dtype)
+    first_m1 = _minute_group_starts(raw_buckets)
+    n_m1 = np.diff(first_m1, append=ts.size)
+    last_m1 = first_m1 + n_m1 - 1
+    raw_opens = raw_buckets[first_m1].astype("datetime64[m]")
+    et_labels = _minute_et_labels(ts)
+    et_open = raw_opens + (et_labels[first_m1] - ts[first_m1])
+    if not np.array_equal(et_labels.astype(bucket_dtype), np.repeat(et_open, n_m1)):
+        raise ValueError(
+            f"raw {minutes}-minute buckets must match every row's ET floor"
+        )
+    if np.any(et_open[1:] <= et_open[:-1]):
+        raise ValueError("minute bar opens must be strictly increasing in ET")
+
+    et_days = et_open.astype("datetime64[D]")
+    after_session_cut = et_open >= et_days + np.timedelta64(_SESSION_CUT.hour, "h")
+    candles = Candles(
+        raw_opens,
+        m1.open[first_m1],
+        np.maximum.reduceat(m1.high, first_m1),
+        np.minimum.reduceat(m1.low, first_m1),
+        m1.close[last_m1],
+        np.add.reduceat(m1.volume, first_m1),
+        m1.volume_kind,
+        m1.timezone,
+        m1.source_sha256,
+    )
+    return MinuteBars(
+        minutes,
+        candles,
+        n_m1,
+        first_m1,
+        last_m1,
+        et_open,
+        et_open + np.timedelta64(minutes, "m"),
+        et_days + after_session_cut.astype("timedelta64[D]"),
+    )
+
+
+def last_closed_minute_bar(bars: MinuteBars, et_times: ArrayLike) -> NDArray[np.int64]:
+    """Find the latest represented bar closed at or before each naive ET time.
+
+    Queries use a fixed datetime64 unit. Return zero-based int64 indices in the
+    input shape and order, with -1 where no bar has closed or the query is NaT.
+    Raise TypeError for other dtypes and ValueError for int64 minute overflow.
+    """
+    times = np.asarray(et_times)
+    query_minutes = _floor_to_epoch_minutes(times)
+    close_minutes = bars.scheduled_close.astype(np.int64, copy=False)
+    indices = np.searchsorted(close_minutes, query_minutes, side="right") - 1
+    return np.where(np.isnat(times), -1, indices).astype(np.int64, copy=False)
+
+
+def _floor_to_epoch_minutes(times: NDArray[np.generic]) -> NDArray[np.int64]:
+    if times.dtype.kind != "M":
+        raise TypeError(f"et_times need a fixed datetime64 unit, got {times.dtype}")
+    unit, step = np.datetime_data(cast(np.dtype[np.datetime64], times.dtype))
+    if unit not in _ATTOSECONDS_PER_UNIT:
+        raise TypeError(f"et_times need a fixed datetime64 unit, got {times.dtype}")
+
+    tick_attoseconds = step * _ATTOSECONDS_PER_UNIT[unit]
+    common_factor = gcd(tick_attoseconds, _ATTOSECONDS_PER_MINUTE)
+    numerator = tick_attoseconds // common_factor
+    denominator = _ATTOSECONDS_PER_MINUTE // common_factor
+    ticks = times.astype(np.int64, copy=False)
+
+    # Since closes lie on minute boundaries, flooring preserves close <= query.
+    if numerator == 1 and denominator <= _INT64_MAX:
+        return np.floor_divide(ticks, denominator)
+
+    # Python integers preserve scaled ticks and intermediate products exactly.
+    valid_ticks = np.where(np.isnat(times), 0, ticks).astype(object)
+    minutes = valid_ticks * numerator // denominator
+    if np.any((minutes < _INT64_MIN) | (minutes > _INT64_MAX)):
+        raise ValueError(f"et_times in {times.dtype} exceed the int64 minute range")
+    return np.asarray(minutes, dtype=np.int64)
 
 
 def _week_start(session_day: date) -> date:

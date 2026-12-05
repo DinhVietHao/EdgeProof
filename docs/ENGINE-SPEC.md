@@ -57,7 +57,8 @@ Parity tolerance: PF and mean PF ±0.01, trades exact, worst maxDD ±0.05 percen
 - Candles: ts as minute-resolution datetime without timezone; open, high, low, close, volume as float64; metadata volume_kind (tick | real | unknown), timezone (caller-supplied name, or unknown) and source sha256. Every Candles instance holds equal-length, read-only arrays (D-064).
 - Loader (fail closed): header `Date;Open;High;Low;Close;Volume`, Date `YYYY.MM.DD HH:MM`, finite numbers, strictly increasing timestamps, high ≥ max(open, close), low ≤ min(open, close), volume ≥ 0. Registered datasets also match sha256 and row count. Missing bars are not filled.
 - Registered datasets are read from the directory passed by the caller, by default `EDGEPROOF_DATA_DIR`, and never committed.
-- Parity dataset `XAU_1h_data.csv`: volume_kind tick, inferred (spot gold trades OTC; trading-copilot notes describe OANDA tick volume); source feed unknown — Hào. Timezone unknown — Hào.
+- Parity dataset `XAU_1h_data.csv`: Kaggle “XAU/USD Gold Price Historical Data (2004-2026)”, an MT4 server export with bar-open labels, tick volume and no spread column. The uploader lists the dataset as CC0. `volume_kind` is `tick` and `timezone` is `None` because the server clock does not follow a single IANA zone. See §10 Clock map and D1/W1/H4 bars (D-111).
+- Registered dataset `XAU_1m_data.csv`: 6,789,606 M1 rows from the same MT4 export. `volume_kind` is `tick` and `timezone` is `None` because the server clock does not follow a single IANA zone. M1 aggregation to the hour reproduces the H1 labels and OHLCV (D-111, D-115).
 - Indicators (production): SMA; WMA with weights 1…n oldest to newest; EMA seeded with the SMA of the first n values, α = 2/(n+1); RSI with Wilder smoothing seeded with the mean of the first n changes (avg loss 0 → 100; no gain and no loss → 50); ATR with Wilder smoothing, TR[0] = high − low, seeded with the mean of TR[1..n], first value at index n. SMA sums each window oldest to newest, one addition at a time (left fold), not pairwise or compensated (D-068). Warm-up values are NaN. SMA, WMA, EMA and RSI allow leading NaN input and reject NaN after the first valid value; true range and ATR reject any NaN. ATR needs more than n bars; with n or fewer, both seeds return all NaN. Wilder seeds (RSI, ATR) are summed left to right.
 - Parity ATR: seed = mean of TR[0..n−1], first value at index n−1 when there are more than n bars (§3 Reference strategy, P3). Indicator parity check against trading-copilot formulas: max abs diff ≤ 1e-9 and identical decision signs.
 
@@ -313,9 +314,9 @@ baseline (§8) runs at ×1. Swap is part of R and is not reported separately.
 
 ## §10 Clock map and D1/W1/H4 bars
 
-`engine.clock` uses a provisional clock for naive labels from `XAU_1h_data.csv`.
-Feed identity and label meaning (Q9) are **unknown — Hào**. The current
-assumption is that labels mark H1 opens (`LABEL = "open"`).
+`engine.clock` maps the naive bar-open labels of `XAU_1h_data.csv` and
+`XAU_1m_data.csv` from the MT4 broker server clock to ET (D-111, see §5 Data
+and indicators).
 
 - Before raw `2020-10-25 00:00`, subtract seven hours without consulting a
   timezone database. From that cutoff onward, interpret the raw label as
@@ -357,6 +358,36 @@ assumption is that labels mark H1 opens (`LABEL = "open"`).
   open, with block 5 closing at 17:00 ET on the session date. US DST
   transitions occur on Sunday at 02:00 ET during the weekend closure.
   Outages and early closes leave scheduled times unchanged.
+
+### Minute bars
+
+- `build_minute_bars(m1, minutes)` accepts M1 `Candles` and an integer width
+  of 5, 15, 30 or 60 minutes. Other values, including booleans and floats,
+  raise `ValueError`. Each left-closed bucket starts at the raw bar-open
+  label floored to that width. Take the first open, highest high, lowest
+  low, last close and summed volume. Omit empty buckets and keep partial
+  buckets with their actual observed row counts (D-115).
+- The frozen `MinuteBars` result stores the bucket width as `minutes` and
+  holds read-only columns. Its `candles`
+  hold raw bucket starts (`datetime64[m]`), OHLCV (`float64`) and the input's
+  `volume_kind`, `timezone` and `source_sha256`. `n_m1`, `first_m1` and
+  `last_m1` are `int64` columns for the observed counts and inclusive
+  zero-based M1 row indices. `et_open` is the ET bucket start, and
+  `scheduled_close` is `et_open` plus the bucket width even for a partial
+  bucket. Both are `datetime64[m]`. `session_date` is `datetime64[D]` and
+  uses the next calendar date when `et_open` is at or after 17:00 ET (D-115).
+- Call `raw_to_et` once per distinct raw hour and apply its offset to that
+  hour's minutes. Raw flooring requires whole-hour offsets. Check with
+  vectorized operations that each M1 row's ET floor equals its raw bucket's
+  ET open. Raise `ValueError` on misalignment or an invalid clock label,
+  including weekend closure or ambiguous or nonexistent Athens time (D-115).
+- `last_closed_minute_bar(bars, et_times)` accepts any fixed `datetime64`
+  unit and compares at minute resolution by flooring queries to whole
+  minutes. It returns an `int64` array with the same shape and order as the
+  query times. For each time it returns the index of the latest bar whose
+  `scheduled_close` is at or before that time, or `-1` when no bar has closed
+  or the query is `NaT`. Unsupported dtypes raise `TypeError`, and queries
+  outside the `int64` minute range raise `ValueError` (D-115).
 
 ## §11 Card signals (batch 1)
 

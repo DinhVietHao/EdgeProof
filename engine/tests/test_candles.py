@@ -181,6 +181,16 @@ def test_xau_registry_records_tick_volume_and_unknown_timezone() -> None:
     assert spec.timezone is None
 
 
+def test_xau_m1_registry_records_pinned_dataset_metadata() -> None:
+    spec = data.REGISTERED_DATASETS["XAU_1m_data.csv"]
+    assert spec.sha256 == (
+        "996bc9d249a3d57b29f31efe5d9ed7429486fd935ef4ed2dd664ea26dc8e6cd7"
+    )
+    assert spec.rows == 6_789_606
+    assert spec.volume_kind == "tick"
+    assert spec.timezone is None
+
+
 @pytest.mark.parametrize("expected_rows", [1, 2])
 def test_registered_checks_row_count(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, expected_rows: int
