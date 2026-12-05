@@ -384,37 +384,64 @@ def test_stress_replays_lifecycle_when_tp_becomes_sl() -> None:
     assert double.sim.trades[0].swap_total < 0
 
 
-@pytest.mark.parametrize(
-    ("card", "suffix", "extra"),
+_P9_CASES = pytest.mark.parametrize(
+    ("card", "suffix"),
     [
         (
             "H-041",
-            ((10, 14, 9, 9),) * 3 + ((10, 11, 7, 8), (8, 11, 7, 10)),
-            (9, 23, 8, 9),
+            ((10, 14, 9, 9),) * 3 + ((10, 11, 7, 8), (8, 11, 7, 10), (9, 23, 8, 9)),
         ),
         (
             "H-043",
-            ((12, 13, 9, 9.5), (10, 11, 7, 7.5), (7, 10, 6, 10)),
-            (10, 23, 7, 10),
+            ((12, 13, 9, 9.5), (10, 11, 7, 7.5), (7, 10, 6, 10), (10, 23, 7, 10)),
         ),
     ],
 )
-def test_fixture_oracle_matches_precomputed_stop_intents(
-    card: Card, suffix: tuple[Bar, ...], extra: Bar
-) -> None:
-    data = candles((*BASE, UP_BAR, *suffix, extra))
-    batch = batch1_signals(data)
-    signals = batch.signals[card]
-    assert len(signals) == 1
-    intents = [
+
+
+def _precompute_stop_intents(
+    signals: tuple[CardSignal, ...], candle_count: int
+) -> list[StopIntent]:
+    return [
         StopIntent(
             signal.signal_index, signal.side, signal.entry_bid, signal.sl_bid, 2, 0.01
         )
         for signal in signals
+        if signal.signal_index < candle_count - 1
     ]
+
+
+@_P9_CASES
+def test_fixture_oracle_matches_precomputed_stop_intents(
+    card: Card, suffix: tuple[Bar, ...]
+) -> None:
+    """P9 compares stop intents, in signal order, for signals with a following bar."""
+    data = candles((*BASE, UP_BAR, *suffix))
+    batch = batch1_signals(data)
+    signals = batch.signals[card]
+    assert len(signals) == 1
+    intents = _precompute_stop_intents(signals, len(data.ts))
     volatility = atr(data.high, data.low, data.close)
     config = _config(data)
     result = run_card(card, data, batch, volatility, config)
 
     assert result.counters.filled == 1
+    assert result.sim == run(data, intents, volatility, config)
+
+
+@_P9_CASES
+def test_fixture_oracle_excludes_final_bar_signal(
+    card: Card, suffix: tuple[Bar, ...]
+) -> None:
+    """P4 counts the final-bar signal and excludes it from the P9 comparison."""
+    data = candles((*BASE, UP_BAR, *suffix[:-1]))
+    batch = batch1_signals(data)
+    (signal,) = batch.signals[card]
+    assert signal.signal_index == len(data.ts) - 1
+    intents = _precompute_stop_intents(batch.signals[card], len(data.ts))
+    volatility = atr(data.high, data.low, data.close)
+    config = _config(data)
+    result = run_card(card, data, batch, volatility, config)
+
+    assert result.counters.no_next_bar == 1
     assert result.sim == run(data, intents, volatility, config)

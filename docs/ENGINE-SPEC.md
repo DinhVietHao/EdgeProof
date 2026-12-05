@@ -497,9 +497,10 @@ its own events.
    at submission. At a merge, the new zone inherits the sum from the
    parents' active generations after processing fills on that bar. Add
    subsequent fills attributed to the new zone. A flip preserves the zone
-   ID and starts a new generation with zero fills. Drop a signal when the
-   selected generation has at least three fills, including when an older
-   touched zone has capacity.
+   ID and starts a new generation with zero fills. Each zone may flip once,
+   including a merged zone. A later invalidation kills the flipped zone.
+   Drop a signal when the selected generation has at least three fills,
+   including when an older touched zone has capacity.
 2. **L2.** An H-044A pattern remains eligible until its first fill. An
    expiry or rejection leaves it available for retry while valid.
 3. **L3.** An H-044B pattern remains eligible until a trade attributed to
