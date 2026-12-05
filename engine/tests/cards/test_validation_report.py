@@ -171,6 +171,7 @@ def test_report_computes_limits_from_supplied_costs_and_evidence(
     report = assemble_validation_report(
         inputs, verdicts, replace(provenance, cost_x1=preset)
     )
+    assert report.provenance.cost_x1.slippage == 0.15
     if spread == (0.3, 0.4):
         assert report.flat_cost_note is None
     else:
@@ -192,6 +193,34 @@ def test_report_computes_limits_from_supplied_costs_and_evidence(
                 "pool": baseline[f"pool_{side}"],
             }
             assert type(counts["draw"]) is type(counts["pool"]) is int
+
+
+@pytest.mark.parametrize("spread", [0.3, None], ids=["flat-spread", "varying-spread"])
+@pytest.mark.parametrize(
+    "slippage",
+    [
+        pytest.param(np.array([0.15, 0.1509090909090909]), id="array"),
+        pytest.param(np.array(0.15), id="zero-dimensional-array"),
+        pytest.param(
+            (np.float64(0.15), np.float64(0.1509090909090909)), id="review-tuple"
+        ),
+        pytest.param(nan, id="nan"),
+        pytest.param(inf, id="pos-inf"),
+        pytest.param(-inf, id="neg-inf"),
+    ],
+)
+def test_assembly_rejects_invalid_x1_slippage(
+    report_case: ReportCase, slippage: object, spread: float | None
+) -> None:
+    """Reject invalid provenance even when the report omits the flat-cost note."""
+    inputs, verdicts, provenance = report_case
+    preset = replace(provenance.cost_x1, spread=spread)
+    object.__setattr__(preset, "slippage", slippage)
+    provenance = replace(provenance, cost_x1=preset)
+    with pytest.raises(
+        ValueError, match=r"cost_x1\.slippage must be a finite real scalar"
+    ):
+        assemble_validation_report(inputs, verdicts, provenance)
 
 
 def test_markdown_rounds_r_and_p_and_uses_one_sentence_per_verdict(

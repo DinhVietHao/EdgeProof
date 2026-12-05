@@ -2,6 +2,8 @@
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from math import isfinite
+from numbers import Real
 
 import numpy as np
 
@@ -184,8 +186,18 @@ def assemble_validation_report(
     """Return a frozen report from precomputed results keyed by versioned ID.
 
     Verdicts follow the declared family order. Raise ValueError for duplicate or
-    mismatched IDs, or a book-claim status that differs from the supplied verdict.
+    mismatched IDs, a book-claim status that differs from the supplied verdict,
+    or ×1 slippage that is not a finite real scalar in price units.
     """
+    slippage: object = provenance.cost_x1.slippage
+    if (
+        not isinstance(slippage, Real)
+        or isinstance(slippage, (bool, np.timedelta64))
+        or not isfinite(slippage)
+    ):
+        raise ValueError(
+            f"cost_x1.slippage must be a finite real scalar, got {slippage!r}"
+        )
     family = provenance.family
     if len(set(family)) != len(family) or inputs.keys() != set(family):
         raise ValueError(f"report inputs must match the unique family IDs: {family!r}")

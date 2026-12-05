@@ -808,6 +808,7 @@ Provenance records the dataset SHA-256, row count, first and last raw
 bar timestamps, Git HEAD SHA, installed engine version, Python and NumPy
 versions, ordered family with M and card version tags, rules package,
 root seed, k, D-089 ×1 cost parameters and the ×2 factor (§9 Cost stress).
+The assembler requires ×1 slippage to be a finite real scalar in price units.
 Every card records all V1–V6 fields, including the yearly rows and gap
 flags, both runs' counters, the ×2 count and mean R, all baseline fields
 and its ordered replicate records, and the book-claim populations

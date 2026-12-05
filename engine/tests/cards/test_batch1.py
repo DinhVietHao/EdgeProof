@@ -5,10 +5,18 @@ from hashlib import sha256
 from importlib.metadata import version
 from pathlib import Path
 from platform import python_version
+from unittest.mock import ANY, Mock, call
 
 import numpy as np
 import pytest
-from engine.cards import Card, CardBookClaim, batch1, card_book_claim
+from engine.cards import (
+    Card,
+    CardBookClaim,
+    batch1,
+    card_book_claim,
+    render_validation_json,
+    render_validation_markdown,
+)
 from engine.data import Candles, DatasetSpec
 
 from engine import data
@@ -165,6 +173,50 @@ def test_batch1_refuses_dirty_worktree_before_reading_data(
     assert error.value.code == 2
     assert "requires a clean Git worktree" in capsys.readouterr().err
     assert not out.exists()
+
+
+@pytest.mark.parametrize(
+    ("recheck_status", "recheck_head", "message"),
+    [
+        ("?? inserted.py", None, "batch1 requires a clean Git worktree"),
+        ("", "2" * 40, "Git HEAD changed during batch1"),
+    ],
+    ids=["dirty-after-render", "head-changed"],
+)
+def test_batch1_aborts_before_writing_if_git_changes_during_render(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    recheck_status: str,
+    recheck_head: str | None,
+    message: str,
+) -> None:
+    """Reject late Git changes after both renderers finish and before output."""
+    _registered_fixture(tmp_path, monkeypatch)
+    responses = ["", _HEAD, recheck_status]
+    if recheck_head is not None:
+        responses.append(recheck_head)
+    calls = Mock()
+    calls.attach_mock(Mock(side_effect=responses), "git")
+    calls.attach_mock(Mock(wraps=render_validation_json), "render_json")
+    calls.attach_mock(Mock(wraps=render_validation_markdown), "render_markdown")
+    monkeypatch.setattr(batch1, "_git", calls.git)
+    monkeypatch.setattr(batch1, "render_validation_json", calls.render_json)
+    monkeypatch.setattr(batch1, "render_validation_markdown", calls.render_markdown)
+
+    output_parent = tmp_path / "output"
+    output_parent.mkdir()
+    out = output_parent / "batch1"
+    with pytest.raises(ValueError, match=message):
+        batch1._run_batch(tmp_path, out, k=3)
+
+    status = call.git("status", "--porcelain", "--untracked-files=all")
+    head = call.git("rev-parse", "HEAD")
+    expected = [status, head, call.render_json(ANY), call.render_markdown(ANY), status]
+    if recheck_head is not None:
+        expected.append(head)
+    assert calls.mock_calls == expected
+    assert not out.exists()
+    assert list(output_parent.iterdir()) == []
 
 
 def test_batch1_defaults_to_two_thousand_replicates(
