@@ -344,6 +344,8 @@ def test_card_preset_uses_one_position_and_at_open_stop_fills() -> None:
     result = run_card("H-041", data, _batch("H-041", data, signals), np.ones(3), config)
 
     assert config.start_balance == 10_000
+    assert config.sizing_balance == 10_000
+    assert config.stop_on_ruin is False
     assert config.contract_size == 100
     assert config.start_bar == 0
     assert config.max_hold_bars is None
@@ -357,6 +359,26 @@ def test_card_preset_uses_one_position_and_at_open_stop_fills() -> None:
     assert trade.initial_lot == 0.43
     (exit_fill,) = trade.exits
     assert (exit_fill.reason, exit_fill.price) == ("sl", 97)
+
+
+def test_card_preset_processes_later_signals_after_ruin() -> None:
+    data = candles((_QUIET, (1001, 1001.5, 1001, 1001), (97, 98, 95, 96), _TP, _QUIET))
+    first = replace(_signal("H-041", 0), entry_bid=1001, sl_bid=1000.99)
+    batch = _batch("H-041", data, (first, _signal("H-041", 2)))
+    config = _config(data)
+    old_config = replace(config, sizing_balance=None, stop_on_ruin=True)
+    volatility = np.ones(len(data.ts))
+
+    old = run_card("H-041", data, batch, volatility, old_config)
+    assert old.sim.stopped_at_bar == 3
+    assert old.counters.filled == 1
+    assert old.sim.balance[2] < 0
+
+    current = run_card("H-041", data, batch, volatility, config)
+    assert current.sim.stopped_at_bar is None
+    assert current.counters.closed_sl == current.counters.closed_tp == 1
+    assert [trade.initial_lot for trade in current.sim.trades] == [3.22, 0.43]
+    assert current.sim.balance[-1] == current.sim.final_balance
 
 
 def test_stress_replays_lifecycle_when_tp_becomes_sl() -> None:

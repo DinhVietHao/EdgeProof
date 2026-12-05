@@ -320,8 +320,11 @@ class _Simulation[IntentT: Intent]:
 
     def _size_lot(self, risk_fraction: float, risk_per_lot: float) -> float:
         rules = self.config.lots
+        sizing_balance = self.config.sizing_balance
+        if sizing_balance is None:
+            sizing_balance = self.balance
         lot = _floor_to_step(
-            self.balance * risk_fraction / risk_per_lot, rules.lot_step
+            sizing_balance * risk_fraction / risk_per_lot, rules.lot_step
         )
         if rules.max_lot is not None:
             lot = min(lot, rules.max_lot)
@@ -628,7 +631,7 @@ def _run[IntentT: Intent](
     last_simulated = None
     # Event ordering matters because fills use the realized balance at that point.
     for index in range(config.start_bar, length):
-        if simulation.balance <= 0:
+        if config.stop_on_ruin and simulation.balance <= 0:
             stopped = index
             break
         bar = _Bar(

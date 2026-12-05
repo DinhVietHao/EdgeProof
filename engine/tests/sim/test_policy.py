@@ -130,6 +130,29 @@ def test_policy_starts_at_start_bar_and_ends_before_finish_events(
     assert delivered.isdisjoint(terminal)
 
 
+def test_policy_continues_after_ruin_with_end_of_data_terminal_events() -> None:
+    candles = _candles([_FLAT, _GAP, _FLAT, _FLAT])
+    config = replace(
+        SimConfig.parity(),
+        start_bar=0,
+        end_of_data="close_at_last_close",
+        stop_on_ruin=False,
+    )
+    intents = [replace(_market(0), risk_fraction=2), _market(2), _resting_limit(2)]
+    policy = _PrecomputedPolicy(intents)
+    atr = np.ones(len(candles.ts))
+    result = run_policy(candles, policy, atr, config)
+
+    assert result.stopped_at_bar is None
+    assert tuple(policy.calls) == (0, 1, 2, 3)
+    np.testing.assert_allclose(result.balance, [1000, -1090, -1090, -1090.45])
+    assert result.events[-2:] == (
+        OrderEvent("expired", 2, 3, reason="end_of_data"),
+        OrderEvent("closed", 1, 3, 100, "end_of_data"),
+    )
+    assert result == run(candles, intents, atr, config)
+
+
 def test_policy_rejects_an_intent_for_another_bar() -> None:
     class WrongBarPolicy:
         def on_bar(

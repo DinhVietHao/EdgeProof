@@ -25,6 +25,7 @@ from engine.sim import (
 )
 
 _CONTRACT_SIZE = 100
+_START_BALANCE = 10_000
 _RISK_FRACTION = 0.01
 _TARGET_MULTIPLE = 2
 _ZONE_FILL_LIMIT = 3
@@ -115,7 +116,7 @@ def card_costs(candles: Candles, session_dates: NDArray[np.datetime64]) -> CostM
 def card_sim_config(costs: CostModel) -> SimConfig:
     """Return the D-089 XAU card preset for the supplied execution costs."""
     return SimConfig(
-        start_balance=10_000,
+        start_balance=_START_BALANCE,
         contract_size=_CONTRACT_SIZE,
         start_bar=0,
         max_hold_bars=None,
@@ -129,6 +130,8 @@ def card_sim_config(costs: CostModel) -> SimConfig:
         ),
         max_open=1,
         end_of_data="discard",
+        sizing_balance=_START_BALANCE,
+        stop_on_ruin=False,
     )
 
 

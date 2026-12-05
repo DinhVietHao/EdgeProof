@@ -11,10 +11,12 @@ from engine.indicators import FloatArray
 from engine.sim import (
     CostModel,
     ExitFill,
+    Intent,
     LotRules,
     OrderIntent,
     SimConfig,
     SimResult,
+    StopIntent,
     run,
 )
 from numpy.typing import NDArray
@@ -25,12 +27,12 @@ FLAT: OHLC = (100, 101, 99, 100)
 TARGETS: OHLC = (100, 124, 99, 109)
 
 
-def _run(
+def _run[IntentT: Intent](
     bars: list[OHLC],
     config: SimConfig,
-    intents: list[OrderIntent],
+    intents: list[IntentT],
     atr: list[float] | None = None,
-) -> SimResult:
+) -> SimResult[IntentT]:
     open_, high, low, close = np.asarray(bars, dtype=np.float64).reshape(-1, 4).T
     timestamps = np.arange(len(bars)).astype("datetime64[m]")
     candles = Candles(
@@ -429,6 +431,35 @@ def test_pending_sizes_before_same_bar_exit_and_signal_sizes_after(
     assert first.intent == _market()
 
 
+@pytest.mark.parametrize(
+    ("intent", "market_fill"),
+    [
+        (_market(), "signal_close"),
+        (_market(), "next_open"),
+        (_limit(), "next_open"),
+        (StopIntent(0, "long", 100, 90, 2, 0.02), "next_open"),
+    ],
+    ids=["market-at-close", "market-at-open", "limit", "stop"],
+)
+def test_fixed_sizing_balance_preserves_lot_after_a_loss(
+    config: SimConfig, intent: Intent, market_fill: Literal["signal_close", "next_open"]
+) -> None:
+    bars = [FLAT, (100, 101, 97, 100), (100, 101, 87, 100), FLAT, (100, 101, 97, 100)]
+    intents = [intent, replace(intent, bar=3)]
+    config = replace(
+        config, market_fill=market_fill, costs=CostModel(0, 0, 0, 0, 0, None)
+    )
+
+    fixed = _run(bars, replace(config, sizing_balance=2000), intents)
+    assert fixed.balance[2] == 960
+    assert fixed.trades[0].initial_lot == fixed.open_at_end[0].initial_lot == 0.04
+
+    default = _run(bars, config, intents)
+    assert default.balance[2] == 980
+    assert default.trades[0].initial_lot == 0.02
+    assert default.open_at_end[0].initial_lot == pytest.approx(0.0196)
+
+
 def test_discard_retains_realized_partial_in_balance(config: SimConfig) -> None:
     result = _run([FLAT, (100, 112, 99, 109)], config, [_market()])
     assert result.trades == ()
@@ -640,6 +671,22 @@ def test_config_rejects_nonpositive_values(config: SimConfig) -> None:
         replace(config, max_pending_bars=0)
     with pytest.raises(ValueError, match="max_open"):
         replace(config, max_open=0)
+
+
+@pytest.mark.parametrize("value", [0, -1, np.nan, np.inf, -np.inf, "100", True])
+def test_config_rejects_invalid_sizing_balance(
+    config: SimConfig, value: object
+) -> None:
+    with pytest.raises(ValueError, match="sizing_balance"):
+        replace(config, sizing_balance=cast(float, value))
+
+
+@pytest.mark.parametrize("value", [0, 1, "false", None])
+def test_config_rejects_non_boolean_stop_on_ruin(
+    config: SimConfig, value: object
+) -> None:
+    with pytest.raises(ValueError, match="stop_on_ruin"):
+        replace(config, stop_on_ruin=cast(bool, value))
 
 
 def test_cost_validation_rejects_negative_magnitude_and_inconsistent_arrays() -> None:
