@@ -25,6 +25,7 @@ type _ExitReason = Literal[
 type _EventKind = Literal[
     "placed", "filled", "expired", "skipped_busy", "rejected", "closed"
 ]
+type _RunEndReason = Literal["balance_stop", "end_of_data"]
 
 _LOT_STEP_TOLERANCE = Fraction(1, 10**9)
 
@@ -34,16 +35,19 @@ class OrderEvent:
     """Lifecycle event with zero-based intent index, bar, price and reason.
 
     Prices are in execution price units and present for fills and closes.
-    Reasons are present for rejections and closes.
+    Reasons are present for rejections, closes and run-end expiries.
     """
 
     kind: _EventKind
     intent_index: int
     bar: int
     price: float | None = None
-    reason: _ExitReason | Literal["nonpositive_risk", "nonfinite_geometry"] | None = (
-        None
-    )
+    reason: (
+        _ExitReason
+        | _RunEndReason
+        | Literal["nonpositive_risk", "nonfinite_geometry"]
+        | None
+    ) = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -312,6 +316,16 @@ class _Simulation[IntentT: Intent]:
             lot = min(lot, rules.max_lot)
         return max(lot, rules.min_lot)
 
+    def _expire(
+        self, order: _Order[IntentT], bar: _Bar, reason: _RunEndReason | None = None
+    ) -> None:
+        # Preserve the historical counter for ordinary expiries.
+        if reason is None:
+            self.expired += 1
+        self.events.append(
+            OrderEvent("expired", order.intent_index, bar.index, reason=reason)
+        )
+
     def fill_pending(self, bar: _Bar) -> None:
         pending: list[_Order[IntentT]] = []
         for order in self.pending:
@@ -325,8 +339,7 @@ class _Simulation[IntentT: Intent]:
                 else self.config.max_pending_bars
             )
             if bar.index - order.intent.bar >= max_age:
-                self.expired += 1
-                self.events.append(OrderEvent("expired", order.intent_index, bar.index))
+                self._expire(order, bar)
                 continue
             pending.append(order)
         self.pending = pending
@@ -356,8 +369,7 @@ class _Simulation[IntentT: Intent]:
         elif self.config.market_fill == "signal_close":
             self._fill(order, bar, bar.close)
         elif bar.index == last_bar:
-            self.expired += 1
-            self.events.append(OrderEvent("expired", intent_index, bar.index))
+            self._expire(order, bar)
         else:
             self.pending.append(order)
 
@@ -482,7 +494,13 @@ class _Simulation[IntentT: Intent]:
             position.swap_total += swap
             self.balance += swap
 
-    def finish(self, bar: _Bar) -> None:
+    def _expire_pending(self, bar: _Bar, reason: _RunEndReason) -> None:
+        for order in self.pending:
+            self._expire(order, bar, reason)
+        self.pending.clear()
+
+    def finish(self, bar: _Bar, reason: _RunEndReason) -> None:
+        self._expire_pending(bar, reason)
         if self.config.end_of_data == "discard":
             for position in self.open:
                 position.record_managed_range(bar)
@@ -566,7 +584,8 @@ def run[IntentT: Intent](
         equity[index] = simulation.equity(bar)
         last_simulated = bar
     if last_simulated is not None:
-        simulation.finish(last_simulated)
+        reason: _RunEndReason = "balance_stop" if stopped is not None else "end_of_data"
+        simulation.finish(last_simulated, reason)
         balance[last_simulated.index] = simulation.balance
         equity[last_simulated.index] = simulation.equity(last_simulated)
     return SimResult(

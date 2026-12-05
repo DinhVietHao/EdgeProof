@@ -60,13 +60,36 @@ def _config(spreads: Sequence[float]) -> SimConfig:
     )
 
 
+def _assert_order_lifecycles(events: Sequence[OrderEvent], intent_count: int) -> None:
+    for intent_index in range(intent_count):
+        intent_events = [
+            event for event in events if event.intent_index == intent_index
+        ]
+        placements = [event for event in intent_events if event.kind == "placed"]
+        terminals = [
+            event
+            for event in intent_events
+            if event.kind in {"filled", "expired", "rejected"}
+        ]
+        if any(event.kind == "skipped_busy" for event in intent_events):
+            assert not placements and not terminals
+        if placements:
+            assert len(terminals) == 1, intent_events
+            (placement,) = placements
+            (terminal,) = terminals
+            assert intent_events.index(placement) < intent_events.index(terminal)
+            assert placement.bar <= terminal.bar
+
+
 def _run(
     bars: list[OHLC],
     config: SimConfig,
     intents: Sequence[Intent],
     atr: float = nan,
 ) -> SimResult[Intent]:
-    return run(_candles(bars), intents, np.full(len(bars), atr), config)
+    result = run(_candles(bars), intents, np.full(len(bars), atr), config)
+    _assert_order_lifecycles(result.events, len(intents))
+    return result
 
 
 def test_long_uses_signal_spread_for_trigger_and_current_spread_for_touch() -> None:
@@ -124,6 +147,53 @@ def test_stop_expires_on_next_bar_and_cannot_fill_later() -> None:
     )
     assert result.events == (OrderEvent("placed", 0, 0), OrderEvent("expired", 0, 1))
     assert result.expired_orders == 1
+    assert not result.trades and not result.open_at_end
+
+
+def test_stop_expires_normally_on_final_bar() -> None:
+    result = _run(
+        [_SIGNAL, _SIGNAL, _SIGNAL], _config([0, 0, 0]), [replace(_LONG, bar=1)]
+    )
+    assert result.events == (OrderEvent("placed", 0, 1), OrderEvent("expired", 0, 2))
+    assert result.expired_orders == 1
+
+
+def test_balance_stop_expires_pending_stop_on_last_processed_bar() -> None:
+    # One lot fills at 105. The gap to 80 loses 250 against the initial 100.
+    result = _run(
+        [_SIGNAL, (105, 106, 104.5, 105), (80, 81, 79, 80), _SIGNAL],
+        replace(_config([0, 0, 0, 0]), start_balance=100),
+        [replace(_LONG, stop_level=104), replace(_LONG, bar=2)],
+    )
+    assert result.stopped_at_bar == 3
+    assert result.final_balance == -150
+    assert result.expired_orders == 0
+    assert result.events == (
+        OrderEvent("placed", 0, 0),
+        OrderEvent("filled", 0, 1, 105),
+        OrderEvent("closed", 0, 2, 80, "sl"),
+        OrderEvent("placed", 1, 2),
+        OrderEvent("expired", 1, 2, reason="balance_stop"),
+    )
+
+
+def test_end_of_data_expires_pending_limits_in_input_order() -> None:
+    limit = OrderIntent(0, "long", "limit", 95, 90, 110, 120, 0.1)
+    result = _run(
+        [_SIGNAL, _SIGNAL],
+        _config([0, 0]),
+        [limit, replace(limit, bar=1), replace(limit, bar=1, limit_price=94)],
+    )
+    assert result.events == (
+        OrderEvent("placed", 0, 0),
+        OrderEvent("placed", 1, 1),
+        OrderEvent("placed", 2, 1),
+        OrderEvent("expired", 0, 1, reason="end_of_data"),
+        OrderEvent("expired", 1, 1, reason="end_of_data"),
+        OrderEvent("expired", 2, 1, reason="end_of_data"),
+    )
+    assert result.expired_orders == 0
+    assert result.final_balance == 1200
     assert not result.trades and not result.open_at_end
 
 
@@ -334,8 +404,9 @@ def test_stop_rejects_a_target_that_overflows() -> None:
         [replace(_LONG, target_multiple=1e308)],
     )
     assert result.rejected_at_fill == 1
-    assert result.events[-1] == OrderEvent(
-        "rejected", 0, 1, reason="nonfinite_geometry"
+    assert result.events == (
+        OrderEvent("placed", 0, 0),
+        OrderEvent("rejected", 0, 1, reason="nonfinite_geometry"),
     )
     assert not result.trades and not result.open_at_end
 

@@ -130,7 +130,8 @@ commission_per_lot × closed_lot`. Each marked rollover adds signed swap for
 the side × remaining lots to balance and the position's P&L. `cost_free` is
 true when all monetary cost components are zero.
 
-At the end, drop pending orders. `discard` returns remaining positions as
+At the end, expire pending orders as described under Order events.
+`discard` returns remaining positions as
 `OpenPosition` snapshots and keeps realized P&L in balance.
 `close_at_last_close` closes remaining lots at the last simulated executable close with
 the usual exit cost, including after an early balance stop. `stopped_at_bar`
@@ -172,9 +173,10 @@ tested. Compare bid levels directly with bid OHLC. Equality counts.
 | Full target touch | Bid high ≥ target | Ask low ≤ target |
 
 Only bar `s + 1` is eligible. An untouched stop expires on that bar even
-if `max_pending_bars` is larger. The signed fill-to-SL distance must be
-positive. Its absolute value `R = abs(fill − SL)` is the initial risk per
-unit, including spread once. Use it for sizing and the R-multiple denominator.
+if `max_pending_bars` is larger. The bid-level ordering validated at intent
+construction makes stop-intent `R` positive. `R = abs(fill − SL)` is the
+initial risk per unit, including spread once. Use it for sizing and the
+R-multiple denominator.
 Reject a fill with nonpositive risk, or with a nonfinite per-lot risk or
 target. The full target is `fill + k × R` in bid prices for a long and
 `fill − k × R` in ask prices for a short.
@@ -193,12 +195,21 @@ the same stop intents and derives levels using the doubled spread input.
 `SimResult.events` lists events in processing order for both intent types.
 Each event carries its kind, the intent's zero-based position in the input
 sequence, and the event bar. `placed` marks submission. `filled` records
-the entry price. `expired` marks an unfilled order reaching its deadline.
-The combined cap (`max_open=1` for card runs) emits `skipped_busy` for
-an intent arriving while the cap is full, with no placement. `rejected`
-records the rejection reason. `closed` records a full close with its price
-and reason. For stop-entry positions, the close reasons are `sl`, `tp`,
-`max_hold` and `end_of_data`.
+the entry price. Each placed intent has exactly one subsequent terminal
+event, either `filled`, `expired`, or `rejected`. A rejection discovered
+at fill follows `placed` and records the reason, such as `nonfinite_geometry`
+or `nonpositive_risk`. The combined cap (`max_open=1` for card runs) emits
+`skipped_busy` for an intent arriving while the cap is full. That intent
+has no placement or terminal event.
+
+Ordinary expiries record their existing bar without a reason. When a run
+ends with pending orders, emit `expired` for each in input order at the
+last processed bar. The reason is `balance_stop` if a bar was skipped
+because the balance was nonpositive, or `end_of_data` when data runs out.
+`expired_orders` counts only ordinary expiries.
+
+`closed` records a full close with its price and reason. For stop-entry
+positions, the close reasons are `sl`, `tp`, `max_hold` and `end_of_data`.
 
 ## §7 Slicing and metrics
 
