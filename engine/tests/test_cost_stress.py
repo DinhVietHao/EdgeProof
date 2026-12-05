@@ -77,6 +77,22 @@ def test_doubles_per_bar_spread_and_preserves_input() -> None:
     np.testing.assert_array_equal(spread, [0.0, 0.25, 1.5])
 
 
+def test_doubles_negative_swap_elements_and_preserves_credits_and_rollover() -> None:
+    long_rates = np.array([-3.0, 0.0, float_info.max])
+    short_rates = np.array([4.0, -7.0, 0.0])
+    rollover = np.array([True, False, True])
+    costs = CostModel(0, 0, 0, long_rates, short_rates, rollover)
+
+    with np.errstate(over="raise"):
+        stressed = stressed_costs(costs)
+
+    np.testing.assert_array_equal(stressed.swap_long_per_lot, [-6, 0, float_info.max])
+    np.testing.assert_array_equal(stressed.swap_short_per_lot, [4, -14, 0])
+    np.testing.assert_array_equal(stressed.rollover, rollover)
+    np.testing.assert_array_equal(costs.swap_long_per_lot, [-3, 0, float_info.max])
+    np.testing.assert_array_equal(costs.swap_short_per_lot, [4, -7, 0])
+
+
 @pytest.mark.parametrize(
     ("costs", "message"),
     [
@@ -89,8 +105,12 @@ def test_doubles_per_bar_spread_and_preserves_input() -> None:
             replace(_COSTS, commission_per_lot=float_info.max),
             "commission_per_lot must be finite",
         ),
+        (
+            replace(_COSTS, swap_long_per_lot=np.array([-float_info.max])),
+            "swap_long_per_lot contains non-finite",
+        ),
     ],
-    ids=["scalar-spread", "array-spread", "commission"],
+    ids=["scalar-spread", "array-spread", "commission", "array-swap"],
 )
 def test_overflow_is_rejected_by_cost_model(costs: CostModel, message: str) -> None:
     with np.errstate(over="raise"), pytest.raises(ValueError, match=message):
@@ -104,12 +124,18 @@ def test_overflow_is_rejected_by_cost_model(costs: CostModel, message: str) -> N
         replace(_ZERO_COSTS, swap_long_per_lot=1.0, rollover=_ONE_ROLLOVER),
         replace(_ZERO_COSTS, swap_long_per_lot=-1.0),
         replace(_ZERO_COSTS, swap_long_per_lot=-1.0, rollover=np.zeros(5, dtype=bool)),
+        replace(
+            _ZERO_COSTS,
+            swap_long_per_lot=np.array([-1.0, 2.0, 0.0, 0.0, 0.0]),
+            rollover=_ONE_ROLLOVER,
+        ),
     ],
     ids=[
         "all-zero",
         "swap-credit-only",
         "swap-without-mask",
         "swap-without-marked-bar",
+        "array-swap-debit-on-unmarked-bar",
     ],
 )
 def test_rejects_config_without_a_cost_x2_increases_before_simulating(
@@ -129,8 +155,17 @@ def test_rejects_config_without_a_cost_x2_increases_before_simulating(
     [
         replace(_ZERO_COSTS, swap_short_per_lot=-1.0, rollover=_ONE_ROLLOVER),
         replace(_ZERO_COSTS, spread=np.array([0.0, 0.5, 0.0, 0.0, 0.0])),
+        replace(
+            _ZERO_COSTS,
+            swap_short_per_lot=np.array([2.0, -1.0, 0.0, 0.0, 0.0]),
+            rollover=_ONE_ROLLOVER,
+        ),
     ],
-    ids=["swap-with-marked-bar", "one-positive-spread-bar"],
+    ids=[
+        "swap-with-marked-bar",
+        "one-positive-spread-bar",
+        "array-swap-debit-on-rollover",
+    ],
 )
 def test_accepts_config_with_a_cost_x2_increases(
     candles: Candles, volatility: FloatArray, costs: CostModel

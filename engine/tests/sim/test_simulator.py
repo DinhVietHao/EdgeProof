@@ -2,11 +2,12 @@
 
 from dataclasses import replace
 from fractions import Fraction
-from typing import Literal
+from typing import Literal, cast
 
 import numpy as np
 import pytest
 from engine.data import Candles
+from engine.indicators import FloatArray
 from engine.sim import (
     CostModel,
     ExitFill,
@@ -16,6 +17,7 @@ from engine.sim import (
     SimResult,
     run,
 )
+from numpy.typing import NDArray
 
 type OHLC = tuple[float, float, float, float]
 
@@ -540,6 +542,77 @@ def test_short_limit_targets_and_signed_swap(config: SimConfig) -> None:
     assert [fill.price for fill in trade.exits] == [92, 82]
     assert trade.swap_total == pytest.approx(float(Fraction(6, 100)))
     assert trade.net_pnl == pytest.approx(float(Fraction(3006, 100)))
+
+
+def test_scalar_and_constant_swap_arrays_have_identical_execution(
+    config: SimConfig,
+) -> None:
+    bars = [FLAT, FLAT, FLAT]
+    rollover = np.array([True, False, True])
+    scalar = CostModel(0, 0, 0, -4, 6, rollover)
+    per_bar = CostModel(0, 0, 0, np.full(3, -4.0), np.full(3, 6.0), rollover)
+    intents = [_market(), _short_market()]
+    config = replace(config, end_of_data="close_at_last_close")
+
+    first = _run(bars, replace(config, costs=scalar), intents)
+    second = _run(bars, replace(config, costs=per_bar), intents)
+
+    # SimResult records the supplied config, including the form of each rate.
+    assert first == replace(second, config=first.config)
+
+
+def test_swap_uses_side_rate_at_marked_bar(config: SimConfig) -> None:
+    long_rates = np.array([-100.0, -3.0, -500.0, -7.0])
+    short_rates = np.array([100.0, 5.0, 500.0, 11.0])
+    rollover = np.array([True, True, False, True])
+    costs = CostModel(0, 0, 0, long_rates, short_rates, rollover)
+    config = replace(config, costs=costs, end_of_data="close_at_last_close")
+    result = _run([FLAT] * 4, config, [_market(), _short_market()])
+
+    long, short = result.trades
+    assert long.swap_total == pytest.approx((-3 - 7) * long.initial_lot)
+    assert short.swap_total == pytest.approx((5 + 11) * short.initial_lot)
+    assert result.balance == pytest.approx([1000, 1000.04, 1000.04, 1000.12])
+
+
+@pytest.mark.parametrize(
+    ("rates", "message"),
+    [
+        (np.zeros(2, dtype=np.float32), "one-dimensional float64"),
+        (np.zeros((2, 1)), "one-dimensional float64"),
+        (np.array([np.inf]), "non-finite"),
+    ],
+)
+def test_swap_array_validation(
+    rates: FloatArray | NDArray[np.float32], message: str
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        # Exercise runtime validation for callers without static typing.
+        CostModel(0, 0, 0, cast(FloatArray, rates), 0, None)
+
+
+def test_swap_arrays_are_immutable_and_compare_by_value() -> None:
+    rates = np.zeros(2)
+    costs = CostModel(0, 0, 0, rates, np.zeros(2), None)
+    rates[0] = -3
+
+    assert costs == CostModel(0, 0, 0, np.zeros(2), np.zeros(2), None)
+    assert costs != CostModel(0, 0, 0, np.zeros(2), rates, None)
+    assert costs.cost_free
+    assert not replace(costs, swap_short_per_lot=rates).cost_free
+    assert isinstance(costs.swap_long_per_lot, np.ndarray)
+    with pytest.raises(ValueError, match="WRITEABLE"):
+        costs.swap_long_per_lot.setflags(write=True)
+    with pytest.raises(ValueError, match="lengths differ"):
+        replace(costs, rollover=np.ones(3, dtype=bool))
+
+
+def test_runner_rejects_swap_array_not_matching_candle_length(
+    config: SimConfig,
+) -> None:
+    costs = replace(config.costs, swap_short_per_lot=np.zeros(2))
+    with pytest.raises(ValueError, match="swap_short_per_lot shape"):
+        _run([FLAT], replace(config, costs=costs), [])
 
 
 def test_balance_stop_leaves_unsimulated_bars_nan(config: SimConfig) -> None:

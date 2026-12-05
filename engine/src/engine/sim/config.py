@@ -95,6 +95,28 @@ class StopIntent:
 type Intent = OrderIntent | StopIntent
 
 
+def _validated_rate(
+    name: str, rate: float | FloatArray, *, signed: bool
+) -> float | FloatArray:
+    if not isinstance(rate, np.ndarray):
+        if not signed:
+            _nonnegative(name, rate)
+        elif not isfinite(rate):
+            raise ValueError(f"{name} must be finite, got {rate!r}")
+        return rate
+    if rate.ndim != 1 or rate.dtype != np.dtype("float64"):
+        raise ValueError(f"{name} must be a one-dimensional float64 array")
+    if not signed and not np.all(np.isfinite(rate) & (rate >= 0)):
+        raise ValueError(f"{name} contains non-finite or negative values")
+    if signed and not np.all(np.isfinite(rate)):
+        raise ValueError(f"{name} contains non-finite values")
+    return np.frombuffer(rate.tobytes(), dtype=rate.dtype)
+
+
+def _rate_at(rate: float | FloatArray, bar: int) -> float:
+    return float(rate[bar]) if isinstance(rate, np.ndarray) else rate
+
+
 @dataclass(frozen=True, slots=True, eq=False)
 class CostModel:
     """Set spread and slippage in price units and commission and swap per lot.
@@ -106,31 +128,38 @@ class CostModel:
     spread: float | FloatArray
     slippage: float
     commission_per_lot: float
-    swap_long_per_lot: float
-    swap_short_per_lot: float
+    swap_long_per_lot: float | FloatArray
+    swap_short_per_lot: float | FloatArray
     rollover: BoolArray | None
 
     def __post_init__(self) -> None:
         _nonnegative("slippage", self.slippage)
         _nonnegative("commission_per_lot", self.commission_per_lot)
-        for swap in (self.swap_long_per_lot, self.swap_short_per_lot):
-            if not isfinite(swap):
-                raise ValueError(f"swap per lot must be finite, got {swap!r}")
-        self._validate_spread()
+        for name, rate, signed in (
+            ("swap_long_per_lot", self.swap_long_per_lot, True),
+            ("swap_short_per_lot", self.swap_short_per_lot, True),
+            ("spread", self.spread, False),
+        ):
+            object.__setattr__(self, name, _validated_rate(name, rate, signed=signed))
         self._validate_rollover()
+        self._validate_array_lengths()
 
-    def _validate_spread(self) -> None:
-        spread = self.spread
-        if not isinstance(spread, np.ndarray):
-            _nonnegative("spread", spread)
-            return
-        if spread.ndim != 1 or spread.dtype != np.dtype("float64"):
-            raise ValueError("spread must be a one-dimensional float64 array")
-        if not np.all(np.isfinite(spread) & (spread >= 0)):
-            raise ValueError("spread contains non-finite or negative values")
-        object.__setattr__(
-            self, "spread", np.frombuffer(spread.tobytes(), dtype=spread.dtype)
-        )
+    def _validate_array_lengths(self) -> None:
+        first: tuple[str, int] | None = None
+        for name, rate in (
+            ("spread", self.spread),
+            ("rollover", self.rollover),
+            ("swap_long_per_lot", self.swap_long_per_lot),
+            ("swap_short_per_lot", self.swap_short_per_lot),
+        ):
+            if not isinstance(rate, np.ndarray):
+                continue
+            if first is None:
+                first = (name, len(rate))
+            elif len(rate) != first[1]:
+                raise ValueError(
+                    f"{first[0]} and {name} lengths differ: {first[1]} and {len(rate)}"
+                )
 
     def _validate_rollover(self) -> None:
         rollover = self.rollover
@@ -138,8 +167,6 @@ class CostModel:
             return
         if rollover.ndim != 1 or rollover.dtype != np.dtype("bool"):
             raise ValueError("rollover must be a one-dimensional bool array")
-        if isinstance(self.spread, np.ndarray) and len(rollover) != len(self.spread):
-            raise ValueError("spread and rollover lengths differ")
         object.__setattr__(
             self, "rollover", np.frombuffer(rollover.tobytes(), dtype=rollover.dtype)
         )
@@ -149,9 +176,17 @@ class CostModel:
 
         Raise IndexError when the index exceeds the length of a per-bar spread.
         """
-        if isinstance(self.spread, np.ndarray):
-            return float(self.spread[bar])
-        return self.spread
+        return _rate_at(self.spread, bar)
+
+    def swap_at(self, bar: int, direction: Direction) -> float:
+        """Return signed swap in account units per lot for a bar and side.
+
+        Raise IndexError when the index exceeds the length of a per-bar rate.
+        """
+        rate = (
+            self.swap_long_per_lot if direction == "long" else self.swap_short_per_lot
+        )
+        return _rate_at(rate, bar)
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, CostModel):
@@ -167,20 +202,17 @@ class CostModel:
             np.array_equal(self.spread, other.spread)
             and self.slippage == other.slippage
             and self.commission_per_lot == other.commission_per_lot
-            and self.swap_long_per_lot == other.swap_long_per_lot
-            and self.swap_short_per_lot == other.swap_short_per_lot
+            and np.array_equal(self.swap_long_per_lot, other.swap_long_per_lot)
+            and np.array_equal(self.swap_short_per_lot, other.swap_short_per_lot)
             and same_rollover
         )
 
     @property
     def cost_free(self) -> bool:
         """Return whether all monetary cost components are zero."""
-        return bool(np.all(np.asarray(self.spread) == 0)) and (
-            self.slippage
-            == self.commission_per_lot
-            == self.swap_long_per_lot
-            == self.swap_short_per_lot
-            == 0
+        return self.slippage == self.commission_per_lot == 0 and all(
+            np.all(np.asarray(rate) == 0)
+            for rate in (self.spread, self.swap_long_per_lot, self.swap_short_per_lot)
         )
 
 
