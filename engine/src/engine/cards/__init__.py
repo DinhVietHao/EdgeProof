@@ -2,6 +2,11 @@
 
 from collections.abc import Iterable
 
+from engine.cards._baseline import (
+    CardBaselineReplicate,
+    CardBaselineResult,
+    card_baseline,
+)
 from engine.cards._congestion import _congestions, _failed_breakouts, _retests
 from engine.cards._pullback import (
     _failed_trend_bars,
@@ -32,6 +37,8 @@ from engine.indicators import atr
 __all__ = [
     "Batch1Signals",
     "Card",
+    "CardBaselineReplicate",
+    "CardBaselineResult",
     "CardRun",
     "CardRunCounters",
     "CardSignal",
@@ -40,6 +47,7 @@ __all__ = [
     "SwingSeries",
     "Zone",
     "batch1_signals",
+    "card_baseline",
     "card_costs",
     "card_sim_config",
     "run_card",
