@@ -701,3 +701,96 @@ V2, V3 and V4 decisions use exact rational arithmetic over the supplied net R va
   `fail`, `inconclusive`, `pass`. Report every contributing check at the
   verdict's severity. Carry the ×2 SL/TP trade count and mean net R as report
   fields. The ×2 fields have no effect on any status.
+
+## §15 Book-claim checks
+
+`engine.cards.card_book_claim(card, candles, root_seed=...)` evaluates one
+batch-1 book claim on the full chronological H1 bid file. It returns a frozen
+result with the card and control populations, one-sided z and p, and the
+book-claim status for §14 Card verdicts. Each population reports buy and sell
+cases, successes, S5 counts, exclusions past the last bar, and shares.
+Pool both sides by summing counts before dividing. An empty population has
+no share. H-042 control also reports dropped draws and draws without a touch.
+H-043 splits its card counts by the `full_reversal` tag.
+
+Each pooled population needs at least 30 cases. Below that threshold the
+status is `inconclusive`. Otherwise it is `pass` when
+`x_card × n_control > x_control × n_card`, with x the number of successes
+and n the number of cases. Equality and a smaller card share yield `fail`.
+Use integer products for the comparison. Count S5, where both levels
+are first reached on the same bar, in the denominator and separately from
+successes. Exclude and count observations whose fixed window extends past
+the last bar, even when a terminal outcome is visible within the file.
+
+For reporting, use the pooled two-proportion z statistic. With pooled
+success fraction q = (x_card + x_control) / (n_card + n_control), compute
+z = (card share − control share) / sqrt(q × (1 − q) × (1/n_card + 1/n_control)).
+The one-sided p is 1 − Φ(z), computed as erfc(z / sqrt(2)) / 2. Omit z and p
+when either population is empty or q is 0 or 1. Neither statistic affects
+the status.
+
+### H-041 Failed congestion breakout
+
+The card population contains each 41a breakout bar s from §11 Card signals.
+The control population contains every other bar whose close is strictly
+outside the preceding bar's range. Use the existing inside-bar definition,
+including closes at the prior range edges. A downside breakout succeeds
+when close(s+1) > open(s+1). An upside breakout succeeds when
+close(s+1) < open(s+1). Use the breakout direction regardless of the breakout
+bar's colour. A doji at s+1 is a failure. Apply no trend filter.
+
+### H-042 Congestion zone retest
+
+Use the zone generations and 42a breakouts from §11 Card signals. For a buy
+with breakout at k, take the first bar t with low(t) ≤ top during
+k+1 through k+50, inclusive. A merge is a new generation with a fresh
+breakout. Exclude flipped zones. A generation with a complete life and
+no touch contributes no case. Count one exclusion when k+50 is past the
+last bar, or when there is a touch but t+2 is past the last bar. Scan t
+through t+2 in order. A bar with high < bottom ends the scan as a failure,
+and a bar with close > top ends it as a success. With neither condition
+the case fails. Sell checks mirror the prices and inequalities.
+
+For each card case draw ten control bands. Sort cases by k, with buys first
+at equal k. Spawn one child of `SeedSequence(root_seed)` per case in that
+order. Each child's generator supplies its ten draws in sequence. Use
+Wilder ATR(14) and the card band's normalized width
+w = (top − bottom) / ATR(k) and offset d = (close(k) − top) / ATR(k).
+A case without a finite, positive breakout ATR retains its card outcome
+and contributes ten dropped control draws.
+
+Each try samples b uniformly from the bar indices with b+50 at or before
+the last bar. Require finite, positive ATR(b) and the same H-001 H1 state
+after b as after k, including undefined. Set top_c = close(b) − d × ATR(b)
+and bottom_c = top_c − w × ATR(b). Require low(b) > top_c. The gap from the
+band [bottom_c, top_c] to every active zone must be at least ATR(b).
+Overlapping intervals have zero gap. Use the active-zone definition in
+§13 Card baselines after zone transitions and merges at b. Mirror for
+sells. Try at most 100 times per draw. Count a draw with no accepted band
+as dropped. For an accepted band, apply the card's first-touch and outcome
+rules to b+1 through b+50, counting no-touch and past-end draws separately.
+Pool the completed cases across all draws.
+
+### H-043 Failed counter-trend bars
+
+Use every detected H-043 failure bar s from §11 Card signals before busy or
+setup lifecycle filters. For controls use the H-043 pool in §13 Card
+baselines, with H-001 read after s − L. Compute L per side with the same
+lag helper on the card's ×1 placed orders. Scan s+1 through s+5. For buys,
+high > high(s) first is a success, and low < low(s) first is a failure.
+Mirror for sells. Same-bar first hits are S5 and no hit is a failure.
+
+### H-044A Shrinking pullbacks
+
+Evaluate every valid three-bar pattern from §11 Card signals and every
+control-A pattern from §13 Card baselines, including overlaps. Both
+require positive extensions e2 and e3 and the matching H-001 state after
+the bar before p1. The card requires e3 < e2 and the control requires
+e3 ≥ e2. Apply only the extension and anchor conditions. Scan p3+1 through
+p3+10. For buys, high > high(p1) first is a success and low < low(p3)
+first is a failure. Mirror for sells. Same-bar first hits are S5 and no
+hit is a failure.
+
+### H-044B Growing pullbacks
+
+Return `report_only` without evaluating candles.
