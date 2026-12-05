@@ -43,7 +43,7 @@ class CardBaselineResult:
     """Summarize the ×1 card and its control replays in seed order.
 
     Scores and median are in R. The card score is absent without an SL or TP
-    close. Lags are in H1 bars and apply only to H-042 sides with placements.
+    close. Lags are in H1 bars and apply to H-042 and H-043 sides with placements.
     Overlap counts are numbers of tagged pool signals per side. With no
     replays, the median is absent, the exceedance count is zero and p is 1.
     """
@@ -228,7 +228,7 @@ def card_baseline(
     n_long = sum(signal.side == "long" for signal in placed)
     lags = (
         (_anchor_lag(placed, "long"), _anchor_lag(placed, "short"))
-        if card == "H-042"
+        if card in ("H-042", "H-043")
         else (None, None)
     )
     pools = _ControlBars.from_candles(candles, batch.h1_swing, volatility, h4).pools(

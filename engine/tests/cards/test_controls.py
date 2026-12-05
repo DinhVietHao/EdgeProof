@@ -198,13 +198,52 @@ def test_h042_pool_omits_a_side_with_no_placements() -> None:
 
 
 @pytest.mark.parametrize("side", SIDES)
+def test_h043_anchor_lag_rounds_even_count_median_half_up(side: Direction) -> None:
+    first = CardSignal("H-043", side, 10, 8, 10, 8, (), ())
+    second = replace(first, signal_index=20, anchor_index=17)
+    other_side: Direction = "short" if side == "long" else "long"
+    opposite = replace(first, side=other_side, anchor_index=5)
+    assert _anchor_lag((first, second, opposite), side) == 3
+    assert _anchor_lag((first, second, opposite), other_side) == 5
+
+
+@pytest.mark.parametrize("side", SIDES)
+def test_h043_shared_lag_floors_a_same_bar_placement_at_one(side: Direction) -> None:
+    # Use a synthetic same-bar anchor to exercise the shared lower bound.
+    signal = CardSignal("H-043", side, 10, 10, 10, 8, (), ())
+    assert _anchor_lag((signal,), side) == 1
+
+
+@pytest.mark.parametrize("side", SIDES)
+def test_h043_three_bar_lag_changes_the_control_pool_side(side: Direction) -> None:
+    rows = (_INSIDE,) * 5
+    data = candles(rows, side)
+    bars = _side_bars(rows, side, states=(1, 0, -1, 0, 0))
+    controls = _ControlBars.from_candles(data, bars.swing, bars.atr, build_h4(data))
+    three_back = controls.pools("H-043", (3, 3))
+    one_back = controls.pools("H-043", (1, 1))
+    current = [s for s in three_back.long + three_back.short if s.signal_index == 3]
+    former = [s for s in one_back.long + one_back.short if s.signal_index == 3]
+    other_side = "short" if side == "long" else "long"
+    assert [(s.side, s.anchor_index) for s in current] == [(side, 0)]
+    assert [(s.side, s.anchor_index) for s in former] == [(other_side, 2)]
+
+
+@pytest.mark.parametrize("side", SIDES)
+def test_h043_excludes_undefined_state_at_the_lagged_anchor(side: Direction) -> None:
+    data = _side_bars((_INSIDE,) * 6, side, states=(0, 1, 1, 1, 1, 1))
+    controls = tuple(_trend_controls(data, 3))
+    assert [(s.signal_index, s.anchor_index) for s in controls] == [(4, 1)]
+
+
+@pytest.mark.parametrize("side", SIDES)
 def test_h043_excludes_trend_signal_bars_and_allows_exact_half_body(
     side: Direction,
 ) -> None:
-    rows = (_INSIDE, (8, 12, 8, 11), (10, 13, 9, 12), _INSIDE)
-    data = _side_bars(rows, side, states=(1, 1, 0, 1))
-    (signal,) = _trend_controls(data)
-    assert (signal.signal_index, signal.anchor_index, signal.side) == (2, 1, side)
+    rows = (_INSIDE, _INSIDE, _INSIDE, (8, 12, 8, 11), (10, 13, 9, 12), _INSIDE)
+    data = _side_bars(rows, side, states=(1, 1, 0, 0, 0, 1))
+    (signal,) = _trend_controls(data, 3)
+    assert (signal.signal_index, signal.anchor_index, signal.side) == (4, 1, side)
 
 
 @pytest.mark.parametrize("side", SIDES)
@@ -219,9 +258,11 @@ def test_h043_excludes_trend_signal_bars_and_allows_exact_half_body(
 def test_h043_prior_countertrend_width_threshold_and_no_extension_requirement(
     side: Direction, previous: Bar, prior_atr: float, eligible: bool
 ) -> None:
-    rows = (_INSIDE, previous, (10, 11, 9, 10), _INSIDE)
-    data = _side_bars(rows, side, states=(0, 1, -1, 0), volatility=(1, prior_atr, 1, 1))
-    controls = tuple(_trend_controls(data))
+    rows = ((12, 12, 8, 9), _INSIDE, previous, (10, 11, 9, 10), _INSIDE)
+    data = _side_bars(
+        rows, side, states=(1, 0, -1, 0, 0), volatility=(1, 1, prior_atr, 1, 1)
+    )
+    controls = tuple(_trend_controls(data, 3))
     assert bool(controls) == eligible
 
 
