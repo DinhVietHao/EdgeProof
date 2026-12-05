@@ -5,7 +5,7 @@ from dataclasses import dataclass, replace
 import numpy as np
 
 from engine.data import Candles
-from engine.indicators import atr
+from engine.indicators import FloatArray, atr
 from engine.sim import OrderIntent, SimConfig, SimResult, run
 from engine.slicing import SliceBounds, candle_window, slice_bounds
 from engine.strategy import ReferenceParams, htf_bias, reference_intents
@@ -26,16 +26,24 @@ class ReferenceSliceResult:
 
 def _slice_config(config: SimConfig, bounds: SliceBounds) -> SimConfig:
     costs = config.costs
-    spread, rollover = costs.spread, costs.rollover
-    if not isinstance(spread, np.ndarray) and rollover is None:
+    if costs.rollover is None and not any(
+        isinstance(rate, np.ndarray)
+        for rate in (costs.spread, costs.swap_long_per_lot, costs.swap_short_per_lot)
+    ):
         return config
     window = slice(bounds.start, bounds.end)
+
+    def slice_rate(rate: float | FloatArray) -> float | FloatArray:
+        return rate[window] if isinstance(rate, np.ndarray) else rate
+
     return replace(
         config,
         costs=replace(
             costs,
-            spread=spread[window] if isinstance(spread, np.ndarray) else spread,
-            rollover=rollover[window] if rollover is not None else None,
+            spread=slice_rate(costs.spread),
+            rollover=costs.rollover[window] if costs.rollover is not None else None,
+            swap_long_per_lot=slice_rate(costs.swap_long_per_lot),
+            swap_short_per_lot=slice_rate(costs.swap_short_per_lot),
         ),
     )
 
@@ -87,6 +95,8 @@ def run_reference_passes(
     for name, array in (
         ("spread", sim_config.costs.spread),
         ("rollover", sim_config.costs.rollover),
+        ("swap_long_per_lot", sim_config.costs.swap_long_per_lot),
+        ("swap_short_per_lot", sim_config.costs.swap_short_per_lot),
     ):
         if isinstance(array, np.ndarray) and len(array) != n_rows:
             raise ValueError(f"{name} length {len(array)} must match {n_rows} candles")
