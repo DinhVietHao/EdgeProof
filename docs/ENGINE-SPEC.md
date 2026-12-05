@@ -654,6 +654,8 @@ or running cards, controls, or book checks.
 
 ### Sample and yearly stability
 
+V2, V3 and V4 decisions use exact rational arithmetic over the supplied net R values and the baseline's exceedance count and number of completed replays, and reported values are rounded floats.
+
 - **V1 sample.** Use the ×1 card run's SL and TP closes with the same net R
   values as the card baseline score (§13 Card baselines). Record trade count
   n, mean net R m, and sample standard deviation sd with denominator n − 1.

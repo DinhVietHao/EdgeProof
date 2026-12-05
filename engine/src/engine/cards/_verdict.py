@@ -4,8 +4,9 @@ from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, timedelta
+from fractions import Fraction
 from itertools import pairwise
-from statistics import stdev
+from math import inf, sqrt
 from typing import Literal
 from zoneinfo import ZoneInfo
 
@@ -27,7 +28,7 @@ _POSITIVE_YEAR_DENOMINATOR = 5
 _RECENT_YEARS = 3
 _GAP_LIMIT = timedelta(hours=96)
 _NUMPY_EPOCH_YEAR = 1970
-_HOLM_ALPHA = 0.05
+_HOLM_ALPHA = Fraction(1, 20)
 _STATUS_ORDER = ("fail", "inconclusive", "pass")
 
 type VerdictStatus = Literal["pass", "fail", "inconclusive"]
@@ -139,21 +140,39 @@ class CardVerdict:
     deciding_checks: tuple[VerdictCheck, ...]
 
 
+def _nonnegative_report_float(value: Fraction) -> float:
+    try:
+        return float(value)
+    except OverflowError:
+        return inf
+
+
 def _sample_rule(returns: Sequence[float]) -> SampleRule:
-    mean, n = _score_returns(returns)
-    sd = stdev(returns) if n > 1 else None
-    if mean is None:
-        return SampleRule(n, mean, sd, None, "inconclusive")
+    n = len(returns)
+    if not n:
+        return SampleRule(n, None, None, None, "inconclusive")
+
+    exact = tuple(map(Fraction, returns))
+    mean = sum(exact, Fraction()) / n
+    deviations = (value - mean for value in exact)
+    sum_squared = sum((deviation * deviation for deviation in deviations), Fraction())
+    variance = sum_squared / (n - 1) if n > 1 else None
+    sd = sqrt(_nonnegative_report_float(variance)) if variance is not None else None
+    reported_mean = float(mean)
     if mean <= 0:
-        return SampleRule(n, mean, sd, None, "fail")
-    if sd is None:
-        return SampleRule(n, mean, sd, None, "inconclusive")
+        return SampleRule(n, reported_mean, sd, None, "fail")
+    if variance is None:
+        return SampleRule(n, reported_mean, sd, None, "inconclusive")
 
     # The sample precision threshold is n >= 4 * (sd / mean) ** 2.
-    scaled_sd = _SAMPLE_SD_MULTIPLIER * (sd / mean)
-    required_n = max(float(_MIN_SAMPLE), scaled_sd * scaled_sd)
-    status: VerdictStatus = "inconclusive" if n < required_n else "pass"
-    return SampleRule(n, mean, sd, required_n, status)
+    mean_squared = mean * mean
+    scaled_variance = _SAMPLE_SD_MULTIPLIER**2 * variance
+    meets_threshold = n >= _MIN_SAMPLE and n * mean_squared >= scaled_variance
+    status: VerdictStatus = "pass" if meets_threshold else "inconclusive"
+    required_n = max(Fraction(_MIN_SAMPLE), scaled_variance / mean_squared)
+    return SampleRule(
+        n, reported_mean, sd, _nonnegative_report_float(required_n), status
+    )
 
 
 def _session_years(dates: NDArray[np.datetime64]) -> NDArray[np.int64]:
@@ -176,14 +195,15 @@ def _gap_years(candles: Candles, bar_years: NDArray[np.int64]) -> frozenset[int]
 def _year_result(
     year: int, returns: Sequence[float], *, complete: bool, gap: bool
 ) -> YearResult:
-    mean, n = _score_returns(returns)
+    total = _exact_sum(returns)
+    n = len(returns)
     return YearResult(
         year,
         n,
-        mean,
+        float(total / n) if n else None,
         complete,
         complete and n >= _MIN_YEAR_TRADES,
-        mean is not None and mean > 0,
+        total > 0,
         gap,
     )
 
@@ -201,12 +221,17 @@ def _qualifying_years(years: Sequence[YearResult]) -> QualifyingYearsCheck:
 
 
 def _recent_years(returns: Sequence[float]) -> RecentYearsCheck:
-    mean, n = _score_returns(returns)
-    if n < _MIN_YEAR_TRADES or mean is None:
+    total = _exact_sum(returns)
+    n = len(returns)
+    if n < _MIN_YEAR_TRADES:
         status: VerdictStatus = "inconclusive"
     else:
-        status = "pass" if mean > 0 else "fail"
-    return RecentYearsCheck(n, mean, status)
+        status = "pass" if total > 0 else "fail"
+    return RecentYearsCheck(n, float(total / n) if n else None, status)
+
+
+def _exact_sum(returns: Sequence[float]) -> Fraction:
+    return sum(map(Fraction, returns), Fraction())
 
 
 def _yearly_stability(
@@ -280,17 +305,24 @@ def _holm(
             or item.baseline.inconclusive
             or sample.status == "inconclusive"
         )
-        p_values.append((1.0 if forced else raw_p, raw_p, forced, item.hypothesis_id))
+        exact_p = Fraction(1 + item.baseline.count, 1 + len(item.baseline.replicates))
+        p_values.append(
+            (Fraction(1) if forced else exact_p, raw_p, forced, item.hypothesis_id)
+        )
 
     results = {}
-    adjusted = 0.0
+    adjusted = Fraction()
     for rank, (p_used, raw_p, forced, hypothesis_id) in enumerate(
         sorted(p_values, key=lambda row: row[0]), start=1
     ):
-        adjusted = max(adjusted, min(1.0, (len(inputs) - rank + 1) * p_used))
+        adjusted = max(adjusted, min(Fraction(1), (len(inputs) - rank + 1) * p_used))
         status: VerdictStatus = "pass" if adjusted <= _HOLM_ALPHA else "fail"
         results[hypothesis_id] = HolmResult(
-            raw_p, p_used, rank, adjusted, "inconclusive" if forced else status
+            raw_p,
+            float(p_used),
+            rank,
+            float(adjusted),
+            "inconclusive" if forced else status,
         )
     return results
 

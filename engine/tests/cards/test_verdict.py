@@ -3,12 +3,15 @@
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from datetime import datetime
+from fractions import Fraction
+from math import inf, nextafter, sqrt
 from zoneinfo import ZoneInfo
 
 import numpy as np
 import pytest
 from engine.cards import (
     BookClaimStatus,
+    CardBaselineReplicate,
     CardRun,
     CardVerdict,
     CardVerdictInput,
@@ -24,13 +27,14 @@ from engine.cards import (
     card_verdicts,
     run_card,
 )
+from engine.clock import build_h4
 from engine.cost_stress import stressed_costs
 from engine.data import Candles
 from engine.indicators import atr
 
 from ._fixtures import BASE, UP_BAR, candles
-from .test_failures import _RUN
-from .test_run import _QUIET, _TP, _batch, _config, _signal
+from .test_failures import _BREAKOUT, _CONGESTION, _RUN
+from .test_run import _HOLD, _QUIET, _TP, _batch, _config, _signal
 
 _ID = "H-043@R11"
 _ET = ZoneInfo("America/New_York")
@@ -81,13 +85,39 @@ def _real_card() -> tuple[Candles, CardVerdictInput]:
 def card_input() -> CardVerdictInput:
     """Supply real run records as templates for synthetic outcomes."""
     _, item = _real_card()
-    return replace(item, baseline=replace(item.baseline, p=0.001))
+    return _with_baseline_tail(item, 0, 999)
+
+
+def _with_baseline_tail(item: CardVerdictInput, count: int, k: int) -> CardVerdictInput:
+    exceedance = CardBaselineReplicate(1.0, 1, 1, 0)
+    below = CardBaselineReplicate(0.0, 1, 1, 0)
+    return replace(
+        item,
+        baseline=replace(
+            item.baseline,
+            s=1.0,
+            count=count,
+            k=k,
+            replicates=(exceedance,) * count + (below,) * (k - count),
+            p=(1 + count) / (1 + k),
+        ),
+    )
 
 
 def _run_with_fills(run: CardRun, fills: Fills) -> CardRun:
     template = run.sim.trades[0]
     trades = tuple(
-        replace(template, fill_bar=bar, r_multiple=net_r) for bar, net_r in fills
+        replace(
+            template,
+            fill_bar=bar,
+            r_multiple=net_r,
+            exits=(
+                replace(
+                    template.exits[-1], bar=bar, reason="sl" if net_r < 0 else "tp"
+                ),
+            ),
+        )
+        for bar, net_r in fills
     )
     return replace(run, sim=replace(run.sim, trades=trades))
 
@@ -144,6 +174,93 @@ def test_sample_precision_threshold(
     else:
         assert sample.required_n is not None and 144 < sample.required_n < 144.001
         assert sample.status == "inconclusive"
+
+
+def _precision_boundary_returns(loss: float = -51.5) -> dict[int, list[float]]:
+    returns = {year: [1.5] * 10 for year in range(2011, 2020)}
+    returns[2011][0] = loss
+    returns[2020] = [1.5] * 16
+    return returns
+
+
+def test_exact_sample_equality_passes_single_card(card_input: CardVerdictInput) -> None:
+    """A nonsquare count of 106 meets the exact precision requirement."""
+    data, fills = _years(_precision_boundary_returns())
+    result = _evaluate(data, _with_baseline_tail(card_input, 0, 19), fills)
+    assert result.sample == SampleRule(106, 1.0, sqrt(26.5), 106.0, "pass")
+    assert result.yearly.status == "pass"
+    assert result.holm == HolmResult(0.05, 0.05, 1, 0.05, "pass")
+    assert (result.verdict, result.deciding_checks) == (
+        "pass",
+        ("V2", "V3", "V4", "V5"),
+    )
+
+
+def test_exact_sample_equality_preserves_two_card_holm_ranks(
+    card_input: CardVerdictInput,
+) -> None:
+    """A card at the precision boundary keeps its p and protects the second rank."""
+    data, fills = _years(_precision_boundary_returns())
+    boundary = replace(
+        _with_baseline_tail(card_input, 0, 99),
+        cost_x1=_run_with_fills(card_input.cost_x1, fills),
+    )
+    control = replace(
+        _with_baseline_tail(card_input, 0, 24),
+        hypothesis_id="H-041@R11",
+        cost_x1=_run_with_fills(
+            card_input.cost_x1, [(bar, 1.0) for bar, _ in fills[:100]]
+        ),
+    )
+    first, second = card_verdicts(
+        data, [_ID, control.hypothesis_id], [boundary, control]
+    )
+    assert first.sample.status == "pass"
+    assert first.holm == HolmResult(0.01, 0.01, 1, 0.02, "pass")
+    assert second.holm == HolmResult(0.04, 0.04, 2, 0.04, "pass")
+    assert first.verdict == second.verdict == "pass"
+
+
+def test_next_float_loss_above_exact_precision_threshold_is_inconclusive(
+    card_input: CardVerdictInput,
+) -> None:
+    """The next representable loss increases required n beyond 106."""
+    data, fills = _years(_precision_boundary_returns(nextafter(-51.5, -inf)))
+    result = _evaluate(data, card_input, fills)
+    assert result.sample.n == 106
+    assert result.sample.required_n is not None and result.sample.required_n > 106
+    assert result.sample.status == "inconclusive"
+
+
+def test_sample_sign_survives_cancellation_and_mean_rounding(
+    card_input: CardVerdictInput,
+) -> None:
+    """The positive exact sum survives even when its reported mean is zero."""
+    data, fills = _years({2011: [1e16, nextafter(0.0, inf), -1e16]})
+    sample = _evaluate(data, card_input, fills).sample
+    assert sample.m == 0.0
+    assert sample.status == "inconclusive"
+
+
+def test_year_is_positive_when_cancellation_hides_its_exact_sum(
+    card_input: CardVerdictInput,
+) -> None:
+    """Count the year even when its rounded mean is zero."""
+    returns = [1e16, nextafter(0.0, inf), -1e16] + [0.0] * 7
+    data, fills = _years({2011: returns})
+    year = _evaluate(data, card_input, fills).yearly.years[1]
+    assert year.m == 0.0 and year.qualifying and year.positive
+
+
+def test_recent_pool_passes_when_cancellation_hides_its_exact_sum(
+    card_input: CardVerdictInput,
+) -> None:
+    """Pool all three years before deciding the sign of their exact sum."""
+    tiny = nextafter(0.0, inf)
+    data, fills = _years({2018: [1e16, tiny], 2019: [-1e16], 2020: [0.0] * 7})
+    assert _evaluate(data, card_input, fills).yearly.recent_years == RecentYearsCheck(
+        10, 0.0, "pass"
+    )
 
 
 @pytest.mark.parametrize(("count", "status"), [(9, "inconclusive"), (10, "pass")])
@@ -249,6 +366,33 @@ def test_trade_year_uses_fill_at_the_17_et_session_boundary(
     ]
 
 
+def test_trade_year_uses_december_fill_when_exit_is_in_next_session_year(
+    card_input: CardVerdictInput,
+) -> None:
+    """A real fill at 16:00 ET belongs to 2018 even with a 17:00 ET close."""
+    labels = _labels(
+        "2017-01-02T08",
+        "2018-12-31T22",
+        "2018-12-31T23",
+        "2019-01-01T00",
+        "2020-01-01T00",
+    )
+    data = replace(candles((_QUIET, _QUIET, _HOLD, _TP, _QUIET)), ts=labels.ts)
+    signals = _batch("H-043", data, (_signal("H-043", 1),))
+    run = run_card("H-043", data, signals, np.ones(len(data.ts)), _config(data))
+    (trade,) = run.sim.trades
+    assert (trade.fill_bar, trade.exits[-1].bar, trade.exits[-1].reason) == (2, 3, "tp")
+    dates = build_h4(data).session_dates
+    assert tuple(str(dates[bar]) for bar in (2, 3)) == ("2018-12-31", "2019-01-01")
+    yearly = _evaluate(data, replace(card_input, cost_x1=run)).yearly
+    assert [(year.year, year.n) for year in yearly.years] == [
+        (2017, 0),
+        (2018, 1),
+        (2019, 0),
+        (2020, 0),
+    ]
+
+
 @pytest.mark.parametrize(
     ("earlier", "later", "gap"),
     [
@@ -274,10 +418,10 @@ def test_holm_uses_declared_family_order_at_ties_and_running_max(
     """Hand-check ranks, monotone adjustment, cap, and rejection at alpha."""
     data, item = passing_card
     family = ("H-041@R11", "H-041@R10", "H-042@R11", _ID, "H-044A@R11", "H-044B@R11")
-    raw = (0.01, 0.01, 0.8, 0.005, 0.4, 0.9)
+    tails = ((0, 99), (0, 99), (3, 4), (0, 199), (1, 4), (8, 9))
     inputs = [
-        replace(item, hypothesis_id=name, baseline=replace(item.baseline, p=p))
-        for name, p in zip(family, raw, strict=True)
+        replace(_with_baseline_tail(item, count, k), hypothesis_id=name)
+        for name, (count, k) in zip(family, tails, strict=True)
     ]
     results = card_verdicts(data, family, inputs[::-1])
     assert tuple(result.hypothesis_id for result in results) == family
@@ -289,6 +433,46 @@ def test_holm_uses_declared_family_order_at_ties_and_running_max(
         HolmResult(0.4, 0.4, 4, 1, "fail"),
         HolmResult(0.9, 0.9, 6, 1, "fail"),
     )
+
+
+@pytest.mark.parametrize("family_size", [4, 7])
+def test_holm_rejects_at_exact_alpha(
+    passing_card: tuple[Candles, CardVerdictInput], family_size: int
+) -> None:
+    """Both 4/80 and 7/140 reach alpha exactly before rounding."""
+    data, item = passing_card
+    k = 20 * family_size - 1
+    family = [_ID, *(f"control-{rank}" for rank in range(1, family_size))]
+    inputs = [
+        _with_baseline_tail(item, 0, k),
+        *(
+            replace(_with_baseline_tail(item, 0, 1), hypothesis_id=name)
+            for name in family[1:]
+        ),
+    ]
+    boundary = card_verdicts(data, family, inputs)[0]
+    raw_p = 1 / (k + 1)
+    assert boundary.holm == HolmResult(raw_p, raw_p, 1, 0.05, "pass")
+    assert boundary.verdict == "pass"
+
+
+def test_exact_tail_matches_reported_baseline_p_for_each_replay_outcome() -> None:
+    """Check the same tail formula with and without actual baseline replays."""
+    _, conclusive = _real_card()
+    blocked_data = candles(
+        (*BASE[:9], UP_BAR, *_CONGESTION, _BREAKOUT, (8, 11, 7, 10), (11, 23, 11, 22))
+    )
+    blocked = card_baseline("H-041", blocked_data, root_seed=0, k=79)
+    no_closes = card_baseline("H-041", candles((_QUIET,)), root_seed=0, k=79)
+    assert not conclusive.baseline.inconclusive and conclusive.baseline.replicates
+    assert blocked.blocked and blocked.closed > 0 and not blocked.replicates
+    assert no_closes.inconclusive and not no_closes.blocked and no_closes.closed == 0
+    assert not no_closes.replicates
+    for baseline in (conclusive.baseline, blocked, no_closes):
+        assert (
+            float(Fraction(1 + baseline.count, 1 + len(baseline.replicates)))
+            == baseline.p
+        )
 
 
 @pytest.mark.parametrize("flag", ["blocked", "inconclusive"])
@@ -305,7 +489,7 @@ def test_nonconclusive_baseline_forces_p_to_one(
             inconclusive=flag == "inconclusive",
         ),
     )
-    genuine = replace(item, baseline=replace(item.baseline, p=1))
+    genuine = _with_baseline_tail(item, 1, 1)
     assert _evaluate(data, forced).holm == HolmResult(0.001, 1, 1, 1, "inconclusive")
     assert _evaluate(data, genuine).holm == HolmResult(1, 1, 1, 1, "fail")
 
@@ -358,9 +542,7 @@ def test_all_failed_checks_decide_over_inconclusive_checks(
 ) -> None:
     """Report every check at the worst status in rule order."""
     data, fills = _years({2011: [-1.0]})
-    item = replace(
-        card_input, baseline=replace(card_input.baseline, p=1), book_claim="fail"
-    )
+    item = replace(_with_baseline_tail(card_input, 1, 1), book_claim="fail")
     result = _evaluate(data, item, fills)
     assert result.yearly.status == "inconclusive"
     assert result.verdict == "fail"
