@@ -107,7 +107,13 @@ REGISTERED_DATASETS = MappingProxyType(
             rows=125_206,
             volume_kind="tick",
             timezone=None,
-        )
+        ),
+        "XAU_1m_data.csv": DatasetSpec(
+            sha256="996bc9d249a3d57b29f31efe5d9ed7429486fd935ef4ed2dd664ea26dc8e6cd7",
+            rows=6_789_606,
+            volume_kind="tick",
+            timezone=None,
+        ),
     }
 )
 
