@@ -459,3 +459,72 @@ mirrors the colours and uses highs.
 - The short predicates mirror prices, extensions, H4 pivots and colour.
   Include every eligible pattern for the side, newest first, with the
   newest pattern's anchor recorded on the signal.
+
+## §12 Card runs
+
+`engine.cards.run_card(card, candles, signals, atr, config)` takes the batch
+from `batch1_signals` and runs one card with a fresh policy on `run_policy`
+(§6 Simulator). The policy consumes simulator events in order before it
+evaluates that bar's signals. It uses the signal's bid entry and stop in a
+`StopIntent` for the next bar, with 1% of balance at risk and a single full
+target at 2R. Count each final-bar signal in `no_next_bar` and exclude it
+from lifecycle selection.
+
+### Execution costs and preset (D-089)
+
+`card_costs(candles, session_dates)` builds the ×1 costs using the dates
+from `build_h4` (§10 Clock map and D1/W1/H4 bars). Use a flat spread of
+0.30 and slippage of 0.15 in price units, with zero commission. Mark bar i
+for rollover when bar i + 1 exists and has a different session date. The
+last data bar is unmarked. Short swap is zero. On a marked bar, long swap
+per lot is −(0.075 × bid close[i] × contract size / 365), multiplied by
+three when bar i's session date is Wednesday. Long swap is zero on other
+bars. A multi-day data gap or holiday produces one rollover charge at the
+observed session transition.
+
+`card_sim_config(costs)` starts at bar zero with 10,000 in balance and
+100 units per lot. The minimum and increment are both 0.01 lots, with no
+maximum lot. Stops gap-fill at the open, breakeven is off and holding time
+is uncapped. A single slot covers open positions and pending orders. The
+simulator discards open positions at the end of the run. For ×2, pass the
+base costs through `stressed_costs` (§9 Cost stress) and run the card again
+with the resulting config. The new run makes its lifecycle decisions from
+its own events.
+
+### Setup lifecycle (D-086, D-091)
+
+1. **L1.** Attribute each H-042 fill to the selected zone ID and generation
+   at submission. At a merge, the new zone inherits the sum from the
+   parents' active generations after processing fills on that bar. Add
+   subsequent fills attributed to the new zone. A flip preserves the zone
+   ID and starts a new generation with zero fills. Drop a signal when the
+   selected generation has at least three fills, including when an older
+   touched zone has capacity.
+2. **L2.** An H-044A pattern remains eligible until its first fill. An
+   expiry or rejection leaves it available for retry while valid.
+3. **L3.** An H-044B pattern remains eligible until a trade attributed to
+   it closes at TP. It can re-enter after SL while valid.
+4. **L4.** For H-044A and H-044B, record the first eligible pattern from the
+   signal's newest-first list as the setup ID. Drop the signal if the list
+   has no eligible pattern.
+5. **L5.** Apply eligibility per side. When both sides survive on a bar,
+   count one `both_sides` and submit zero orders.
+6. **L6.** A busy submission increments `skipped_busy` only. It leaves
+   the setup eligible and produces no placement, attempt or fill.
+
+### Results
+
+`CardRun.sim` holds the simulator result. `CardRun.trades` holds one tag
+per fill, including a fill whose position is discarded. Use the simulator
+submission index as the trade ID. A busy submission occupies its index.
+Each tag carries the card, version `@R11`, side, setup ID, signal bar, fill
+bar, ET session date and trade year. The setup ID is the H-042 zone ID or
+the selected H-044 pattern ID. It is absent for H-041 and H-043. Obtain the
+date from `session_dates_at` using the fill bar. Use the year of that
+session date for the trade year (Y1).
+
+`CardRun.counters` reports raw `signals`, `dropped_l1`, `dropped_l2`,
+`dropped_l3`, `both_sides`, `no_next_bar`, `placed`, `skipped_busy`,
+`filled`, `expired`, `rejected`, `closed_tp`, `closed_sl` and
+`open_discarded`. Count outcomes from the simulator's event history and
+discarded positions from its open snapshots.

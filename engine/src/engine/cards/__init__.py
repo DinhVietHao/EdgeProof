@@ -1,4 +1,4 @@
-"""Candle-only batch-1 research signals and H-001 swing state."""
+"""Batch-1 research signals and runs, and H-001 swing state."""
 
 from collections.abc import Iterable
 
@@ -7,6 +7,14 @@ from engine.cards._pullback import (
     _failed_trend_bars,
     _matching_patterns,
     _visible_pivot_prices,
+)
+from engine.cards._run import (
+    CardRun,
+    CardRunCounters,
+    CardTrade,
+    card_costs,
+    card_sim_config,
+    run_card,
 )
 from engine.cards._swing import Pivot, SwingSeries, swing_series
 from engine.cards._types import (
@@ -23,11 +31,18 @@ from engine.indicators import atr
 
 __all__ = [
     "Batch1Signals",
+    "Card",
+    "CardRun",
+    "CardRunCounters",
     "CardSignal",
+    "CardTrade",
     "Pivot",
     "SwingSeries",
     "Zone",
     "batch1_signals",
+    "card_costs",
+    "card_sim_config",
+    "run_card",
     "swing_series",
 ]
 
