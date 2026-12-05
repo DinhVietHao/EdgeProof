@@ -7,6 +7,13 @@ from engine.cards._baseline import (
     CardBaselineResult,
     card_baseline,
 )
+from engine.cards._book_claims import (
+    BookClaimCounts,
+    BookClaimPopulation,
+    BookClaimReversalSplit,
+    CardBookClaim,
+    card_book_claim,
+)
 from engine.cards._congestion import _congestions, _failed_breakouts, _retests
 from engine.cards._pullback import (
     _failed_trend_bars,
@@ -51,10 +58,14 @@ from engine.indicators import atr
 
 __all__ = [
     "Batch1Signals",
+    "BookClaimCounts",
+    "BookClaimPopulation",
+    "BookClaimReversalSplit",
     "BookClaimStatus",
     "Card",
     "CardBaselineReplicate",
     "CardBaselineResult",
+    "CardBookClaim",
     "CardRun",
     "CardRunCounters",
     "CardSignal",
@@ -75,6 +86,7 @@ __all__ = [
     "Zone",
     "batch1_signals",
     "card_baseline",
+    "card_book_claim",
     "card_costs",
     "card_sim_config",
     "card_verdicts",
