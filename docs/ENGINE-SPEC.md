@@ -68,8 +68,8 @@ Parity tolerance: PF and mean PF ±0.01, trades exact, worst maxDD ±0.05 percen
 input order within a bar. It ignores and counts intents before `start_bar` and
 rejects out-of-range indices. Entry sides use `Direction`. Market and limit
 kinds use `EntryKind`. `SimConfig` contains `CostModel` and `LotRules`. ATR
-and per-bar spread and rollover arrays match candle length. `BoolArray` is
-the rollover mask type.
+and per-bar spread, swap and rollover arrays match candle length. `BoolArray`
+is the rollover mask type.
 
 | Field | `SimConfig.parity()` | Production |
 | --- | --- | --- |
@@ -81,7 +81,7 @@ the rollover mask type.
 | `breakeven_atr_multiple` | 1.2 | Explicit nonnegative threshold |
 | `market_fill` | `signal_close` | `next_open` |
 | `gap_fill` | `at_level` | `at_open` |
-| `costs` | Spread 0.30, slippage 0.15, zero commission and swap, no rollover mask | Explicit spread (scalar or per bar), slippage, commission, signed swap rates, and optional rollover mask |
+| `costs` | Spread 0.30, slippage 0.15, zero commission and swap, no rollover mask | Explicit spread (scalar or per bar), slippage, commission, signed swap rates (scalar or per bar for each side), and optional rollover mask |
 | `lots` | Minimum 0.01, no step or cap, `allow` for partials | Explicit minimum, optional step and cap, and `allow` or `skip` for partials |
 | `max_open` | `None` | Optional combined cap on open positions and pending orders |
 | `end_of_data` | `discard` | Explicit `discard` or `close_at_last_close` |
@@ -126,9 +126,12 @@ Market and limit exits, including partials, immediately update balance by gross 
 `(spread_at_exit + slippage) × contract_size × closed_lot +
 commission_per_lot × closed_lot`. Stop entries incorporate spread in execution
 prices, so their exits charge only `slippage × contract_size × closed_lot +
-commission_per_lot × closed_lot`. Each marked rollover adds signed swap for
-the side × remaining lots to balance and the position's P&L. `cost_free` is
-true when all monetary cost components are zero.
+commission_per_lot × closed_lot`. Each marked rollover adds the signed per-lot
+swap rate for the position's side × remaining lots to balance and the
+position's P&L. Use the scalar rate or the array element at the rollover bar
+index. Each per-bar rate array is one-dimensional, contains finite float64
+values and has one value per candle. `cost_free` is true when all monetary cost
+components are zero.
 
 At the end, expire pending orders as described under Order events.
 `discard` returns remaining positions as
@@ -150,6 +153,25 @@ nothing, and positions dropped by `discard` stay in the last bar's equity.
 Trade records and open positions carry MFE and MAE in price units (≥ 0). Each
 managed bar before the final exit adds its full executable high and low. The
 final exit bar adds only the exit price (D-074).
+
+### Policy runs
+
+`engine.sim.run_policy(candles, policy, atr, config)` takes a `Policy`
+implementing `on_bar(bar, events) -> Sequence[Intent]`. At each processed bar
+from `start_bar`, handle pending fills and ordinary expiries in pending-order
+creation order, manage open positions, apply rollover swap, then call the
+policy before processing new intents. Pass all events emitted since the
+previous call in processing order. This includes the previous bar's submission
+events, such as `placed` and `skipped_busy`, before the current bar's events.
+
+Every returned intent must have the current bar as its signal index. Invalid
+indices raise `ValueError`, including a stop intent on the final candle. Process
+the intents in returned order and assign zero-based indices in submission order
+across the run. When the run stops, terminal expiry and close-out events are
+recorded in `SimResult.events`. The callback runs only on processed bars.
+`ignored_intents` is always zero. For sorted precomputed intents with no
+signal before `start_bar`, returning the same intents in order on their signal
+bars produces the same `SimResult` as `run()`.
 
 ### Stop entries
 
@@ -194,7 +216,8 @@ the same stop intents and derives levels using the doubled spread input.
 
 `SimResult.events` lists events in processing order for both intent types.
 Each event carries its kind, the intent's zero-based position in the input
-sequence, and the event bar. `placed` marks submission. `filled` records
+sequence for `run()` or in submission order for `run_policy()`, and the event
+bar. `placed` marks submission. `filled` records
 the entry price. Each placed intent has exactly one subsequent terminal
 event, either `filled`, `expired`, or `rejected`. A rejection discovered
 at fill follows `placed` and records the reason, such as `nonfinite_geometry`
@@ -262,10 +285,11 @@ form of p ≤ 0.05 (D-076).
 ## §9 Cost stress (D-077)
 
 `engine.cost_stress.stressed_costs(costs)` returns a new `CostModel` with
-factor 2 on every cost: spread (a scalar or every element of a per-bar array),
-slippage, commission per lot, and each swap rate that is negative. Swap rates
-that are zero or positive and the rollover mask are unchanged. A doubled value
-that is not finite raises ValueError.
+factor 2 on spread (scalar or per-bar array), slippage, commission per lot,
+and negative swap rates. For a per-bar swap array, double each negative
+element and keep each zero or positive element. Scalar swap credits, zero
+rates and the rollover mask are unchanged. A doubled value must be finite
+or the function raises `ValueError`.
 
 `engine.cost_stress.cost_stress(candles, intents, atr, config)` runs the
 simulator twice with the same candles, intents and ATR: once with `config` (×1)
@@ -273,9 +297,11 @@ and once with its costs replaced by `stressed_costs(config.costs)` (×2). It
 returns both `TradeStats` (`StatsConfig.default()`), both `stopped_at_bar`
 values and `passes`. `passes` is true only when the ×2 expectancy in R is
 greater than zero and the ×2 run did not stop on balance; a NaN expectancy
-fails. A config with no cost that ×2 increases (no positive spread, slippage or commission, and no negative swap rate with a marked rollover bar) raises ValueError. The unit is the run the caller
-supplies; per-slice results are informational. The random-entry baseline (§8)
-runs at ×1. Swap is part of R and is not reported separately.
+fails. A config with no cost that ×2 increases raises `ValueError`. This occurs
+when there is no positive spread, slippage or commission, and neither side
+has a negative swap rate at a marked rollover bar. The unit is the run the
+caller supplies; per-slice results are informational. The random-entry
+baseline (§8) runs at ×1. Swap is part of R and is not reported separately.
 
 ## §10 Clock map and D1/W1/H4 bars
 

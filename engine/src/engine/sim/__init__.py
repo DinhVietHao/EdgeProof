@@ -15,9 +15,11 @@ from engine.sim.simulator import (
     ExitFill,
     OpenPosition,
     OrderEvent,
+    Policy,
     SimResult,
     TradeRecord,
     run,
+    run_policy,
 )
 
 __all__ = [
@@ -31,9 +33,11 @@ __all__ = [
     "OpenPosition",
     "OrderEvent",
     "OrderIntent",
+    "Policy",
     "SimConfig",
     "SimResult",
     "StopIntent",
     "TradeRecord",
     "run",
+    "run_policy",
 ]

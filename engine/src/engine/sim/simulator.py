@@ -1,10 +1,10 @@
 """Replay order intents against OHLC bars using explicit execution policies."""
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from fractions import Fraction
 from math import floor, isfinite
-from typing import Literal
+from typing import Literal, Protocol
 
 import numpy as np
 
@@ -48,6 +48,17 @@ class OrderEvent:
         | Literal["nonpositive_risk", "nonfinite_geometry"]
         | None
     ) = None
+
+
+class Policy[IntentT: Intent = Intent](Protocol):
+    """Choose new intents for each processed candle after receiving order events."""
+
+    def on_bar(self, bar: int, events: Sequence[OrderEvent]) -> Sequence[IntentT]:
+        """Return intents for this candle index in submission order.
+
+        Events are the ordered events emitted since the previous callback.
+        """
+        ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -485,11 +496,7 @@ class _Simulation[IntentT: Intent]:
         if costs.rollover is None or not costs.rollover[bar]:
             return
         for position in self.open:
-            rate = (
-                costs.swap_long_per_lot
-                if position.sign > 0
-                else costs.swap_short_per_lot
-            )
+            rate = costs.swap_at(bar, position.order.intent.direction)
             swap = rate * position.remaining_lot
             position.swap_total += swap
             self.balance += swap
@@ -518,29 +525,38 @@ class _Simulation[IntentT: Intent]:
         return self.balance + floating_pnl
 
 
-def _validate_inputs(
-    length: int, intents: Sequence[Intent], atr: FloatArray, config: SimConfig
-) -> int:
+def _validate_arrays(length: int, atr: FloatArray, config: SimConfig) -> None:
     for name, array in (
         ("atr", atr),
         ("spread", config.costs.spread),
         ("rollover", config.costs.rollover),
+        ("swap_long_per_lot", config.costs.swap_long_per_lot),
+        ("swap_short_per_lot", config.costs.swap_short_per_lot),
     ):
         if isinstance(array, np.ndarray) and array.shape != (length,):
             raise ValueError(
                 f"{name} shape {array.shape!r} must match {length} candles"
             )
+
+
+def _validate_intent_index(intent: Intent, length: int) -> None:
+    if not isinstance(intent.bar, int) or not 0 <= intent.bar < length:
+        raise ValueError(f"intent bar {intent.bar!r} outside {length} candles")
+    if isinstance(intent, StopIntent) and intent.bar == length - 1:
+        raise ValueError(f"stop intent bar {intent.bar} has no next candle")
+
+
+def _count_ignored_intents(
+    intents: Sequence[Intent], length: int, start_bar: int
+) -> int:
     previous = -1
     ignored = 0
     for intent in intents:
-        if not isinstance(intent.bar, int) or not 0 <= intent.bar < length:
-            raise ValueError(f"intent bar {intent.bar!r} outside {length} candles")
-        if isinstance(intent, StopIntent) and intent.bar == length - 1:
-            raise ValueError(f"stop intent bar {intent.bar} has no next candle")
+        _validate_intent_index(intent, length)
         if intent.bar < previous:
             raise ValueError(f"intent bar {intent.bar} follows later bar {previous}")
         previous = intent.bar
-        ignored += int(intent.bar < config.start_bar)
+        ignored += int(intent.bar < start_bar)
     return ignored
 
 
@@ -553,11 +569,61 @@ def run[IntentT: Intent](
     Raise ValueError for incompatible lengths or invalid intent indices.
     """
     length = len(candles.ts)
-    ignored = _validate_inputs(length, intents, atr, config)
+    _validate_arrays(length, atr, config)
+    ignored = _count_ignored_intents(intents, length, config.start_bar)
+    next_intent = ignored
+
+    def submit(simulation: _Simulation[IntentT], bar: _Bar, last_bar: int) -> None:
+        nonlocal next_intent
+        while next_intent < len(intents) and intents[next_intent].bar == bar.index:
+            simulation.submit(intents[next_intent], next_intent, bar, last_bar)
+            next_intent += 1
+
+    return _run(candles, atr, config, submit, ignored)
+
+
+def run_policy[IntentT: Intent](
+    candles: Candles, policy: Policy[IntentT], atr: FloatArray, config: SimConfig
+) -> SimResult[IntentT]:
+    """Simulate OHLC candles with a per-bar policy and same-length ATR in price units.
+
+    Call the policy after pending orders, position management and swap, starting
+    at config.start_bar. Return the same result fields as run, with no ignored
+    intents. Raise ValueError for incompatible lengths or invalid intent indices.
+    """
+    length = len(candles.ts)
+    _validate_arrays(length, atr, config)
+    next_intent = 0
+    event_cursor = 0
+
+    def submit(simulation: _Simulation[IntentT], bar: _Bar, last_bar: int) -> None:
+        nonlocal event_cursor, next_intent
+        events = tuple(simulation.events[event_cursor:])
+        event_cursor = len(simulation.events)
+        for intent in policy.on_bar(bar.index, events):
+            if intent.bar != bar.index:
+                raise ValueError(
+                    f"policy intent bar {intent.bar!r} "
+                    f"must match current bar {bar.index}"
+                )
+            _validate_intent_index(intent, length)
+            simulation.submit(intent, next_intent, bar, last_bar)
+            next_intent += 1
+
+    return _run(candles, atr, config, submit, 0)
+
+
+def _run[IntentT: Intent](
+    candles: Candles,
+    atr: FloatArray,
+    config: SimConfig,
+    submit: Callable[[_Simulation[IntentT], _Bar, int], None],
+    ignored: int,
+) -> SimResult[IntentT]:
+    length = len(candles.ts)
     simulation = _Simulation[IntentT](config)
     balance = np.full(length, np.nan, dtype=np.float64)
     equity = np.full(length, np.nan, dtype=np.float64)
-    next_intent = ignored
     stopped = None
     last_simulated = None
     # Event ordering matters because fills use the realized balance at that point.
@@ -577,9 +643,7 @@ def run[IntentT: Intent](
         simulation.fill_pending(bar)
         simulation.manage_open(bar, last_simulated)
         simulation.apply_swap(index)
-        while next_intent < len(intents) and intents[next_intent].bar == index:
-            simulation.submit(intents[next_intent], next_intent, bar, length - 1)
-            next_intent += 1
+        submit(simulation, bar, length - 1)
         balance[index] = simulation.balance
         equity[index] = simulation.equity(bar)
         last_simulated = bar

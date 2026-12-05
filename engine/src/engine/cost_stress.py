@@ -25,25 +25,27 @@ class CostStressResult:
     passes: bool
 
 
+def _stressed_swap(rate: float | FloatArray) -> float | FloatArray:
+    if isinstance(rate, np.ndarray):
+        return rate * np.where(rate < 0, _COST_FACTOR, 1)
+    return rate * _COST_FACTOR if rate < 0 else rate
+
+
 def stressed_costs(costs: CostModel) -> CostModel:
     """Double spread and slippage in price units, commission and swap debits per lot.
 
     Return a new cost model with rollover values and swap credits preserved.
     CostModel raises ValueError if a doubled cost is nonfinite.
     """
-    long_swap = costs.swap_long_per_lot
-    short_swap = costs.swap_short_per_lot
     # Let CostModel reject infinities even when NumPy is configured to raise.
     with np.errstate(over="ignore"):
-        long_swap = long_swap * _COST_FACTOR if long_swap < 0 else long_swap
-        short_swap = short_swap * _COST_FACTOR if short_swap < 0 else short_swap
         return replace(
             costs,
             spread=costs.spread * _COST_FACTOR,
             slippage=costs.slippage * _COST_FACTOR,
             commission_per_lot=costs.commission_per_lot * _COST_FACTOR,
-            swap_long_per_lot=long_swap,
-            swap_short_per_lot=short_swap,
+            swap_long_per_lot=_stressed_swap(costs.swap_long_per_lot),
+            swap_short_per_lot=_stressed_swap(costs.swap_short_per_lot),
         )
 
 
@@ -52,10 +54,12 @@ def _has_increasable_cost(costs: CostModel) -> bool:
         return True
     if np.any(np.asarray(costs.spread) > 0):
         return True
-    return bool(
-        (costs.swap_long_per_lot < 0 or costs.swap_short_per_lot < 0)
-        and costs.rollover is not None
-        and costs.rollover.any()
+    rollover = costs.rollover
+    if rollover is None:
+        return False
+    return any(
+        np.any((np.asarray(rate) < 0) & rollover)
+        for rate in (costs.swap_long_per_lot, costs.swap_short_per_lot)
     )
 
 
