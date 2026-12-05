@@ -1,6 +1,7 @@
 """Check minute-bar aggregation, clock alignment, and scheduled closes."""
 
 from datetime import datetime, timedelta
+from typing import Literal
 
 import numpy as np
 import pytest
@@ -220,3 +221,66 @@ def test_last_closed_minute_bar_returns_minus_one_for_empty_bars() -> None:
     result = last_closed_minute_bar(bars, np.datetime64("2021-03-22T04:15"))
     assert result.shape == ()
     assert result.item() == -1
+
+
+@pytest.mark.parametrize(
+    ("label", "close", "query", "unit"),
+    [
+        ("2021-03-22T10:00", "2021-03-22T04:05", "1970-01-01T00:00", "ps"),
+        ("2300-01-04T10:00", "2300-01-04T03:05", "2021-01-01T00:00", "ns"),
+    ],
+    ids=["picoseconds", "nanoseconds"],
+)
+def test_last_closed_minute_bar_avoids_promotion_overflow(
+    label: str, close: str, query: str, unit: Literal["ps", "ns"]
+) -> None:
+    bars = build_minute_bars(_candles(label), 5)
+    assert bars.scheduled_close[0] == np.datetime64(close, "m")
+    result = last_closed_minute_bar(bars, np.datetime64(query, unit))
+    assert result.shape == ()
+    assert result.dtype == np.int64
+    assert result.item() == -1
+
+
+@pytest.mark.parametrize("unit", ["s", "ms", "us", "ns", "m"])
+def test_last_closed_minute_bar_includes_exact_close(
+    unit: Literal["s", "ms", "us", "ns", "m"],
+) -> None:
+    bars = build_minute_bars(_candles("2021-03-22T10:00", "2021-03-22T10:05"), 5)
+    close = np.datetime64("2021-03-22T04:10", unit)
+    queries = np.array([close - np.timedelta64(1, unit), close])
+    np.testing.assert_array_equal(last_closed_minute_bar(bars, queries), [0, 1])
+
+
+@pytest.mark.parametrize(("unit", "ticks"), [("s", -30), ("7s", -1), ("as", -1)])
+def test_last_closed_minute_bar_floors_negative_subminute_queries(
+    unit: str, ticks: int
+) -> None:
+    bars = build_minute_bars(_candles("1970-01-01T06:55"), 5)
+    queries = np.array([ticks, 0], dtype=f"datetime64[{unit}]")
+    np.testing.assert_array_equal(last_closed_minute_bar(bars, queries), [-1, 0])
+
+
+@pytest.mark.parametrize("unit", ["h", "D", "W", "2D"])
+def test_last_closed_minute_bar_converts_coarse_units_exactly(unit: str) -> None:
+    bars = build_minute_bars(_candles("1970-01-01T06:55", "1970-01-01T07:00"), 5)
+    queries = np.array([-1, 0, 1_000_000, "NaT"], dtype=f"M8[{unit}]")
+    np.testing.assert_array_equal(last_closed_minute_bar(bars, queries), [-1, 0, 1, -1])
+
+
+@pytest.mark.parametrize("ticks", [np.iinfo(np.int64).min + 1, np.iinfo(np.int64).max])
+def test_last_closed_minute_bar_rejects_minute_overflow(ticks: int) -> None:
+    bars = build_minute_bars(_candles("2021-03-22T10:00"), 5)
+    with pytest.raises(ValueError, match="int64 minute range"):
+        last_closed_minute_bar(bars, np.datetime64(ticks, "h"))
+
+
+@pytest.mark.parametrize(
+    "dtype", ["datetime64", "datetime64[M]", "datetime64[Y]", "int64"]
+)
+def test_last_closed_minute_bar_rejects_dtypes_without_fixed_datetime_units(
+    dtype: str,
+) -> None:
+    bars = build_minute_bars(_candles("2021-03-22T10:00"), 5)
+    with pytest.raises(TypeError, match="fixed datetime64 unit"):
+        last_closed_minute_bar(bars, np.empty(0, dtype=dtype))

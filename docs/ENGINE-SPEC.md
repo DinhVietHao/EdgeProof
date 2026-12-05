@@ -367,7 +367,8 @@ and indicators).
   label floored to that width. Take the first open, highest high, lowest
   low, last close and summed volume. Omit empty buckets and keep partial
   buckets with their actual observed row counts (D-115).
-- The frozen `MinuteBars` result holds read-only columns. Its `candles`
+- The frozen `MinuteBars` result stores the bucket width as `minutes` and
+  holds read-only columns. Its `candles`
   hold raw bucket starts (`datetime64[m]`), OHLCV (`float64`) and the input's
   `volume_kind`, `timezone` and `source_sha256`. `n_m1`, `first_m1` and
   `last_m1` are `int64` columns for the observed counts and inclusive
@@ -380,10 +381,13 @@ and indicators).
   vectorized operations that each M1 row's ET floor equals its raw bucket's
   ET open. Raise `ValueError` on misalignment or an invalid clock label,
   including weekend closure or ambiguous or nonexistent Athens time (D-115).
-- `last_closed_minute_bar(bars, et_times)` returns an `int64` array with the
-  same shape and order as the query times. For each time it returns the
-  latest bar whose `scheduled_close` is at or before that time, or `-1`
-  when no bar has closed (D-115).
+- `last_closed_minute_bar(bars, et_times)` accepts any fixed `datetime64`
+  unit and compares at minute resolution by flooring queries to whole
+  minutes. It returns an `int64` array with the same shape and order as the
+  query times. For each time it returns the index of the latest bar whose
+  `scheduled_close` is at or before that time, or `-1` when no bar has closed
+  or the query is `NaT`. Unsupported dtypes raise `TypeError`, and queries
+  outside the `int64` minute range raise `ValueError` (D-115).
 
 ## §11 Card signals (batch 1)
 

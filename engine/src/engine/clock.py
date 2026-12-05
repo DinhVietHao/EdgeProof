@@ -4,7 +4,8 @@ from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from itertools import groupby, pairwise
-from typing import Literal, TypedDict
+from math import gcd
+from typing import Literal, TypedDict, cast
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -27,6 +28,23 @@ _FRIDAY = 4
 _SATURDAY = 5
 _SUNDAY = 6
 _MINUTE_WIDTHS = (5, 15, 30, 60)
+_ATTOSECONDS_PER_SECOND = 10**18
+_ATTOSECONDS_PER_MINUTE = 60 * _ATTOSECONDS_PER_SECOND
+_ATTOSECONDS_PER_UNIT = {
+    "W": 7 * 24 * 60 * _ATTOSECONDS_PER_MINUTE,
+    "D": 24 * 60 * _ATTOSECONDS_PER_MINUTE,
+    "h": 60 * _ATTOSECONDS_PER_MINUTE,
+    "m": _ATTOSECONDS_PER_MINUTE,
+    "s": _ATTOSECONDS_PER_SECOND,
+    "ms": 10**15,
+    "us": 10**12,
+    "ns": 10**9,
+    "ps": 10**6,
+    "fs": 10**3,
+    "as": 1,
+}
+_INT64_MIN = -(2**63)
+_INT64_MAX = 2**63 - 1
 
 
 @dataclass(frozen=True)
@@ -91,9 +109,10 @@ class HigherTimeframeBars:
 class MinuteBars:
     """Hold observed N-minute bars and their clock and source-row metadata.
 
-    `candles` has raw bucket-start labels in minutes and OHLCV in the M1 input
-    units. `n_m1` counts the observed rows and `first_m1` and `last_m1` are
-    inclusive zero-based M1 indices (all int64). `et_open` and `scheduled_close`
+    `minutes` is the bucket width. `candles` has raw bucket-start labels in
+    minutes and OHLCV in the M1 input units. `n_m1` counts the observed rows.
+    `first_m1` and `last_m1` are inclusive zero-based M1 indices (all int64).
+    `et_open` and `scheduled_close`
     are naive ET wall times in minutes. `session_date` holds the ET session day
     as datetime64[D]. All arrays are read-only.
     """
@@ -251,14 +270,40 @@ def build_minute_bars(m1: Candles, minutes: int) -> MinuteBars:
 def last_closed_minute_bar(bars: MinuteBars, et_times: ArrayLike) -> NDArray[np.int64]:
     """Find the latest represented bar closed at or before each naive ET time.
 
-    Return zero-based int64 indices in the input shape and order, with -1 where
-    no bar has closed or the query is NaT. Raise ValueError for invalid times.
+    Queries use a fixed datetime64 unit. Return zero-based int64 indices in the
+    input shape and order, with -1 where no bar has closed or the query is NaT.
+    Raise TypeError for other dtypes and ValueError for int64 minute overflow.
     """
     times = np.asarray(et_times)
-    if times.dtype.kind != "M":
-        times = times.astype("datetime64[us]")
-    indices = np.searchsorted(bars.scheduled_close, times, side="right") - 1
+    query_minutes = _floor_to_epoch_minutes(times)
+    close_minutes = bars.scheduled_close.astype(np.int64, copy=False)
+    indices = np.searchsorted(close_minutes, query_minutes, side="right") - 1
     return np.where(np.isnat(times), -1, indices).astype(np.int64, copy=False)
+
+
+def _floor_to_epoch_minutes(times: NDArray[np.generic]) -> NDArray[np.int64]:
+    if times.dtype.kind != "M":
+        raise TypeError(f"et_times need a fixed datetime64 unit, got {times.dtype}")
+    unit, step = np.datetime_data(cast(np.dtype[np.datetime64], times.dtype))
+    if unit not in _ATTOSECONDS_PER_UNIT:
+        raise TypeError(f"et_times need a fixed datetime64 unit, got {times.dtype}")
+
+    tick_attoseconds = step * _ATTOSECONDS_PER_UNIT[unit]
+    common_factor = gcd(tick_attoseconds, _ATTOSECONDS_PER_MINUTE)
+    numerator = tick_attoseconds // common_factor
+    denominator = _ATTOSECONDS_PER_MINUTE // common_factor
+    ticks = times.astype(np.int64, copy=False)
+
+    # Since closes lie on minute boundaries, flooring preserves close <= query.
+    if numerator == 1 and denominator <= _INT64_MAX:
+        return np.floor_divide(ticks, denominator)
+
+    # Python integers preserve scaled ticks and intermediate products exactly.
+    valid_ticks = np.where(np.isnat(times), 0, ticks).astype(object)
+    minutes = valid_ticks * numerator // denominator
+    if np.any((minutes < _INT64_MIN) | (minutes > _INT64_MAX)):
+        raise ValueError(f"et_times in {times.dtype} exceed the int64 minute range")
+    return np.asarray(minutes, dtype=np.int64)
 
 
 def _week_start(session_day: date) -> date:
