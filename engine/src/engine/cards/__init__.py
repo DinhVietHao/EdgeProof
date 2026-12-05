@@ -32,16 +32,15 @@ __all__ = [
 ]
 
 
-def _resolve(
+def _collect_signals(
     long: Iterable[CardSignal], short: Iterable[CardSignal]
 ) -> tuple[tuple[CardSignal, ...], int]:
     buys = {signal.signal_index: signal for signal in long}
     sells = {signal.signal_index: signal for signal in short}
     conflicts = buys.keys() & sells.keys()
-    all_signals = buys | sells
-    return tuple(all_signals[i] for i in sorted(all_signals.keys() - conflicts)), len(
-        conflicts
-    )
+    # Stable sorting keeps longs before shorts at the same index.
+    signals = sorted((*buys.values(), *sells.values()), key=lambda s: s.signal_index)
+    return tuple(signals), len(conflicts)
 
 
 def batch1_signals(candles: Candles) -> Batch1Signals:
@@ -65,24 +64,24 @@ def batch1_signals(candles: Candles) -> Batch1Signals:
     short = _SideBars("short", _Prices.for_side(candles, "short"), h1, volatility)
     congestions = tuple(_congestions(long.prices))
     zones, buy_retests, sell_retests = _retests(long, short, congestions)
-    resolved: dict[Card, tuple[tuple[CardSignal, ...], int]] = {
-        "H-041": _resolve(
+    collected: dict[Card, tuple[tuple[CardSignal, ...], int]] = {
+        "H-041": _collect_signals(
             _failed_breakouts(long, congestions), _failed_breakouts(short, congestions)
         ),
-        "H-042": _resolve(buy_retests, sell_retests),
-        "H-043": _resolve(_failed_trend_bars(long), _failed_trend_bars(short)),
-        "H-044A": _resolve(
+        "H-042": _collect_signals(buy_retests, sell_retests),
+        "H-043": _collect_signals(_failed_trend_bars(long), _failed_trend_bars(short)),
+        "H-044A": _collect_signals(
             _matching_patterns(long, "H-044A", lows),
             _matching_patterns(short, "H-044A", highs),
         ),
-        "H-044B": _resolve(
+        "H-044B": _collect_signals(
             _matching_patterns(long, "H-044B", lows),
             _matching_patterns(short, "H-044B", highs),
         ),
     }
     return Batch1Signals(
-        {card: signals for card, (signals, _) in resolved.items()},
+        {card: signals for card, (signals, _) in collected.items()},
         zones,
         h1,
-        {card: conflicts for card, (_, conflicts) in resolved.items()},
+        {card: conflicts for card, (_, conflicts) in collected.items()},
     )

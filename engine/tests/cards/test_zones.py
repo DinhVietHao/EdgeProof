@@ -17,6 +17,33 @@ _PIN: Bar = (15, 15, 12, 15)
 
 
 @pytest.mark.parametrize("side", SIDES)
+def test_h042_emits_both_sides_long_first(side: Direction) -> None:
+    result = batch1_signals(
+        candles(
+            (
+                *_BROKEN,
+                # A higher zone breaks down while the lower zone stays long.
+                (16, 18, 14, 16),
+                (16, 18, 15, 16),
+                (16, 18, 15, 17),
+                (17, 18, 15, 16),
+                (14, 14.5, 11, 13),
+                (14, 14.5, 11, 13),
+                # The final bar engulfs and has an opposite pin wick.
+                (12, 23, 12, 14),
+            ),
+            side,
+        )
+    )
+    assert result.both_side_conflicts["H-042"] == 1
+    long_zone, short_zone = ((0,), (1,)) if side == "long" else ((1,), (0,))
+    assert [
+        (signal.signal_index, signal.side, signal.setup_ids)
+        for signal in result.signals["H-042"]
+    ] == [(26, "long", long_zone), (26, "short", short_zone)]
+
+
+@pytest.mark.parametrize("side", SIDES)
 def test_h042_fixes_zone_from_inside_closes_before_first_strict_breakout(
     side: Direction,
 ) -> None:

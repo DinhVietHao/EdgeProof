@@ -358,8 +358,8 @@ H-041@R11, H-042@R11, H-043@R11, H-044A@R11 and H-044B@R11.
   Enter short at low(s) − 0.02 × ATR(s) with a stop at high(s) + 0.02 × ATR(s).
 - The H1 swing state after the setup's anchor must be UP for a long or
   DOWN for a short. An undefined state suppresses the signal. If a card
-  qualifies in both directions on the same bar, emit neither and count
-  one conflict for that card.
+  qualifies in both directions on the same bar, emit both (long before short)
+  and count one conflict for that card; candle-only detection does not resolve it.
 
 ### H-041 failed congestion breakout
 

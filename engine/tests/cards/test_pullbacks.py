@@ -59,15 +59,62 @@ def test_h044a_rejects_undefined_anchor_even_if_signal_bar_turns_to_side(
     assert not result.signals["H-044A"]
 
 
-def test_h044a_drops_opposite_side_conflicts() -> None:
+@pytest.mark.parametrize("side", SIDES)
+def test_h044a_emits_both_sides_long_first(side: Direction) -> None:
     result = batch1_signals(
-        candles((*BASE, UP_BAR, *_PULLBACK, (7, 9, 6, 8), (8, 12, 7, 9), (8, 14, 7, 9)))
+        candles(
+            (*BASE, UP_BAR, *_PULLBACK, (7, 9, 6, 8), (8, 12, 7, 9), (8, 14, 7, 9)),
+            side,
+        )
     )
     assert result.both_side_conflicts["H-044A"] == 1
-    assert all(signal.signal_index != 20 for signal in result.signals["H-044A"])
+    assert [
+        signal.side for signal in result.signals["H-044A"] if signal.signal_index == 20
+    ] == ["long", "short"]
     assert not any(
         count for card, count in result.both_side_conflicts.items() if card != "H-044A"
     )
+
+
+@pytest.mark.parametrize("side", SIDES)
+def test_h044b_emits_both_sides_long_first(side: Direction) -> None:
+    bars: tuple[Bar, ...] = (
+        # H4 history confirms a pivot on each side before the final H1 bar.
+        (50.6, 51.3, 48.7, 50.7),
+        (50.4, 51.7, 50.3, 50.9),
+        (53.5, 53.8, 51.5, 51.6),
+        (52.3, 53.7, 50.2, 51.4),
+        (50, 50.3, 49, 49.9),
+        (48.6, 49.1, 47.3, 49),
+        (49.1, 49.7, 48.8, 49.5),
+        (49.2, 50.8, 48.6, 49),
+        (48.1, 51.1, 46.7, 50.2),
+        (49.8, 52.9, 49.1, 49.4),
+        (49.3, 50.7, 49.3, 50.3),
+        (51.9, 52.9, 49.9, 50.5),
+        (49, 52.6, 49, 50.3),
+        (50.5, 51.5, 50.4, 51.1),
+        (52.2, 54.3, 51, 51.1),
+        (51.1, 53, 50.8, 51.7),
+        (50, 51.1, 49.1, 49.5),
+        (50, 50.5, 44.9, 48.3),
+        (51.7, 52.4, 51.3, 52.2),
+        (51.2, 51.4, 50.9, 51.3),
+        (50.3, 51.4, 48.3, 50.9),
+        (53.2, 54.8, 51.6, 51.9),
+        (52, 53.9, 51.6, 52),
+        # The body and opposite wick qualify the same bar in both directions.
+        (51, 52.4, 50.7, 51.5),
+    )
+    result = batch1_signals(candles(bars, side))
+    assert result.both_side_conflicts["H-044B"] == 1
+    earlier_side = "short" if side == "long" else "long"
+    assert [(s.signal_index, s.side) for s in result.signals["H-044B"]] == [
+        (21, earlier_side),
+        (22, earlier_side),
+        (23, "long"),
+        (23, "short"),
+    ]
 
 
 _H4_PIVOT: tuple[Bar, ...] = (
