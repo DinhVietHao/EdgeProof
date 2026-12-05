@@ -640,3 +640,62 @@ counts by side, H-042 and H-043 anchor lags, pool sizes and overlap-tagged
 signal counts by side, blocked and inconclusive flags, replicate scores
 and closed, placed and busy-skipped counts, exceedance count, p,
 median, root seed and k.
+
+## §14 Card verdicts
+
+`engine.cards.card_verdicts(candles, family, inputs)` evaluates one ordered
+family of versioned hypothesis IDs, such as `H-041@R11`. Include superseded
+versions declared in the family. Each ID supplies a ×1 card run, its
+baseline result, a book-claim status, and a ×2 card run on the same H1 candles.
+Raise `ValueError` for duplicate IDs in the family or inputs, missing inputs,
+or inputs outside the family. The family size M includes every declared ID.
+Return frozen per-card results in declaration order without reading datasets
+or running cards, controls, or book checks.
+
+### Sample and yearly stability
+
+- **V1 sample.** Use the ×1 card run's SL and TP closes with the same net R
+  values as the card baseline score (§13 Card baselines). Record trade count
+  n, mean net R m, and sample standard deviation sd with denominator n − 1.
+  The mean is absent at n = 0 and sd is absent at n < 2.
+- **V2 sample rule.** An empty sample is inconclusive. A nonempty sample with
+  m ≤ 0 fails. With m > 0, the result is inconclusive if n < 100 or
+  n < 4 × (sd / m)². Otherwise it passes. Equality at either threshold
+  satisfies that threshold. Report the required n as the greater of 100 and
+  4 × (sd / m)² when both m > 0 and sd is defined.
+- **V3 yearly stability.** Assign each V1 trade to the ET session year of
+  its entry fill (§10 Clock map and D1/W1/H4 bars). Complete years are
+  strictly between the ET session years of the first and last data bars.
+  A qualifying year is complete and has at least 10 trades. A year is
+  positive when its mean net R is strictly positive.
+  - Check (a) is inconclusive with fewer than eight qualifying years. With
+    at least eight, it fails if five times the positive qualifying year
+    count is less than three times the qualifying year count. Otherwise it
+    passes, including a positive share of exactly 60%.
+  - Check (b) pools all V1 trades in the last three complete years, including
+    years below the qualifying count. It is inconclusive with fewer than
+    10 trades, fails with a mean net R of zero or below, and passes with a
+    positive mean net R.
+  - V3 takes the worst of (a) and (b). For each year report the trade count,
+    mean, and complete, qualifying, positive and gap flags. A gap is more
+    than 96 elapsed hours between consecutive data bars. Flag the ET session
+    year of the later bar. Keep flagged years eligible for both checks.
+
+### Baseline, book claim and verdict
+
+- **V4 baseline and Holm.** Use each card's raw baseline p from §13. Set
+  p used to 1 if its baseline is blocked or inconclusive, or if V2 is
+  inconclusive. Sort the whole family by p used ascending, retaining
+  declaration order at ties. At one-based rank i, Holm adjusted p is the
+  running maximum through i of `min(1, (M − j + 1) × p_used(j))`, where j is
+  the rank of each term. Reject when adjusted p ≤ 0.05. Report raw p, p used,
+  rank, adjusted p and status. A card whose p was set to 1 by an inconclusive
+  source is inconclusive. For other cards, rejection passes and
+  nonrejection fails.
+- **V5 book claim.** Accept `pass`, `fail`, `inconclusive`, `report_only` or
+  `not_run` as input. Count `not_run` as inconclusive and omit `report_only`
+  from the worst-of. Report the original input and its resulting status.
+- **V6 card verdict.** Take the worst of V2, V3, V4 and V5 in severity order
+  `fail`, `inconclusive`, `pass`. Report every contributing check at the
+  verdict's severity. Carry the ×2 SL/TP trade count and mean net R as report
+  fields. The ×2 fields have no effect on any status.
