@@ -48,7 +48,7 @@ Tools: Python via `uv` (ruff, mypy --strict, pytest); TS via `pnpm` (eslint, tsc
 - At the end, put `git diff --stat` and the staged file list in the report.
 
 ## Git
-- Branch from `develop`: `<type>/<part>/<short-desc>`; type ∈ feat, fix, refactor, chore, docs, test, perf; part ∈ engine, api, worker, web, infra, repo.
+- Branch from `develop`: `<type>/<part>/<short-desc>`; type ∈ feat, fix, refactor, chore, docs, test, perf, ci (`ci` only when every changed file is under `.github/workflows/`); part ∈ engine, api, worker, web, infra, repo.
 - Stage explicit paths only; review the staged diff before commit.
 - One Conventional Commit (English) per verified task: `type(part): summary` + body (what, why).
 - Never amend, rebase, or force-push. Sync with `git merge develop`.
