@@ -20,16 +20,830 @@
 ## §3 Reference strategy (port of trading-copilot, H1 XAUUSD)
 - Signal: SMA10 crosses SMA21 on close (bull: prev fast ≤ prev slow and fast > slow; bear mirrored).
 - VSA (rolling 20 bars, excluding current): volume climax >2.0×avg, high >1.3×, low <0.7×; spread wide >1.5×, narrow <0.7×; close position ≥0.66 near-high, ≤0.33 near-low; trend = close[i-1] vs close[i-6], ±0.1% threshold.
-  Bull-supportive: no_supply (bear bar, low vol, narrow, downtrend), selling_climax (climax, wide, downtrend, close near-high), stopping_volume (downtrend, high/climax vol, close not near-low). Bear-supportive: no_demand (bull bar, low vol, narrow, uptrend), buying_climax (climax, wide, uptrend, close near-low).
+  Bull-supportive: no_supply (not a bull bar: close ≤ open, so a doji qualifies; low vol, narrow, downtrend), selling_climax (climax, wide, downtrend, close near-high), stopping_volume (downtrend, high/climax vol, close not near-low). Bear-supportive: no_demand (bull bar: close > open; low vol, narrow, uptrend), buying_climax (climax, wide, uptrend, close near-low).
 - Trade only if a supportive VSA bar exists in bars [i-8, i] and ATR14(Wilder) > 0.
 - Geometry (advanced): entry = close; if |close − SMA10| > 1.6×ATR → limit at bar midpoint. SL 2.5×ATR, TP1 2.5×ATR (close half), TP2 5.5×ATR. Breakeven when close moves ≥ 1.2×current ATR in favor.
 - Risk 2% of balance if with SMA200 trend, else 1%; min lot 0.01; contract 100; cost (0.30 spread + 0.15 slippage) × 100 × lot per exit. Max hold 120 bars, max pending 12 bars.
 - Per-bar order: pending fills → active (SL check, breakeven, TP1, TP2, max hold) → new signal.
 - HTF filter variant: keep signal only if H4 and D1 SMA10/21 bias (from previous closed group of 4 / 24 H1 bars) both match direction.
-- Slicing: 125,206 H1 bars split into 10 slices of N//10 (last takes remainder); indicators recomputed per slice; simulation starts at bar 200.
+- Slicing: 125,206 H1 bars split into 10 slices of N//10 (last takes remainder); signal indicators recomputed per slice (HTF bias groups use the full dataset, see Parity quirks); simulation starts at bar 200.
+  A slice shorter than 250 rows is an error (trading-copilot skipped such windows; the parity dataset has none; D-072).
+- Parity parameters (parity mode; trading-copilot ee60ee3; D-061):
+  - P1 Starting balance: 1,000 account units per pass.
+  - P2 Lot = balance × risk% / (|entry − SL| × 100), with the balance at market creation or limit fill; floor 0.01; no lot step, rounding or maximum. TP1 closes exactly half the current lot, which may be below 0.01.
+  - P3 SL/TP distances use Wilder ATR14 at the signal (crossover) bar (first TR = high − low; seed = mean of the first 14 TRs); they are fixed at signal time and kept unchanged when a limit fills.
+  - P4 Stretched entry when |close − SMA10| > 1.6×ATR (strict): limit price = low + 0.5 × (high − low) of the signal bar (this arithmetic order), no offset. It can fill at that price on bars i+1 … i+12 inclusive (buy: low ≤ price; sell: high ≥ price); untouched after bar i+12, it expires.
+  - P5 Per bar for an open position: existing SL first (touch closes the whole remaining lot at the SL price); then breakeven (close moved ≥ 1.2×current ATR in favor → SL = entry, first tested on the next bar); then TP1 half-close; then TP2 closes the remainder. TP1 and TP2 may both fill on the bar that set breakeven.
+  - P6 Each slice, and each raw or filtered pass, starts independently: balance 1,000, peak reset, no pending or open orders; P&L compounds within the pass; at slice end, pending orders and any remaining open lot are discarded without liquidation and enter neither the trade count nor PF; P&L already realized by TP1 on such a position stays in balance and drawdown.
+- Parity quirks (parity mode only; production follows §1):
+  - Market entries fill at the signal bar's close (bar i) and are first managed on bar i+1.
+  - A breakeven stop set on a bar is not checked on that bar.
+  - Stops fill at the stored level even when a bar opens beyond it; fixed cost (0.30 + 0.15) × 100 × lot on every exit, including partial and breakeven exits; no swap; no commission.
+  - Limit fills are managed on their fill bar (holding age 1); market positions reach age 1 on the next bar; at age 120 the remainder closes at the bar close.
+  - No cap on concurrent pending or open orders; pending fills are sized before same-bar exits update the balance; market entries are sized after them.
+  - SMA200 master trend is bull only if close > SMA200 (strict); equality, and an unavailable SMA200 (the close is used in its place), count as bear. So at equality a short is with the trend (2%) and a long is against it (1%).
+  - HTF groups of 4 / 24 H1 rows are anchored at the first CSV row of the full dataset and continue across slices; an unavailable SMA gives no bias; fast = slow counts as bear.
+  - Timestamps stay CSV strings (dots → hyphens), no timezone; HTF bias joins by exact string.
+  - A pass stops at the next loop check once balance ≤ 0.
+  - Metrics: a trade is a fully closed position; PF = sum of closed-trade net P&L > 0.01 divided by |sum of net P&L < −0.01| (values in [−0.01, 0.01] are excluded from both sums but still counted as trades); if the loss sum is 0, PF = ∞ when the profit sum > 0, else 0; maxDD uses realized balance after each bar; mean PF averages unrounded slice PFs with infinite PF counted as 0; worst maxDD = largest slice maxDD.
 
 ## §4 Parity reference values (from trading-copilot code, run 2026-11-30)
-Source: trading-copilot commit unknown, data file names and sha256 unknown — record them in the first engine data-loader task before parity is claimed.
+Source: trading-copilot commit ee60ee3b8fe7d242bba1b906313cc0a9328d08a0, script apps/backend/src/modules/pattern-detector/backtest/pattern-geometry-htf-filter.backtest.ts, run from apps/backend with the lockfile's tsx 4.22.5 on Node v24.22.3; data apps/backend/data/XAU_1h_data.csv (125,206 rows), sha256 32134013556e938925f0cc696794838178d1feb00ead86d26f7e1313e7da121f. Reproduced 2026-12-01: two byte-identical runs; every value below matches (D-061).
 Raw, per slice — PF: 0.90 1.11 1.36 0.97 1.00 1.06 0.99 0.82 1.01 1.69 | trades: 219 264 222 200 197 203 164 224 198 143 | mean PF 1.09 | worst maxDD 42.5%.
 HTF-filtered — PF: 1.43 1.37 1.09 1.26 1.64 1.25 1.32 1.09 0.72 2.21 | trades: 61 61 77 51 41 50 45 60 50 47 | mean PF 1.34 | worst maxDD 21.3%.
-Parity tolerance: PF ±0.01, trades exact. Parity mode reproduces trading-copilot quirks (no gap fill, no swap, fixed cost); after parity passes, the production mode enables §1 items 4–5 and gets its own golden.
+Parity tolerance: PF and mean PF ±0.01, trades exact, worst maxDD ±0.05 percentage points (D-072). Parity mode reproduces trading-copilot quirks (no gap fill, no swap, fixed cost). Production mode must follow §1 items 4–5. Add a production-mode golden only after the parity golden passes.
+
+## §5 Data and indicators
+- Candles: ts as minute-resolution datetime without timezone; open, high, low, close, volume as float64; metadata volume_kind (tick | real | unknown), timezone (caller-supplied name, or unknown) and source sha256. Every Candles instance holds equal-length, read-only arrays (D-064).
+- Loader (fail closed): header `Date;Open;High;Low;Close;Volume`, Date `YYYY.MM.DD HH:MM`, finite numbers, strictly increasing timestamps, high ≥ max(open, close), low ≤ min(open, close), volume ≥ 0. Registered datasets also match sha256 and row count. Missing bars are not filled.
+- Registered datasets are read from the directory passed by the caller, by default `EDGEPROOF_DATA_DIR`, and never committed.
+- Parity dataset `XAU_1h_data.csv`: volume_kind tick, inferred (spot gold trades OTC; trading-copilot notes describe OANDA tick volume); source feed unknown — Hào. Timezone unknown — Hào.
+- Indicators (production): SMA; WMA with weights 1…n oldest to newest; EMA seeded with the SMA of the first n values, α = 2/(n+1); RSI with Wilder smoothing seeded with the mean of the first n changes (avg loss 0 → 100; no gain and no loss → 50); ATR with Wilder smoothing, TR[0] = high − low, seeded with the mean of TR[1..n], first value at index n. SMA sums each window oldest to newest, one addition at a time (left fold), not pairwise or compensated (D-068). Warm-up values are NaN. SMA, WMA, EMA and RSI allow leading NaN input and reject NaN after the first valid value; true range and ATR reject any NaN. ATR needs more than n bars; with n or fewer, both seeds return all NaN. Wilder seeds (RSI, ATR) are summed left to right.
+- Parity ATR: seed = mean of TR[0..n−1], first value at index n−1 when there are more than n bars (§3 Reference strategy, P3). Indicator parity check against trading-copilot formulas: max abs diff ≤ 1e-9 and identical decision signs.
+
+## §6 Simulator
+
+`engine.sim.run(candles, intents, atr, config)` accepts market and limit
+`OrderIntent` values and `StopIntent` values sorted by candle index, retaining
+input order within a bar. It ignores and counts intents before `start_bar` and
+rejects out-of-range indices. Entry sides use `Direction`. Market and limit
+kinds use `EntryKind`. `SimConfig` contains `CostModel` and `LotRules`. ATR
+and per-bar spread, swap and rollover arrays match candle length. `BoolArray`
+is the rollover mask type.
+
+| Field | `SimConfig.parity()` | Production |
+| --- | --- | --- |
+| `start_balance` | 1000 | Explicit positive account balance |
+| `sizing_balance` | `None` | `None` uses realized balance at each fill. A finite positive value supplies a fixed sizing balance in account units. |
+| `stop_on_ruin` | `True` | Stop before a bar when realized balance is nonpositive. `False` allows processing through the last bar. |
+| `contract_size` | 100 | Explicit positive units per lot |
+| `start_bar` | 200 | Explicit first simulated bar index |
+| `max_hold_bars` | 120 | Explicit positive holding period or `None` for no holding cap |
+| `max_pending_bars` | 12 | Explicit positive pending period |
+| `breakeven_atr_multiple` | 1.2 | Explicit nonnegative threshold |
+| `market_fill` | `signal_close` | `next_open` |
+| `gap_fill` | `at_level` | `at_open` |
+| `costs` | Spread 0.30, slippage 0.15, zero commission and swap, no rollover mask | Explicit spread (scalar or per bar), slippage, commission, signed swap rates (scalar or per bar for each side), and optional rollover mask |
+| `lots` | Minimum 0.01, no step or cap, `allow` for partials | Explicit minimum, optional step and cap, and `allow` or `skip` for partials |
+| `max_open` | `None` | Optional combined cap on open positions and pending orders |
+| `end_of_data` | `discard` | Explicit `discard` or `close_at_last_close` |
+
+1. If `stop_on_ruin` is `True`, stop before processing a bar when balance is
+   nonpositive.
+2. Fill pending orders in creation order. Markets fill at the next open and
+   limits at their fixed price on a touch. The limit's final eligible bar is
+   the signal bar plus `max_pending_bars`. Check the touch before expiring it.
+   Stop entries follow the next-bar rules below.
+   For every fill, including signal-close entries, reject the order before
+   sizing if its price is at or below SL for a long or at or above SL for a
+   short, or if per-lot risk (absolute fill-to-stop distance × contract size)
+   fails the `> 0` check. Increment `rejected_at_fill` without opening a
+   position, recording an exit, or changing balance. Size other fills as
+   sizing basis × risk fraction / per-lot risk. Use `sizing_balance` when
+   supplied and the current realized balance otherwise. With a configured step,
+   compute
+   `n = floor(Fraction(lot) / Fraction(str(step)) + Fraction(1, 10**9))`
+   and use `float(n × Fraction(str(step)))`.
+   Then cap at `max_lot` if configured and raise to `min_lot`. The cap also
+   applies when a valid fill is close to SL.
+   For a non-finite raw lot, skip the step floor and use the configured
+   `max_lot` before applying `min_lot`, or raise `ValueError` if no cap exists.
+3. Manage open positions in position creation order. Pending fills start at
+   age one. Limit, SL, and TP touches include equality. Check the existing
+   SL first. `at_level` exits at SL. With `at_open`, use the open only if it
+   is strictly below SL for a long or strictly above SL for a short, and use
+   SL otherwise. For market and limit entries, then set breakeven if the
+   favorable close move reaches the configured multiple of current ATR. NaN ATR
+   prevents a breakeven adjustment. Test the adjusted stop from the next
+   bar. At TP1 close exactly half under `allow`. Under `skip`, apply the same
+   step floor to half if a step is configured and retain the whole lot if that
+   half is below the minimum. Check TP2 next. Stop-entry positions use a single
+   full target after the SL check. All targets fill at their levels, including
+   on a more favorable open. After the target checks, close at the executable
+   bar close when holding age reaches a configured maximum. Increment the age
+   of survivors.
+   Apply rollover swap to positions that survive management.
+4. Process new intents. Count intents skipped by the open-plus-pending cap.
+   Signal-close entries are sized at
+   that close and first become eligible for management (at age one) and swap
+   on the next bar. A next-open market intent on the last bar
+   counts as expired.
+
+Market and limit exits, including partials, immediately update balance by gross P&L less
+`(spread_at_exit + slippage) × contract_size × closed_lot +
+commission_per_lot × closed_lot`. Stop entries incorporate spread in execution
+prices, so their exits charge only `slippage × contract_size × closed_lot +
+commission_per_lot × closed_lot`. Each marked rollover adds the signed per-lot
+swap rate for the position's side × remaining lots to balance and the
+position's P&L. Use the scalar rate or the array element at the rollover bar
+index. Each per-bar rate array is one-dimensional, contains finite float64
+values and has one value per candle. `cost_free` is true when all monetary cost
+components are zero.
+
+At the end, expire pending orders as described under Order events.
+`discard` returns remaining positions as
+`OpenPosition` snapshots and keeps realized P&L in balance.
+`close_at_last_close` closes remaining lots at the last simulated executable close with
+the usual exit cost, including after an early balance stop. `stopped_at_bar`
+is the index of the first bar skipped due to nonpositive balance, or `None`
+if no bar was skipped for that reason. `SimResult` holds the realized balance
+after each simulated bar, with NaN for bars before the start or left unsimulated by
+an early stop. It also holds final balance, counters, configuration, and one
+`TradeRecord` per fully closed position. Each record aggregates its
+`ExitFill` values and any swap. Exit reasons are `sl`, `breakeven_sl`, `tp`,
+`tp1`, `tp2`, `max_hold`, and `end_of_data`. The R-multiple is net P&L divided by initial
+price risk × contract size × initial lots.
+`SimResult.equity` holds, at every bar where `balance` is written, that balance
+plus the gross floating P&L of lots still open at the executable bar close
+((close − entry) × side × contract size × remaining lots). Pending orders add
+nothing, and positions dropped by `discard` stay in the last bar's equity.
+Trade records and open positions carry MFE and MAE in price units (≥ 0). Each
+managed bar before the final exit adds its full executable high and low. The
+final exit bar adds only the exit price (D-074).
+
+### Policy runs
+
+`engine.sim.run_policy(candles, policy, atr, config)` takes a `Policy`
+implementing `on_bar(bar, events) -> Sequence[Intent]`. At each processed bar
+from `start_bar`, handle pending fills and ordinary expiries in pending-order
+creation order, manage open positions, apply rollover swap, then call the
+policy before processing new intents. Pass all events emitted since the
+previous call in processing order. This includes the previous bar's submission
+events, such as `placed` and `skipped_busy`, before the current bar's events.
+
+Every returned intent must have the current bar as its signal index. Invalid
+indices raise `ValueError`, including a stop intent on the final candle. Process
+the intents in returned order and assign zero-based indices in submission order
+across the run. When the run stops, terminal expiry and close-out events are
+recorded in `SimResult.events`. The callback runs only on processed bars.
+`ignored_intents` is always zero. For sorted precomputed intents with no
+signal before `start_bar`, returning the same intents in order on their signal
+bars produces the same `SimResult` as `run()`.
+
+### Stop entries
+
+`StopIntent` takes the direction, zero-based signal bar `s`, bid-side
+`entry_level` and `stop_level`, positive `target_multiple` (`k`), and
+`risk_fraction`. Levels and multiples must be finite. A long entry is above
+its stop and a short entry is below its stop. The signal index must satisfy
+`0 ≤ s < candle_count − 1`. Invalid inputs raise `ValueError`.
+
+Candles are bid OHLC. At placement, use spread on bar `s` to set the long
+ask trigger to `entry_level + spread_s` and the short ask SL to
+`stop_level + spread_s`. The long SL and short trigger stay at their bid
+levels. Compare ask levels with bid OHLC plus the spread of the bar being
+tested. Compare bid levels directly with bid OHLC. Equality counts.
+
+| Execution rule | Long | Short |
+| --- | --- | --- |
+| Entry at the open if through or at the trigger | Ask open ≥ trigger | Bid open ≤ trigger |
+| Otherwise enter at trigger on touch | Ask high ≥ trigger | Bid low ≤ trigger |
+| Protective SL touch | Bid low ≤ SL | Ask high ≥ SL |
+| Full target touch | Bid high ≥ target | Ask low ≤ target |
+
+Only bar `s + 1` is eligible. An untouched stop expires on that bar even
+if `max_pending_bars` is larger. The bid-level ordering validated at intent
+construction makes stop-intent `R` positive. `R = abs(fill − SL)` is the
+initial risk per unit, including spread once. Use it for sizing and the
+R-multiple denominator.
+Reject a fill with nonpositive risk, or with a nonfinite per-lot risk or
+target. The full target is `fill + k × R` in bid prices for a long and
+`fill − k × R` in ask prices for a short.
+
+Starting on the fill bar, test SL first and use `gap_fill` with the bid open
+for a long or ask open for a short. Then test the target, exiting the full
+position at the target price with reason `tp`. Breakeven is disabled for
+stop-entry positions regardless of the ATR setting. The fill bar counts as
+age one for `max_hold_bars`. Holding-period and end-of-data closes, equity,
+and excursions use bid prices for longs and ask prices for shorts. The
+configured end-of-data policy applies. Cost stress (§9 Cost stress) replays
+the same stop intents and derives levels using the doubled spread input.
+
+### Order events
+
+`SimResult.events` lists events in processing order for both intent types.
+Each event carries its kind, the intent's zero-based position in the input
+sequence for `run()` or in submission order for `run_policy()`, and the event
+bar. `placed` marks submission. `filled` records
+the entry price. Each placed intent has exactly one subsequent terminal
+event, either `filled`, `expired`, or `rejected`. A rejection discovered
+at fill follows `placed` and records the reason, such as `nonfinite_geometry`
+or `nonpositive_risk`. The combined cap (`max_open=1` for card runs) emits
+`skipped_busy` for an intent arriving while the cap is full. That intent
+has no placement or terminal event.
+
+Ordinary expiries record their existing bar without a reason. When a run
+ends with pending orders, emit `expired` for each in input order at the
+last processed bar. The reason is `balance_stop` if a bar was skipped
+because the balance was nonpositive, or `end_of_data` when data runs out.
+`expired_orders` counts only ordinary expiries.
+
+`closed` records a full close with its price and reason. For stop-entry
+positions, the close reasons are `sl`, `tp`, `max_hold` and `end_of_data`.
+
+## §7 Slicing and metrics
+
+`engine.slicing` returns one-based slice numbers with end-exclusive row bounds
+and applies those bounds to all candle columns. `engine.passes` runs the raw
+and HTF-filtered reference simulations independently for each slice, applying
+the same bounds to per-bar spread, rollover, and long and short swap arrays. Both
+passes use the same slice-local ATR and retain HTF alignment to the first row
+of the full dataset.
+
+`engine.metrics` summarizes closed trades and the realized balance after each
+simulated bar. `MetricsConfig.parity()` selects the PF band and mean PF policy
+from §3. PF sums trade P&L left to right in close order, and mean PF sums
+unrounded PFs left to right in slice order. MaxDD seeds its peak with the
+starting balance and skips NaN bars. Drawdown input must be finite or NaN (NaN
+bars are skipped); an infinite balance or a start balance that is not finite and
+positive raises ValueError (D-072). Worst maxDD is the largest slice maxDD.
+Equity maxDD applies the same rule to `SimResult.equity`. `trade_stats` reads closed trades in close order and reports count, win rate (net P&L > 0), average winning and losing R, expectancy R, breakeven win rate |avg loss R| / (avg win R + |avg loss R|), sample SD of R, t = expectancy / (SD / √n), required trades ⌈4 · (SD / expectancy)²⌉ when expectancy > 0 and SD > 0, and pooled PF over all trades with no band (at least one win and no losses → infinite, flagged; no wins and no losses → NaN). A sample is adequate when n ≥ 30 and t ≥ 2 (`StatsConfig.default()`). Production results are read in R; `MetricsConfig.parity()` serves parity only (D-074).
+`trade_stats` and `excursion_r` compute every value exactly from the float inputs in rational arithmetic and round each reported float once, square roots included; a value beyond the float range raises ValueError (D-074).
+
+## §8 Random-entry baseline
+
+`engine.baseline.random_baseline` runs the strategy once and uses closed-trade
+expectancy R from `trade_stats` with `StatsConfig.default()` as the strategy
+score `s`. A NaN strategy score raises `ValueError`. Match the count `n` of
+strategy intents at or after `start_bar` and take their direction and risk
+fraction pairs in input order. Eligible bars are in ascending order from
+`start_bar` through the penultimate candle, with finite, positive ATR. Fewer
+than `n` eligible bars raise `ValueError`.
+
+Generate `k` child seeds with `SeedSequence(root_seed).spawn(k)`. For each child,
+use `default_rng` to choose `n` eligible bars without replacement and sort the
+chosen bars. Next draw a permutation of the `n` pairs and assign them to those
+bars in order. For an assigned bar `i` with pair (direction, risk fraction),
+let `entry = float(close[i])`, `a = float(atr[i])` and `sign` be +1 for long
+and −1 for short. Submit a market intent with `limit_price=None`, that
+direction and risk fraction, `stop_loss = entry - sign * (a * stop_atr_multiple)`,
+`tp1 = entry + sign * (a * tp1_atr_multiple)` and
+`tp2 = entry + sign * (a * tp2_atr_multiple)`, using the shared candles, ATR
+and simulator configuration.
+
+Calculate each baseline score with the same closed-trade expectancy. Treat a
+NaN baseline score as positive infinity for the median and comparisons. The
+median is `statistics.median` of the `k` scores after that substitution, the
+mean of the two middle values when `k` is even.
+Count `c` baseline scores greater than or equal to `s` and report the p-value
+`(1 + c) / (k + 1)`. The strategy beats the baseline median when `s` exceeds
+that median. An edge additionally requires `(1 + c) × 20 ≤ k + 1`, the exact
+form of p ≤ 0.05 (D-076).
+
+## §9 Cost stress (D-077)
+
+`engine.cost_stress.stressed_costs(costs)` returns a new `CostModel` with
+factor 2 on spread (scalar or per-bar array), slippage, commission per lot,
+and negative swap rates. For a per-bar swap array, double each negative
+element and keep each zero or positive element. Scalar swap credits, zero
+rates and the rollover mask are unchanged. A doubled value must be finite
+or the function raises `ValueError`.
+
+`engine.cost_stress.cost_stress(candles, intents, atr, config)` runs the
+simulator twice with the same candles, intents and ATR: once with `config` (×1)
+and once with its costs replaced by `stressed_costs(config.costs)` (×2). It
+returns both `TradeStats` (`StatsConfig.default()`), both `stopped_at_bar`
+values and `passes`. `passes` is true only when the ×2 expectancy in R is
+greater than zero and the ×2 run did not stop on balance; a NaN expectancy
+fails. A config with no cost that ×2 increases raises `ValueError`. This occurs
+when there is no positive spread, slippage or commission, and neither side
+has a negative swap rate at a marked rollover bar. The unit is the run the
+caller supplies; per-slice results are informational. The random-entry
+baseline (§8) runs at ×1. Swap is part of R and is not reported separately.
+
+## §10 Clock map and D1/W1/H4 bars
+
+`engine.clock` uses a provisional clock for naive labels from `XAU_1h_data.csv`.
+Feed identity and label meaning (Q9) are **unknown — Hào**. The current
+assumption is that labels mark H1 opens (`LABEL = "open"`).
+
+- Before raw `2020-10-25 00:00`, subtract seven hours without consulting a
+  timezone database. From that cutoff onward, interpret the raw label as
+  `Europe/Athens` wall time and convert with `zoneinfo` to `America/New_York`.
+  The result is naive ET wall time. Raise `ValueError` for an ambiguous or
+  nonexistent Athens label, or one that maps to the weekend closure from
+  Friday 17:00 ET inclusive to Sunday 18:00 ET exclusive.
+- An H1 open at or after 17:00 ET belongs to the following calendar date.
+  That date keys D1, so a Sunday evening open belongs to Monday. W1 covers
+  Monday–Friday session dates and uses that Monday's date as its key.
+- `build_h4` exposes `session_dates`, a NumPy `datetime64[D]` array with
+  the D1 key for each H1 row. `session_dates_at(session_dates, indices)`
+  maps an integer index array to dates with the same shape, for example to
+  recover the session dates of entry fills. It raises `ValueError` for
+  non-integer, negative, or out-of-range indices.
+- The builder raises `ValueError` unless ET H1 opens are strictly increasing
+  and on whole hours with zero minutes, seconds, and microseconds. With
+  whole-hour opens, the latest possible H1 open on a D1 session date is
+  16:00 ET, so every constituent has closed by the scheduled 17:00 ET close
+  of its D1 and W1 bars.
+- H4 groups H1 bars by session date and block index
+  `k = ((ET open hour − 17) mod 24) // 4`, where `k` ranges from 0 to 5.
+  Block `k` opens at 17:00 ET on the day before the session date plus
+  `4k` hours. The six ET opens are 17:00, 21:00, 01:00, 05:00, 09:00,
+  and 13:00. Block 0 normally contains the 18:00, 19:00, and 20:00 opens
+  because of the daily break. A valid Mon–Thu 17:00 open joins block 0 of
+  the next session.
+- Each D1, W1, and H4 bar has the first H1 open, highest high, lowest low,
+  last H1 close, summed volume, inclusive zero-based first and last H1
+  indices, and `n_h1`. H4 also has the session date (`period_start`),
+  `block_index`, and `scheduled_close`. Empty periods are omitted. Partial
+  periods retain their actual `n_h1`.
+- H1 bar `i` closes at its ET open plus one hour. `last_closed_d1[i]` and
+  `last_closed_w1[i]`, along with `last_closed_h4[i]`, point to the latest
+  represented period in the corresponding timeframe whose scheduled close
+  is at or before that H1 close, or `-1` if no such period exists. The D1
+  close is 17:00 ET on the session date. The W1 close is 17:00 ET on that
+  week's Friday. H4 closes four ET wall-clock hours after its scheduled
+  open, with block 5 closing at 17:00 ET on the session date. US DST
+  transitions occur on Sunday at 02:00 ET during the weekend closure.
+  Outages and early closes leave scheduled times unchanged.
+
+## §11 Card signals (batch 1)
+
+D-086 and the R11c research package define the candle-only primaries
+H-041@R11, H-042@R11, H-043@R11, H-044A@R11 and H-044B@R11.
+
+### H-001 three-bar swing
+
+- Compute state after each bar on H1 and on the ET H4 bars from §10. State
+  starts undefined (0). With at least three previous bars, a high strictly
+  above their highest high is an up-break and a low strictly below their
+  lowest low is a down-break. One break sets the direction (UP = 1,
+  DOWN = −1). Neither break preserves the state.
+- An outside bar breaks both levels. From UP or DOWN, it turns the state
+  only when its close moves strictly in the new direction relative to
+  the previous close. From undefined, a higher close sets UP and a lower
+  close sets DOWN. Mark an outside bar that leaves the state unchanged.
+- A pivot low is the minimum low from the turn to DOWN through the turn to
+  UP, inclusive. A pivot high is the maximum high from the turn to UP
+  through the turn to DOWN, inclusive. An extreme tied across several
+  bars uses the first index. The opposite turn confirms the pivot. For H4,
+  the confirming block is visible when its scheduled close is at or before
+  the H1 signal bar's close.
+
+### Common signal rules
+
+- Bullish means close > open, bearish means close < open, and a doji has
+  neither colour. Range is high − low. A zero-range bar qualifies as
+  neither a trend bar nor a signal bar.
+- At each signal bar s, use its Wilder ATR(14) with the production seed.
+  A NaN ATR suppresses the signal. On bid prices, enter long at
+  high(s) + 0.02 × ATR(s) with a stop at low(s) − 0.02 × ATR(s).
+  Enter short at low(s) − 0.02 × ATR(s) with a stop at high(s) + 0.02 × ATR(s).
+- The H1 swing state after the setup's anchor must be UP for a long or
+  DOWN for a short. An undefined state suppresses the signal. If a card
+  qualifies in both directions on the same bar, emit both (long before short)
+  and count one conflict for that card; candle-only detection does not resolve it.
+
+### H-041 failed congestion breakout
+
+An inside bar closes within the previous bar's range, including both edges.
+Congestion is a run of at least three consecutive inside bars. The first bar
+after that run breaks out when its close is strictly outside the immediately
+preceding bar's range. The anchor is the bar before the breakout. The next
+bar signals in the opposite direction to the breakout if its candle colour
+matches that direction. Its strength is `strong` for a body at least as large
+as the breakout body, `medium` for a smaller body above half that size,
+or `weak` for a body at most half that size.
+
+### H-042 congestion zone retest
+
+- Fix the zone when the congestion ends. Its bounds are the minimum and
+  maximum closes of the inside bars. Live overlapping zones merge,
+  including edge contact. The union records its parents and requires a
+  fresh breakout on a later bar.
+- The first later bar with low > top breaks out long. A bar with
+  high < bottom breaks out short. Anchor to the breakout bar and allow
+  signals through breakout index + 50. An unbroken zone has no expiry.
+- A bar beyond the opposite edge (high < bottom for a long zone, or
+  low > top for a short zone) flips a broken zone. This invalidation bar
+  becomes the anchor and starts a new 50-bar life for the opposite side.
+  A later invalidation kills the flipped zone. A merged zone may flip once.
+  Expired and killed zones are excluded from merges. On a bar that fixes a
+  zone, process expiry and directional changes of existing zones, then
+  merge, then evaluate signals.
+- A retest touches when low ≤ top and high ≥ bottom. A long retest needs
+  at least one of these patterns. The short predicates mirror the prices,
+  colours and wick direction.
+
+  - `engulfing` needs a bearish predecessor and a bullish signal bar with
+    open ≤ prior close, close ≥ prior open, and a strictly larger body.
+  - `piercing` needs a bearish predecessor and a bullish signal bar with
+    open < prior low and close > the midpoint of the prior body.
+  - `pin_bar` needs a lower wick at least twice the body and at least
+    60% of the range, with any candle colour. The lower wick is
+    min(open, close) − low.
+
+- For each side, select the most recently fixed or merged zone among the
+  live, broken or flipped, unexpired, touched zones with matching anchor
+  state. Include all matched pattern tags and add `merged` and `flipped`
+  as applicable.
+
+### H-043 failed counter-trend bars
+
+A trend bar has a body strictly greater than half its range. For a long
+signal, find the maximal run of one or more bearish trend bars ending on
+the preceding bar. Each run bar needs a range at least half its own ATR(14).
+The anchor immediately precedes the run. The signal bar needs a strictly
+lower low than its predecessor and must fall outside the bearish trend-bar
+predicate. Tag a bullish trend signal bar `full_reversal`. The short signal
+mirrors the colours and uses highs.
+
+### H-044 shrinking and growing pullbacks
+
+- For longs, three consecutive bars p1, p2, p3 form a pattern when both
+  low extensions are positive. Extension e2 = low(p1) − low(p2), and
+  e3 = low(p2) − low(p3). H-044A requires e3 < e2 and keeps the limit at
+  low(p3). H-044B requires e3 > e2. Each immediately following bar with
+  an extension strictly larger than the preceding one joins and moves
+  the limit to its own low. The first non-joining bar closes the pattern
+  to further joins.
+- The anchor is p1 − 1. Kill the pattern before testing the signal if the
+  current high < its limit. A surviving pattern can signal on a bullish
+  bar or a bar with a lower wick at least half its range. H-044A can signal
+  on p3. H-044B excludes every bar in the pattern and requires a visible
+  H4 pivot low at the signal. The pattern's minimum low must be at or
+  above that pivot.
+- The short predicates mirror prices, extensions, H4 pivots and colour.
+  Include every eligible pattern for the side, newest first, with the
+  newest pattern's anchor recorded on the signal.
+
+## §12 Card runs
+
+`engine.cards.run_card(card, candles, signals, atr, config)` takes the batch
+from `batch1_signals` and runs one card with a fresh policy on `run_policy`
+(§6 Simulator). The policy consumes simulator events in order before it
+evaluates that bar's signals. It uses the signal's bid entry and stop in a
+`StopIntent` for the next bar, with 1% of the sizing basis at risk and a
+single full target at 2R. Count each final-bar signal in `no_next_bar` and exclude it
+from lifecycle selection.
+
+### Execution costs and preset (D-089)
+
+`card_costs(candles, session_dates)` builds the ×1 costs using the dates
+from `build_h4` (§10 Clock map and D1/W1/H4 bars). Use a flat spread of
+0.30 and slippage of 0.15 in price units, with zero commission. Mark bar i
+for rollover when bar i + 1 exists and has a different session date. The
+last data bar is unmarked. Short swap is zero. On a marked bar, long swap
+per lot is −(0.075 × bid close[i] × contract size / 365), multiplied by
+three when bar i's session date is Wednesday. Long swap is zero on other
+bars. A multi-day data gap or holiday produces one rollover charge at the
+observed session transition.
+
+`card_sim_config(costs)` starts at bar zero with 10,000 in balance, a fixed
+sizing balance of 10,000, and 100 units per lot. With `stop_on_ruin=False`,
+the run processes through the last bar even if balance is nonpositive.
+Balance and equity metrics use fixed-risk, non-compounding sizing. The minimum
+lot can raise initial money risk above the 1% target. Net R per trade is
+independent of lot size because both net P&L and initial money risk scale by
+lot size. The minimum and increment are both 0.01 lots, with no
+maximum lot. Stops gap-fill at the open, breakeven is off and holding time
+is uncapped. A single slot covers open positions and pending orders. The
+simulator discards open positions at the end of the run. For ×2, pass the
+base costs through `stressed_costs` (§9 Cost stress) and run the card again
+with the resulting config. The new run makes its lifecycle decisions from
+its own events.
+
+### Setup lifecycle (D-086, D-091)
+
+1. **L1.** Attribute each H-042 fill to the selected zone ID and generation
+   at submission. At a merge, the new zone inherits the sum from the
+   parents' active generations after processing fills on that bar. Add
+   subsequent fills attributed to the new zone. A flip preserves the zone
+   ID and starts a new generation with zero fills. Each zone may flip once,
+   including a merged zone. A later invalidation kills the flipped zone.
+   Drop a signal when the selected generation has at least three fills,
+   including when an older touched zone has capacity.
+2. **L2.** An H-044A pattern remains eligible until its first fill. An
+   expiry or rejection leaves it available for retry while valid.
+3. **L3.** An H-044B pattern remains eligible until a trade attributed to
+   it closes at TP. It can re-enter after SL while valid.
+4. **L4.** For H-044A and H-044B, record the first eligible pattern from the
+   signal's newest-first list as the setup ID. Drop the signal if the list
+   has no eligible pattern.
+5. **L5.** Apply eligibility per side. When both sides survive on a bar,
+   count one `both_sides` and submit zero orders.
+6. **L6.** A busy submission increments `skipped_busy` only. It leaves
+   the setup eligible and produces no placement, attempt or fill.
+
+### Results
+
+`CardRun.sim` holds the simulator result. `CardRun.trades` holds one tag
+per fill, including a fill whose position is discarded. Use the simulator
+submission index as the trade ID. A busy submission occupies its index.
+Each tag carries the card, version `@R11`, side, setup ID, signal bar, fill
+bar, ET session date and trade year. The setup ID is the H-042 zone ID or
+the selected H-044 pattern ID. It is absent for H-041 and H-043. Obtain the
+date from `session_dates_at` using the fill bar. Use the year of that
+session date for the trade year (Y1).
+
+`CardRun.counters` reports raw `signals`, `dropped_l1`, `dropped_l2`,
+`dropped_l3`, `both_sides`, `no_next_bar`, `placed`, `skipped_busy`,
+`filled`, `expired`, `rejected`, `closed_tp`, `closed_sl` and
+`open_discarded`. Count outcomes from the simulator's event history and
+discarded positions from its open snapshots.
+
+## §13 Card baselines
+
+`engine.cards.card_baseline(card, candles, root_seed=..., k=2000, workers=1)`
+compares one batch-1 card with random draws from its own control pools.
+Run the card at ×1 costs (§12 Card runs). Count its placed orders by
+side, including placements that expire or are rejected at fill. Score the
+card and each replay by mean net R across trades closed by SL or TP. The
+open positions discarded at the end do not enter the score.
+
+### Control pools
+
+A candidate is one signal bar and side. Bar s needs a following bar,
+positive range, and finite, positive Wilder ATR(14). Use the same bid
+entry and stop offsets as §11 Card signals (0.02 × ATR beyond the signal
+bar's high and low, with short levels mirrored). An undefined H1 state
+at the anchor excludes the candidate.
+
+- **H-041.** Read the side from H-001 after s − 2. Exclude s when s − 1 is
+  the breakout bar of a congestion of at least three inside bars. Any
+  signal bar colour qualifies.
+- **H-042.** Use the engulfing, piercing or pin-bar predicates from §11.
+  For a buy, measure from the bar's low to every active zone. For a sell,
+  use the bar's high. Distance is zero within the interval and the
+  gap to the nearest edge outside it. All distances must be at least one
+  ATR. Active zones include broken zones and live flipped zones through
+  50 bars after their latest breakout or flip, and unbroken zones through
+  50 bars after they were fixed. Apply zone transitions and merges before
+  testing distance. For each side use anchor s − L, with L equal to the
+  median signal-to-anchor lag of the card's placed orders at ×1, rounded
+  half up and floored at one bar. Report no lag and draw no controls for
+  a side without placements. A flipped-zone order uses its recorded
+  invalidation bar as the anchor for this calculation.
+- **H-043.** For each side read the H-001 state after anchor s − L, with L
+  equal to the median signal-to-anchor lag of the card's placed orders
+  at ×1, rounded half up and floored at one bar. Report no lag and draw no
+  controls for a side without placements. The card's anchor is the bar
+  before the counter-trend run ending at s − 1. The signal body's size must
+  be at most half its range. Exclude s if s − 1 is a qualifying counter-trend
+  trend bar for that side. For a buy this is a bearish bar with body
+  greater than half its range and range at least half its own ATR.
+  A sell mirrors the colour. There is no extension requirement.
+- **H-044A and H-044B.** Use three consecutive pattern bars, p1 through p3,
+  with both extensions positive. Fix the limit at low(p3) for a buy.
+  The anchor is p1 − 1 and its H1 state must match the side. A buy signal
+  needs a bullish bar or a lower wick at least half its range. Kill the
+  pattern before signal evaluation if the bar's high is strictly below
+  the limit. Mirror prices and colour for sells. Include all valid patterns
+  on the signal in newest-first order.
+  - **A control.** Require e3 ≥ e2 and allow p3 to be the signal. Tag a
+    candidate `growing` if it carries any strictly growing pattern.
+  - **B control.** Require e3 ≤ e2. The pattern has no joins and its bars
+    cannot signal for that pattern. Require the latest visible H4 pivot
+    low for a buy and exclude the pattern if its minimum low is strictly
+    below the pivot. Visibility begins at the scheduled close of the
+    confirming H4 bar, including equality with the signal's H1 close.
+    A missing pivot excludes the pattern. Use the mirrored comparison to
+    a pivot high for a sell. Tag a candidate `shrinking` if it carries
+    any strictly shrinking pattern.
+  - Equal positive extensions qualify in both pools when the other
+    conditions for each variant hold.
+
+### Sampling and replay
+
+Require a nonnegative integer root seed and a positive integer replicate
+count k. Generate child seeds with `SeedSequence(root_seed).spawn(k)`.
+Each replicate uses `default_rng` on its child seed. Draw without
+replacement from the pools ordered by signal bar. Draw the card's placed
+long count first and sort the selected long indices. Then draw and sort
+the short indices using the same generator and the placed short count.
+Results are ordered by child seed index for any worker count.
+
+Replay the sampled signals through the card run layer at ×1 costs with
+the same sizing, next-bar stop order, one slot for a pending order or
+position, and 2R exit. H-041, H-042 and H-043 controls have no setup
+lifecycle. H-044A consumes a control pattern on the first fill (L2).
+H-044B consumes a control pattern after its first TP and can re-enter
+after SL while valid (L3). Both select the first eligible pattern from
+the newest-first list (L4). Retain the card run's side conflict and busy
+handling (L5 and L6) and final-bar eligibility. Skipped draws are not
+replaced.
+
+### Inference
+
+Let s be the card's ×1 score. A replay without an SL or TP close scores
+positive infinity. Report count = number of replicate scores ≥ s,
+p = (1 + count) / (k + 1), and the median from `statistics.median`.
+If the card has no scored trade, report it as inconclusive with p = 1
+and skip draws. If either pool is smaller than its required draw for a
+scored card, flag the baseline as blocked and the card as inconclusive
+with p = 1. With no draws, the replicate list is empty, the exceedance
+count is zero and the median is absent.
+
+The result carries the card, score, number of scored trades, placed
+counts by side, H-042 and H-043 anchor lags, pool sizes and overlap-tagged
+signal counts by side, blocked and inconclusive flags, replicate scores
+and closed, placed and busy-skipped counts, exceedance count, p,
+median, root seed and k.
+
+## §14 Card verdicts
+
+`engine.cards.card_verdicts(candles, family, inputs)` evaluates one ordered
+family of versioned hypothesis IDs, such as `H-041@R11`. Include superseded
+versions declared in the family. Each ID supplies a ×1 card run, its
+baseline result, a book-claim status, and a ×2 card run on the same H1 candles.
+Raise `ValueError` for duplicate IDs in the family or inputs, missing inputs,
+or inputs outside the family. The family size M includes every declared ID.
+Return frozen per-card results in declaration order without reading datasets
+or running cards, controls, or book checks.
+
+### Sample and yearly stability
+
+V2, V3 and V4 decisions use exact rational arithmetic over the supplied net R values and the baseline's exceedance count and number of completed replays, and reported values are rounded floats.
+
+- **V1 sample.** Use the ×1 card run's SL and TP closes with the same net R
+  values as the card baseline score (§13 Card baselines). Record trade count
+  n, mean net R m, and sample standard deviation sd with denominator n − 1.
+  The mean is absent at n = 0 and sd is absent at n < 2.
+- **V2 sample rule.** An empty sample is inconclusive. A nonempty sample with
+  m ≤ 0 fails. With m > 0, the result is inconclusive if n < 100 or
+  n < 4 × (sd / m)². Otherwise it passes. Equality at either threshold
+  satisfies that threshold. Report the required n as the greater of 100 and
+  4 × (sd / m)² when both m > 0 and sd is defined.
+- **V3 yearly stability.** Assign each V1 trade to the ET session year of
+  its entry fill (§10 Clock map and D1/W1/H4 bars). Complete years are
+  strictly between the ET session years of the first and last data bars.
+  A qualifying year is complete and has at least 10 trades. A year is
+  positive when its mean net R is strictly positive.
+  - Check (a) is inconclusive with fewer than eight qualifying years. With
+    at least eight, it fails if five times the positive qualifying year
+    count is less than three times the qualifying year count. Otherwise it
+    passes, including a positive share of exactly 60%.
+  - Check (b) pools all V1 trades in the last three complete years, including
+    years below the qualifying count. It is inconclusive with fewer than
+    10 trades, fails with a mean net R of zero or below, and passes with a
+    positive mean net R.
+  - V3 takes the worst of (a) and (b). For each year report the trade count,
+    mean, and complete, qualifying, positive and gap flags. A gap is more
+    than 96 elapsed hours between consecutive data bars. Flag the ET session
+    year of the later bar. Keep flagged years eligible for both checks.
+
+### Baseline, book claim and verdict
+
+- **V4 baseline and Holm.** Use each card's raw baseline p from §13. Set
+  p used to 1 if its baseline is blocked or inconclusive, or if V2 is
+  inconclusive. Sort the whole family by p used ascending, retaining
+  declaration order at ties. At one-based rank i, Holm adjusted p is the
+  running maximum through i of `min(1, (M − j + 1) × p_used(j))`, where j is
+  the rank of each term. Reject when adjusted p ≤ 0.05. Report raw p, p used,
+  rank, adjusted p and status. A card whose p was set to 1 by an inconclusive
+  source is inconclusive. For other cards, rejection passes and
+  nonrejection fails.
+- **V5 book claim.** Accept `pass`, `fail`, `inconclusive`, `report_only` or
+  `not_run` as input. Count `not_run` as inconclusive and omit `report_only`
+  from the worst-of. Report the original input and its resulting status.
+- **V6 card verdict.** Take the worst of V2, V3, V4 and V5 in severity order
+  `fail`, `inconclusive`, `pass`. Report every contributing check at the
+  verdict's severity. Carry the ×2 SL/TP trade count and mean net R as report
+  fields. The ×2 fields have no effect on any status.
+
+## §15 Book-claim checks
+
+`engine.cards.card_book_claim(card, candles, root_seed=...)` evaluates one
+batch-1 book claim on the full chronological H1 bid file. It returns a frozen
+result with the card and control populations, one-sided z and p, and the
+book-claim status for §14 Card verdicts. Each population reports buy and sell
+cases, successes, S5 counts, exclusions past the last bar, and shares.
+Pool both sides by summing counts before dividing. An empty population has
+no share. H-042 control also reports dropped draws and draws without a touch.
+H-043 splits its card counts by the `full_reversal` tag.
+
+Each pooled population needs at least 30 cases. Below that threshold the
+status is `inconclusive`. Otherwise it is `pass` when
+`x_card × n_control > x_control × n_card`, with x the number of successes
+and n the number of cases. Equality and a smaller card share yield `fail`.
+Use integer products for the comparison. Count S5, where both levels
+are first reached on the same bar, in the denominator and separately from
+successes. Exclude and count observations whose fixed window extends past
+the last bar, even when a terminal outcome is visible within the file.
+
+For reporting, use the pooled two-proportion z statistic. With pooled
+success fraction q = (x_card + x_control) / (n_card + n_control), compute
+z = (card share − control share) / sqrt(q × (1 − q) × (1/n_card + 1/n_control)).
+The one-sided p is 1 − Φ(z), computed as erfc(z / sqrt(2)) / 2. Omit z and p
+when either population is empty or q is 0 or 1. Neither statistic affects
+the status.
+
+### H-041 Failed congestion breakout
+
+The card population contains each 41a breakout bar s from §11 Card signals.
+The control population contains every other bar whose close is strictly
+outside the preceding bar's range. Use the existing inside-bar definition,
+including closes at the prior range edges. A downside breakout succeeds
+when close(s+1) > open(s+1). An upside breakout succeeds when
+close(s+1) < open(s+1). Use the breakout direction regardless of the breakout
+bar's colour. A doji at s+1 is a failure. Apply no trend filter.
+
+### H-042 Congestion zone retest
+
+Use the zone generations and 42a breakouts from §11 Card signals. For a buy
+with breakout at k, take the first bar t with low(t) ≤ top during
+k+1 through k+50, inclusive. A merge is a new generation with a fresh
+breakout. Exclude flipped zones. A generation with a complete life and
+no touch contributes no case. Count one exclusion when k+50 is past the
+last bar, or when there is a touch but t+2 is past the last bar. Scan t
+through t+2 in order. A bar with high < bottom ends the scan as a failure,
+and a bar with close > top ends it as a success. With neither condition
+the case fails. Sell checks mirror the prices and inequalities.
+
+For each card case draw ten control bands. Sort cases by k, with buys first
+at equal k. Spawn one child of `SeedSequence(root_seed)` per case in that
+order. Each child's generator supplies its ten draws in sequence. Use
+Wilder ATR(14) and the card band's normalized width
+w = (top − bottom) / ATR(k) and offset d = (close(k) − top) / ATR(k).
+A case without a finite, positive breakout ATR retains its card outcome
+and contributes ten dropped control draws.
+
+Each try samples b uniformly from the bar indices with b+50 at or before
+the last bar. Require finite, positive ATR(b) and the same H-001 H1 state
+after b as after k, including undefined. Set top_c = close(b) − d × ATR(b)
+and bottom_c = top_c − w × ATR(b). Require low(b) > top_c. The gap from the
+band [bottom_c, top_c] to every active zone must be at least ATR(b).
+Overlapping intervals have zero gap. Use the active-zone definition in
+§13 Card baselines after zone transitions and merges at b. Mirror for
+sells. Try at most 100 times per draw. Count a draw with no accepted band
+as dropped. For an accepted band, apply the card's first-touch and outcome
+rules to b+1 through b+50, counting no-touch and past-end draws separately.
+Pool the completed cases across all draws.
+
+### H-043 Failed counter-trend bars
+
+Use every detected H-043 failure bar s from §11 Card signals before busy or
+setup lifecycle filters. For controls use the H-043 pool in §13 Card
+baselines, with H-001 read after s − L. Compute L per side with the same
+lag helper on the card's ×1 placed orders. Scan s+1 through s+5. For buys,
+high > high(s) first is a success, and low < low(s) first is a failure.
+Mirror for sells. Same-bar first hits are S5 and no hit is a failure.
+
+### H-044A Shrinking pullbacks
+
+Evaluate every valid three-bar pattern from §11 Card signals and every
+control-A pattern from §13 Card baselines, including overlaps. Both
+require positive extensions e2 and e3 and the matching H-001 state after
+the bar before p1. The card requires e3 < e2 and the control requires
+e3 ≥ e2. Apply only the extension and anchor conditions. Scan p3+1 through
+p3+10. For buys, high > high(p1) first is a success and low < low(p3)
+first is a failure. Mirror for sells. Same-bar first hits are S5 and no
+hit is a failure.
+
+### H-044B Growing pullbacks
+
+Return `report_only` without evaluating candles.
+
+## §16 Validation report
+
+`engine.cards.assemble_validation_report(inputs, verdicts, provenance)`
+assembles a frozen report from completed results keyed by versioned
+hypothesis ID. Supply the ×1 and ×2 card runs (§12 Card runs), the ×1
+baseline (§13 Card baselines), the book-claim result (§15 Book-claim
+checks), and the verdicts in declared family order (§14 Card verdicts).
+The assembler reads no datasets and performs no evaluations.
+
+Provenance records the dataset SHA-256, row count, first and last raw
+bar timestamps, Git HEAD SHA, installed engine version, Python and NumPy
+versions, ordered family with M and card version tags, rules package,
+root seed, k, D-089 ×1 cost parameters and the ×2 factor (§9 Cost stress).
+The assembler requires ×1 slippage to be a finite real scalar in price units.
+Every card records all V1–V6 fields, including the yearly rows and gap
+flags, both runs' counters, the ×2 count and mean R, all baseline fields
+and its ordered replicate records, and the book-claim populations
+including pooled counts and shares.
+
+Report the declared family and any superseded versions. Report required
+draw and available pool counts as integers for each side and identify
+the ET years carrying a gap flag from §14. When the ×1 spread and
+slippage are constant across all bars, include a note with both values.
+Include the batch's declared disclosures. For batch 1, these cover the
+H-043 anchor correction after an engineering run (D-098, D-100), the
+provisional H1 label clock (D-083), and the unavailable M15 checks (D-085).
+
+The JSON renderer sorts keys and preserves round-trip float values using
+Python's float representation. Encode positive infinity as the string
+`"+inf"` and raise `ValueError` naming the field for NaN or negative
+infinity. Both formats use UTF-8, LF and a trailing newline. Markdown
+displays R and p with four decimals using Python format. Its single
+plain-language verdict sentence per card reads “Edge beats its own random
+baseline after Holm correction, with enough trades and stable years.”
+for a pass, “No demonstrated edge:” followed by the deciding checks
+for a fail, and “Not enough evidence either way:” followed by the
+deciding checks for an inconclusive verdict. Markdown is never used as
+input to calculations.
+
+Run the batch from a clean checkout with
+`uv run --locked --managed-python python -m engine.cards.batch1 --data-dir <dir> --out-dir <dir> [--k N]`.
+The runner verifies Git status and HEAD and loads the registered
+`XAU_1h_data.csv` from the supplied data directory. Batch 1 declares
+H-041@R11, H-042@R11, H-043@R11, H-044A@R11, and H-044B@R11 in that order
+with M = 5 and no superseded versions. Its rules package is R12a. Each
+baseline and book claim uses root seed 2026, and k defaults to 2000.
+The runner uses `card_costs` and `card_sim_config` at ×1 and applies
+`stressed_costs` at ×2. It writes `batch1-report.json`,
+`batch1-report.md` and `batch1-runlog.json` in the supplied output
+directory. The reports contain no wall-clock or timing values, so
+identical inputs produce identical report bytes. Elapsed time appears
+only in the run log.

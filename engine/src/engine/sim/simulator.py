@@ -1,0 +1,677 @@
+"""Replay order intents against OHLC bars using explicit execution policies."""
+
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+from fractions import Fraction
+from math import floor, isfinite
+from typing import Literal, Protocol
+
+import numpy as np
+
+from engine.data import Candles
+from engine.indicators import FloatArray
+from engine.sim.config import (
+    Direction,
+    Intent,
+    LotRules,
+    OrderIntent,
+    SimConfig,
+    StopIntent,
+)
+
+type _ExitReason = Literal[
+    "sl", "breakeven_sl", "tp", "tp1", "tp2", "max_hold", "end_of_data"
+]
+type _EventKind = Literal[
+    "placed", "filled", "expired", "skipped_busy", "rejected", "closed"
+]
+type _RunEndReason = Literal["balance_stop", "end_of_data"]
+
+_LOT_STEP_TOLERANCE = Fraction(1, 10**9)
+
+
+@dataclass(frozen=True, slots=True)
+class OrderEvent:
+    """Lifecycle event with zero-based intent index, bar, price and reason.
+
+    Prices are in execution price units and present for fills and closes.
+    Reasons are present for rejections, closes and run-end expiries.
+    """
+
+    kind: _EventKind
+    intent_index: int
+    bar: int
+    price: float | None = None
+    reason: (
+        _ExitReason
+        | _RunEndReason
+        | Literal["nonpositive_risk", "nonfinite_geometry"]
+        | None
+    ) = None
+
+
+class Policy[IntentT: Intent = Intent](Protocol):
+    """Choose new intents for each processed candle after receiving order events."""
+
+    def on_bar(self, bar: int, events: Sequence[OrderEvent]) -> Sequence[IntentT]:
+        """Return intents for this candle index in submission order.
+
+        Events are the ordered events emitted since the previous callback.
+        """
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class ExitFill:
+    """One exit at a candle index, with price, lots and account-unit P&L and cost."""
+
+    bar: int
+    price: float
+    lot: float
+    reason: _ExitReason
+    gross_pnl: float
+    cost: float
+    net_pnl: float
+
+
+@dataclass(frozen=True, slots=True)
+class TradeRecord[IntentT: Intent = OrderIntent]:
+    """Closed position with fills, signed swap, P&L in R, and price excursions."""
+
+    intent: IntentT
+    fill_bar: int
+    entry_price: float
+    initial_lot: float
+    initial_stop: float
+    exits: tuple[ExitFill, ...]
+    swap_total: float
+    net_pnl: float
+    risk_money: float
+    r_multiple: float
+    mfe_price: float
+    mae_price: float
+
+
+@dataclass(frozen=True, slots=True)
+class OpenPosition[IntentT: Intent = OrderIntent]:
+    """Discarded position with remaining lots, fills, and excursions in price units."""
+
+    intent: IntentT
+    fill_bar: int
+    entry_price: float
+    initial_lot: float
+    remaining_lot: float
+    stop_loss: float
+    exits: tuple[ExitFill, ...]
+    swap_total: float
+    mfe_price: float
+    mae_price: float
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class SimResult[IntentT: Intent = OrderIntent]:
+    """Trades, discarded positions, per-bar balances and ordered events."""
+
+    trades: tuple[TradeRecord[IntentT], ...]
+    open_at_end: tuple[OpenPosition[IntentT], ...]
+    balance: FloatArray
+    equity: FloatArray
+    final_balance: float
+    stopped_at_bar: int | None
+    expired_orders: int
+    ignored_intents: int
+    skipped_by_max_open: int
+    cost_free: bool
+    config: SimConfig
+    rejected_at_fill: int = 0
+    events: tuple[OrderEvent, ...] = ()
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, SimResult):
+            return NotImplemented
+        return (
+            self.trades == other.trades
+            and self.open_at_end == other.open_at_end
+            and np.array_equal(self.balance, other.balance, equal_nan=True)
+            and np.array_equal(self.equity, other.equity, equal_nan=True)
+            and self.final_balance == other.final_balance
+            and self.stopped_at_bar == other.stopped_at_bar
+            and self.expired_orders == other.expired_orders
+            and self.ignored_intents == other.ignored_intents
+            and self.skipped_by_max_open == other.skipped_by_max_open
+            and self.rejected_at_fill == other.rejected_at_fill
+            and self.events == other.events
+            and self.cost_free == other.cost_free
+            and self.config == other.config
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class _Order[IntentT: Intent]:
+    intent: IntentT
+    intent_index: int
+    stop: float
+    entry_level: float | None
+
+
+@dataclass(slots=True)
+class _Position[IntentT: Intent]:
+    order: _Order[IntentT]
+    fill_bar: int
+    entry: float
+    initial_lot: float
+    remaining_lot: float
+    stop: float
+    target: float
+    age: int = 1
+    breakeven: bool = False
+    tp1_done: bool = False
+    exits: list[ExitFill] = field(default_factory=list)
+    swap_total: float = 0.0
+    mfe_price: float = 0.0
+    mae_price: float = 0.0
+
+    @property
+    def sign(self) -> int:
+        return 1 if self.order.intent.direction == "long" else -1
+
+    def exit_bar(self, bar: _Bar) -> _Bar:
+        if isinstance(self.order.intent, StopIntent) and self.sign < 0:
+            return bar.on_ask()
+        return bar
+
+    def gross_pnl(self, price: float, contract_size: float, lot: float) -> float:
+        return (price - self.entry) * self.sign * contract_size * lot
+
+    def record_excursion(self, favorable_price: float, adverse_price: float) -> None:
+        sign = self.sign
+        self.mfe_price = max(self.mfe_price, (favorable_price - self.entry) * sign)
+        self.mae_price = max(self.mae_price, (self.entry - adverse_price) * sign)
+
+    def record_managed_range(self, bar: _Bar) -> None:
+        # Age advances only after management, excluding signal-close fills.
+        if self.age == 1:
+            return
+        bar = self.exit_bar(bar)
+        if self.sign > 0:
+            self.record_excursion(bar.high, bar.low)
+        else:
+            self.record_excursion(bar.low, bar.high)
+
+    def snapshot(self) -> OpenPosition[IntentT]:
+        return OpenPosition(
+            self.order.intent,
+            self.fill_bar,
+            self.entry,
+            self.initial_lot,
+            self.remaining_lot,
+            self.stop,
+            tuple(self.exits),
+            self.swap_total,
+            self.mfe_price,
+            self.mae_price,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class _Bar:
+    index: int
+    open: float
+    high: float
+    low: float
+    close: float
+    atr: float
+    spread: float
+
+    def on_ask(self) -> _Bar:
+        return _Bar(
+            self.index,
+            self.open + self.spread,
+            self.high + self.spread,
+            self.low + self.spread,
+            self.close + self.spread,
+            self.atr,
+            self.spread,
+        )
+
+    def adverse_touch(self, direction: Direction, price: float) -> bool:
+        return self.low <= price if direction == "long" else self.high >= price
+
+    def favorable_touch(self, direction: Direction, price: float) -> bool:
+        return self.high >= price if direction == "long" else self.low <= price
+
+
+def _floor_to_step(lot: float, step: float | None) -> float:
+    if step is None:
+        return lot
+    decimal_step = Fraction(str(step))
+    # Sizing arithmetic can land just below an intended decimal step boundary.
+    steps = floor(Fraction(lot) / decimal_step + _LOT_STEP_TOLERANCE)
+    return float(steps * decimal_step)
+
+
+def _partial_lot(remaining: float, rules: LotRules) -> float:
+    half = remaining / 2
+    if rules.partial_below_min == "allow":
+        return half
+    stepped = _floor_to_step(half, rules.lot_step)
+    return stepped if stepped >= rules.min_lot else 0.0
+
+
+def _entry_price(order: _Order[Intent], bar: _Bar) -> float | None:
+    level = order.entry_level
+    if level is None:
+        return bar.open
+    direction = order.intent.direction
+    if isinstance(order.intent, StopIntent):
+        entry_bar = bar.on_ask() if direction == "long" else bar
+        gaps_through = (
+            entry_bar.open >= level if direction == "long" else entry_bar.open <= level
+        )
+        if gaps_through:
+            return entry_bar.open
+        return level if entry_bar.favorable_touch(direction, level) else None
+    return level if bar.adverse_touch(direction, level) else None
+
+
+class _Simulation[IntentT: Intent]:
+    def __init__(self, config: SimConfig) -> None:
+        self.config = config
+        self.balance = config.start_balance
+        self.pending: list[_Order[IntentT]] = []
+        self.open: list[_Position[IntentT]] = []
+        self.trades: list[TradeRecord[IntentT]] = []
+        self.events: list[OrderEvent] = []
+        self.expired = 0
+        self.skipped = 0
+        self.rejected_at_fill = 0
+
+    def _fill(self, order: _Order[IntentT], bar: _Bar, entry: float) -> None:
+        intent = order.intent
+        sign = 1 if intent.direction == "long" else -1
+        stop_distance = (entry - order.stop) * sign
+        risk_per_lot = stop_distance * self.config.contract_size
+        if not risk_per_lot > 0:
+            self._reject(order, bar, "nonpositive_risk")
+            return
+        if isinstance(intent, StopIntent):
+            target = entry + sign * intent.target_multiple * stop_distance
+            if not isfinite(risk_per_lot) or not isfinite(target):
+                self._reject(order, bar, "nonfinite_geometry")
+                return
+        else:
+            target = intent.tp2
+        lot = self._size_lot(intent.risk_fraction, risk_per_lot)
+        self.open.append(
+            _Position(order, bar.index, entry, lot, lot, order.stop, target)
+        )
+        self.events.append(OrderEvent("filled", order.intent_index, bar.index, entry))
+
+    def _reject(
+        self,
+        order: _Order[IntentT],
+        bar: _Bar,
+        reason: Literal["nonpositive_risk", "nonfinite_geometry"],
+    ) -> None:
+        self.rejected_at_fill += 1
+        self.events.append(
+            OrderEvent("rejected", order.intent_index, bar.index, reason=reason)
+        )
+
+    def _size_lot(self, risk_fraction: float, risk_per_lot: float) -> float:
+        rules = self.config.lots
+        sizing_balance = self.config.sizing_balance
+        if sizing_balance is None:
+            sizing_balance = self.balance
+        raw_lot = sizing_balance * risk_fraction / risk_per_lot
+        if not isfinite(raw_lot):
+            if rules.max_lot is None:
+                raise ValueError(
+                    f"Lot sizing overflow: raw lot {raw_lot} requires max_lot"
+                )
+            return max(rules.max_lot, rules.min_lot)
+        lot = _floor_to_step(raw_lot, rules.lot_step)
+        if rules.max_lot is not None:
+            lot = min(lot, rules.max_lot)
+        return max(lot, rules.min_lot)
+
+    def _expire(
+        self, order: _Order[IntentT], bar: _Bar, reason: _RunEndReason | None = None
+    ) -> None:
+        # Preserve the historical counter for ordinary expiries.
+        if reason is None:
+            self.expired += 1
+        self.events.append(
+            OrderEvent("expired", order.intent_index, bar.index, reason=reason)
+        )
+
+    def fill_pending(self, bar: _Bar) -> None:
+        pending: list[_Order[IntentT]] = []
+        for order in self.pending:
+            entry = _entry_price(order, bar)
+            if entry is not None:
+                self._fill(order, bar, entry)
+                continue
+            max_age = (
+                1
+                if isinstance(order.intent, StopIntent)
+                else self.config.max_pending_bars
+            )
+            if bar.index - order.intent.bar >= max_age:
+                self._expire(order, bar)
+                continue
+            pending.append(order)
+        self.pending = pending
+
+    def submit(
+        self, intent: IntentT, intent_index: int, bar: _Bar, last_bar: int
+    ) -> None:
+        cap = self.config.max_open
+        if cap is not None and len(self.pending) + len(self.open) >= cap:
+            self.skipped += 1
+            self.events.append(OrderEvent("skipped_busy", intent_index, bar.index))
+            return
+        self.events.append(OrderEvent("placed", intent_index, bar.index))
+        order: _Order[IntentT]
+        if isinstance(intent, StopIntent):
+            trigger, stop = intent.entry_level, intent.stop_level
+            if intent.direction == "long":
+                trigger += bar.spread
+            else:
+                stop += bar.spread
+            order = _Order(intent, intent_index, stop, trigger)
+            self.pending.append(order)
+            return
+        order = _Order(intent, intent_index, intent.stop_loss, intent.limit_price)
+        if intent.kind == "limit":
+            self.pending.append(order)
+        elif self.config.market_fill == "signal_close":
+            self._fill(order, bar, bar.close)
+        elif bar.index == last_bar:
+            self._expire(order, bar)
+        else:
+            self.pending.append(order)
+
+    def _exit(
+        self,
+        position: _Position[IntentT],
+        lot: float,
+        bar: _Bar,
+        event: tuple[float, _ExitReason],
+    ) -> None:
+        price, reason = event
+        costs = self.config.costs
+        spread = 0.0 if isinstance(position.order.intent, StopIntent) else bar.spread
+        contract = self.config.contract_size
+        cost = (
+            spread + costs.slippage
+        ) * contract * lot + costs.commission_per_lot * lot
+        gross = position.gross_pnl(price, contract, lot)
+        net = gross - cost
+        position.exits.append(ExitFill(bar.index, price, lot, reason, gross, cost, net))
+        position.remaining_lot -= lot
+        self.balance += net
+
+    def _close(
+        self, position: _Position[IntentT], bar: _Bar, price: float, reason: _ExitReason
+    ) -> None:
+        self._exit(position, position.remaining_lot, bar, (price, reason))
+        position.record_excursion(price, price)
+        net = sum(fill.net_pnl for fill in position.exits) + position.swap_total
+        order = position.order
+        stop = order.stop
+        risk = (
+            abs(position.entry - stop)
+            * self.config.contract_size
+            * position.initial_lot
+        )
+        self.trades.append(
+            TradeRecord(
+                order.intent,
+                position.fill_bar,
+                position.entry,
+                position.initial_lot,
+                stop,
+                tuple(position.exits),
+                position.swap_total,
+                net,
+                risk,
+                net / risk,
+                position.mfe_price,
+                position.mae_price,
+            )
+        )
+        self.events.append(
+            OrderEvent("closed", order.intent_index, bar.index, price, reason)
+        )
+
+    def _stop_price(self, position: _Position[IntentT], bar: _Bar) -> float:
+        if (
+            self.config.gap_fill == "at_open"
+            and (bar.open - position.stop) * position.sign < 0
+        ):
+            return bar.open
+        return position.stop
+
+    def _manage(self, position: _Position[IntentT], bar: _Bar) -> None:
+        intent = position.order.intent
+        bar = position.exit_bar(bar)
+        if bar.adverse_touch(intent.direction, position.stop):
+            reason: _ExitReason = "breakeven_sl" if position.breakeven else "sl"
+            self._close(position, bar, self._stop_price(position, bar), reason)
+            return
+        target_reason: _ExitReason = "tp"
+        if isinstance(intent, OrderIntent):
+            self._manage_legacy(position, bar, intent)
+            target_reason = "tp2"
+        max_hold = self.config.max_hold_bars
+        if bar.favorable_touch(intent.direction, position.target):
+            self._close(position, bar, position.target, target_reason)
+        elif max_hold is not None and position.age >= max_hold:
+            self._close(position, bar, bar.close, "max_hold")
+
+    def _manage_legacy(
+        self, position: _Position[IntentT], bar: _Bar, intent: OrderIntent
+    ) -> None:
+        move = (bar.close - position.entry) * position.sign
+        if (
+            not position.breakeven
+            and move >= self.config.breakeven_atr_multiple * bar.atr
+        ):
+            position.stop = position.entry
+            position.breakeven = True
+        if not position.tp1_done and bar.favorable_touch(intent.direction, intent.tp1):
+            lot = _partial_lot(position.remaining_lot, self.config.lots)
+            if lot > 0:
+                self._exit(position, lot, bar, (intent.tp1, "tp1"))
+            position.tp1_done = True
+
+    def manage_open(self, bar: _Bar, previous_bar: _Bar | None) -> None:
+        survivors = []
+        for position in self.open:
+            # A survivor's full range counts once a later bar is processed.
+            # Finish can still liquidate at the previous bar's close.
+            if previous_bar is not None:
+                position.record_managed_range(previous_bar)
+            self._manage(position, bar)
+            if position.remaining_lot > 0:
+                position.age += 1
+                survivors.append(position)
+        self.open = survivors
+
+    def apply_swap(self, bar: int) -> None:
+        costs = self.config.costs
+        if costs.rollover is None or not costs.rollover[bar]:
+            return
+        for position in self.open:
+            rate = costs.swap_at(bar, position.order.intent.direction)
+            swap = rate * position.remaining_lot
+            position.swap_total += swap
+            self.balance += swap
+
+    def _expire_pending(self, bar: _Bar, reason: _RunEndReason) -> None:
+        for order in self.pending:
+            self._expire(order, bar, reason)
+        self.pending.clear()
+
+    def finish(self, bar: _Bar, reason: _RunEndReason) -> None:
+        self._expire_pending(bar, reason)
+        if self.config.end_of_data == "discard":
+            for position in self.open:
+                position.record_managed_range(bar)
+            return
+        for position in self.open:
+            self._close(position, bar, position.exit_bar(bar).close, "end_of_data")
+        self.open.clear()
+
+    def equity(self, bar: _Bar) -> float:
+        floating_pnl = 0.0
+        contract = self.config.contract_size
+        for position in self.open:
+            close = position.exit_bar(bar).close
+            floating_pnl += position.gross_pnl(close, contract, position.remaining_lot)
+        return self.balance + floating_pnl
+
+
+def _validate_arrays(length: int, atr: FloatArray, config: SimConfig) -> None:
+    for name, array in (
+        ("atr", atr),
+        ("spread", config.costs.spread),
+        ("rollover", config.costs.rollover),
+        ("swap_long_per_lot", config.costs.swap_long_per_lot),
+        ("swap_short_per_lot", config.costs.swap_short_per_lot),
+    ):
+        if isinstance(array, np.ndarray) and array.shape != (length,):
+            raise ValueError(
+                f"{name} shape {array.shape!r} must match {length} candles"
+            )
+
+
+def _validate_intent_index(intent: Intent, length: int) -> None:
+    if not isinstance(intent.bar, int) or not 0 <= intent.bar < length:
+        raise ValueError(f"intent bar {intent.bar!r} outside {length} candles")
+    if isinstance(intent, StopIntent) and intent.bar == length - 1:
+        raise ValueError(f"stop intent bar {intent.bar} has no next candle")
+
+
+def _count_ignored_intents(
+    intents: Sequence[Intent], length: int, start_bar: int
+) -> int:
+    previous = -1
+    ignored = 0
+    for intent in intents:
+        _validate_intent_index(intent, length)
+        if intent.bar < previous:
+            raise ValueError(f"intent bar {intent.bar} follows later bar {previous}")
+        previous = intent.bar
+        ignored += int(intent.bar < start_bar)
+    return ignored
+
+
+def run[IntentT: Intent](
+    candles: Candles, intents: Sequence[IntentT], atr: FloatArray, config: SimConfig
+) -> SimResult[IntentT]:
+    """Simulate sorted intents over OHLC candles and same-length ATR in price units.
+
+    Return per-bar balance and equity, trades, open positions, counters and events.
+    Raise ValueError for incompatible lengths or invalid intent indices.
+    """
+    length = len(candles.ts)
+    _validate_arrays(length, atr, config)
+    ignored = _count_ignored_intents(intents, length, config.start_bar)
+    next_intent = ignored
+
+    def submit(simulation: _Simulation[IntentT], bar: _Bar, last_bar: int) -> None:
+        nonlocal next_intent
+        while next_intent < len(intents) and intents[next_intent].bar == bar.index:
+            simulation.submit(intents[next_intent], next_intent, bar, last_bar)
+            next_intent += 1
+
+    return _run(candles, atr, config, submit, ignored)
+
+
+def run_policy[IntentT: Intent](
+    candles: Candles, policy: Policy[IntentT], atr: FloatArray, config: SimConfig
+) -> SimResult[IntentT]:
+    """Simulate OHLC candles with a per-bar policy and same-length ATR in price units.
+
+    Call the policy after pending orders, position management and swap, starting
+    at config.start_bar. Return the same result fields as run, with no ignored
+    intents. Raise ValueError for incompatible lengths or invalid intent indices.
+    """
+    length = len(candles.ts)
+    _validate_arrays(length, atr, config)
+    next_intent = 0
+    event_cursor = 0
+
+    def submit(simulation: _Simulation[IntentT], bar: _Bar, last_bar: int) -> None:
+        nonlocal event_cursor, next_intent
+        events = tuple(simulation.events[event_cursor:])
+        event_cursor = len(simulation.events)
+        for intent in policy.on_bar(bar.index, events):
+            if intent.bar != bar.index:
+                raise ValueError(
+                    f"policy intent bar {intent.bar!r} "
+                    f"must match current bar {bar.index}"
+                )
+            _validate_intent_index(intent, length)
+            simulation.submit(intent, next_intent, bar, last_bar)
+            next_intent += 1
+
+    return _run(candles, atr, config, submit, 0)
+
+
+def _run[IntentT: Intent](
+    candles: Candles,
+    atr: FloatArray,
+    config: SimConfig,
+    submit: Callable[[_Simulation[IntentT], _Bar, int], None],
+    ignored: int,
+) -> SimResult[IntentT]:
+    length = len(candles.ts)
+    simulation = _Simulation[IntentT](config)
+    balance = np.full(length, np.nan, dtype=np.float64)
+    equity = np.full(length, np.nan, dtype=np.float64)
+    stopped = None
+    last_simulated = None
+    # Event ordering matters because fills use the realized balance at that point.
+    for index in range(config.start_bar, length):
+        if config.stop_on_ruin and simulation.balance <= 0:
+            stopped = index
+            break
+        bar = _Bar(
+            index,
+            float(candles.open[index]),
+            float(candles.high[index]),
+            float(candles.low[index]),
+            float(candles.close[index]),
+            float(atr[index]),
+            config.costs.spread_at(index),
+        )
+        simulation.fill_pending(bar)
+        simulation.manage_open(bar, last_simulated)
+        simulation.apply_swap(index)
+        submit(simulation, bar, length - 1)
+        balance[index] = simulation.balance
+        equity[index] = simulation.equity(bar)
+        last_simulated = bar
+    if last_simulated is not None:
+        reason: _RunEndReason = "balance_stop" if stopped is not None else "end_of_data"
+        simulation.finish(last_simulated, reason)
+        balance[last_simulated.index] = simulation.balance
+        equity[last_simulated.index] = simulation.equity(last_simulated)
+    return SimResult(
+        tuple(simulation.trades),
+        tuple(position.snapshot() for position in simulation.open),
+        np.frombuffer(balance.tobytes(), dtype=balance.dtype),
+        np.frombuffer(equity.tobytes(), dtype=equity.dtype),
+        simulation.balance,
+        stopped,
+        simulation.expired,
+        ignored,
+        simulation.skipped,
+        config.costs.cost_free,
+        config,
+        rejected_at_fill=simulation.rejected_at_fill,
+        events=tuple(simulation.events),
+    )

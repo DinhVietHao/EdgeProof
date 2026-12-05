@@ -1,0 +1,11 @@
+{
+  "producer_commit": "ee60ee3b8fe7d242bba1b906313cc0a9328d08a0",
+  "data_sha256": "32134013556e938925f0cc696794838178d1feb00ead86d26f7e1313e7da121f",
+  "node_version": "v24.22.3",
+  "tsx_version": "4.22.5",
+  "files": {
+    "trading-copilot-ee60ee3-signals.jsonl": "25778fac600fd9979e46ad44f8cc80153fad27cd98e30494e4c0962e74e9d31e",
+    "trading-copilot-ee60ee3-trades.jsonl": "d49e16bcb72994e9aa013f45eb32f3f56e72543a7687e101198a952d0db4c9dc",
+    "trading-copilot-ee60ee3-summary.json": "f2fb16ee0d4583c9534ea0a5b0cd014c706f528888bf127b73836cccfa037cb1"
+  }
+}

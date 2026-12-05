@@ -1,6 +1,6 @@
 # AGENTS.md — rules for coding agents (Codex, Claude Code). Keep ≤ 150 lines.
 
-Project: EdgeProof. Read on demand: docs/ARCHITECTURE.md (layout, dependency rules), docs/ENGINE-SPEC.md (engine invariants — MUST read before any engine/ change), docs/PRODUCT.md. Part-level AGENTS.md files (engine/, api/, worker/, web/) hold exact commands once those parts exist.
+Project: EdgeProof. Read on demand: docs/ARCHITECTURE.md (layout, dependency rules), docs/ENGINE-SPEC.md (engine invariants — MUST read before any engine/ change), docs/PRODUCT.md. Part-level AGENTS.md files (engine/, api/, worker/, web/) hold exact commands.
 
 ## Environment
 - Machine-specific facts (OS, shell, paths, tool versions) live in the executor's global AGENTS.md (`~/.codex/AGENTS.md`), not here.
@@ -28,6 +28,7 @@ Project: EdgeProof. Read on demand: docs/ARCHITECTURE.md (layout, dependency rul
 | `make test-web` | Run web tests |
 | `make build-web` | Build web for production |
 | `make up` | Build and start the local Compose stack |
+| `make smoke` | Start the local Compose stack and check API and web |
 | `make down` | Stop the local Compose stack, keeping volumes |
 Tools: Python via `uv` (ruff, mypy --strict, pytest); TS via `pnpm` (eslint, tsc --noEmit, vitest). Never run lint with auto-fix inside a check.
 
@@ -41,13 +42,13 @@ Tools: Python via `uv` (ruff, mypy --strict, pytest); TS via `pnpm` (eslint, tsc
 - A skipped or mocked test is not coverage of the real thing; say so in the report.
 - Exit code 0 alone is not success; check the output the gate names.
 - No polling loops. One wait ≤ 60 s. Stop and report when the prompt's Budget is reached.
-- Never type metrics into docs/README; regenerate via `scripts/`.
+- Never type metrics into docs or README. A metric in a doc comes from a tracked script under `scripts/`.
 - No new dependency without stating why in the report.
 - Do not commit data files, secrets, `.env`, or model weights.
 - At the end, put `git diff --stat` and the staged file list in the report.
 
 ## Git
-- Branch from `develop`: `<type>/<part>/<short-desc>`; type ∈ feat, fix, refactor, chore, docs, test, perf; part ∈ engine, api, worker, web, infra, repo.
+- Branch from `develop`: `<type>/<part>/<short-desc>`; type ∈ feat, fix, refactor, chore, docs, test, perf, ci (`ci` only when every changed file is under `.github/workflows/`); part ∈ engine, api, worker, web, infra, repo.
 - Stage explicit paths only; review the staged diff before commit.
 - One Conventional Commit (English) per verified task: `type(part): summary` + body (what, why).
 - Never amend, rebase, or force-push. Sync with `git merge develop`.
@@ -83,9 +84,10 @@ Long but clear beats short but clever. A junior developer must be able to follow
 - Choose data structures for the access pattern (dict lookup, not list scan, for repeated lookups).
 
 ### Enforced by tools
-Thresholds (complexity, argument count, line length) live in ruff/mypy/eslint config, not here. Fix a failing check by restructuring; a `noqa`/`eslint-disable` needs a reason in the code comment and in the report.
+Thresholds (complexity, argument count; line length and import order for Python) live in ruff/mypy/eslint config, not here. Fix a failing check by restructuring; a `noqa`/`eslint-disable` needs a reason in the code comment and in the report.
 
 ## Reports and task state
 - Location and file names for reports and task state: the executor's global AGENTS.md (for Codex: `~/.codex/AGENTS.md`). Never write reports or task state inside the repo (D-020).
 - Report: English, ≤ 30 KB. Sections: Summary, Changes (file:line), Gate results, Every problem found and how it was resolved, DECISIONS NEEDED, Next. In chat print only the path.
 - Task state: lines `branch:`, `pr: <n|none>`, `last report:`, `next:`. Update it at every stop so a new chat can resume from it.
+- Write report and task-state files with the agent's file-writing tool, not shell redirection. If a shell here-document is the only option, quote the delimiter (`<<'EOF'`) and choose one that occurs on no line of the content: a content line equal to the delimiter ends the document and the shell runs the rest as commands.
