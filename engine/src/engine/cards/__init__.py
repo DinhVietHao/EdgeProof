@@ -1,4 +1,4 @@
-"""Batch-1 research signals, runs and verdicts, and H-001 swing state."""
+"""Batch-1 signals, runs, verdicts, reports and H-001 swing state."""
 
 from collections.abc import Iterable
 
@@ -37,6 +37,21 @@ from engine.cards._types import (
     _Prices,
     _SideBars,
 )
+from engine.cards._validation import (
+    CardReport,
+    CardReportInput,
+    DrawPoolCounts,
+    ReportCostPreset,
+    ReportDataset,
+    ReportProvenance,
+    ReportRuntime,
+    ValidationReport,
+    assemble_validation_report,
+)
+from engine.cards._validation_render import (
+    render_validation_json,
+    render_validation_markdown,
+)
 from engine.cards._verdict import (
     BookClaimStatus,
     CardVerdict,
@@ -66,6 +81,8 @@ __all__ = [
     "CardBaselineReplicate",
     "CardBaselineResult",
     "CardBookClaim",
+    "CardReport",
+    "CardReportInput",
     "CardRun",
     "CardRunCounters",
     "CardSignal",
@@ -73,23 +90,32 @@ __all__ = [
     "CardVerdict",
     "CardVerdictInput",
     "CostStressReport",
+    "DrawPoolCounts",
     "HolmResult",
     "Pivot",
     "QualifyingYearsCheck",
     "RecentYearsCheck",
+    "ReportCostPreset",
+    "ReportDataset",
+    "ReportProvenance",
+    "ReportRuntime",
     "SampleRule",
     "SwingSeries",
+    "ValidationReport",
     "VerdictCheck",
     "VerdictStatus",
     "YearResult",
     "YearlyStability",
     "Zone",
+    "assemble_validation_report",
     "batch1_signals",
     "card_baseline",
     "card_book_claim",
     "card_costs",
     "card_sim_config",
     "card_verdicts",
+    "render_validation_json",
+    "render_validation_markdown",
     "run_card",
     "swing_series",
 ]
