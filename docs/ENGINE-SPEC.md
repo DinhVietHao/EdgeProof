@@ -62,6 +62,36 @@ Parity tolerance: PF and mean PF ±0.01, trades exact, worst maxDD ±0.05 percen
 - Indicators (production): SMA; WMA with weights 1…n oldest to newest; EMA seeded with the SMA of the first n values, α = 2/(n+1); RSI with Wilder smoothing seeded with the mean of the first n changes (avg loss 0 → 100; no gain and no loss → 50); ATR with Wilder smoothing, TR[0] = high − low, seeded with the mean of TR[1..n], first value at index n. SMA sums each window oldest to newest, one addition at a time (left fold), not pairwise or compensated (D-068). Warm-up values are NaN. SMA, WMA, EMA and RSI allow leading NaN input and reject NaN after the first valid value; true range and ATR reject any NaN. ATR needs more than n bars; with n or fewer, both seeds return all NaN. Wilder seeds (RSI, ATR) are summed left to right.
 - Parity ATR: seed = mean of TR[0..n−1], first value at index n−1 when there are more than n bars (§3 Reference strategy, P3). Indicator parity check against trading-copilot formulas: max abs diff ≤ 1e-9 and identical decision signs.
 
+### R12 card inputs
+
+- R12 volume inputs are one-dimensional. Nonnegative Python and NumPy
+  integers keep their exact counts. Floating-point counts must be finite,
+  nonnegative, integral and at most `2**53` (inclusive). Invalid counts,
+  including booleans, raise `ValueError` with the zero-based row (D-117, D-123).
+- Use the 20 observed rows ending at the stated bar, including that bar, for
+  the float64 tick-volume MA20. Include every volume in MA20. MA20 is
+  unavailable until the twentieth row. Count only observed rows for all bar
+  lookbacks. Label volume results “tick volume, single MT4 feed, broker
+  unknown” (D-117).
+- Each bar's spike status uses its own 20-row window, including that bar.
+  Compare the integer tick counts exactly. A bar is a spike if `20 × volume`
+  is strictly greater than `3 × sum of the 20 volumes`. Equality is a
+  non-spike. The first 19 rows have unknown spike status (D-123).
+- A spike-excluded volume mean uses the non-spike rows of the requested
+  inclusive row range. Sum the retained counts as exact integers and divide
+  by the number of retained rows to return a correctly rounded float
+  (D-117, D-123). It is unavailable (`None`) if the range is empty,
+  extends outside the observed rows, contains an unknown spike status or has
+  no non-spike rows. A required unavailable mean yields no setup or no vote,
+  according to the card rule.
+- Use production Wilder ATR(14) at the stated bar, first available at
+  zero-based row 14. An out-of-range or non-finite ATR is unavailable. Where
+  the rule needs positive ATR, zero and negative values are also unavailable.
+  A required ATR, MA20 or lookback with insufficient history gives no setup.
+- For H-055L, the 250 D1 rows end at the last D1 scheduled close at or before
+  the H1 box-confirmation close. The ending D1 row is included, including
+  when the two closes coincide. See [§10 Clock map and D1/W1/H4 bars](#10-clock-map-and-d1w1h4-bars).
+
 ## §6 Simulator
 
 `engine.sim.run(candles, intents, atr, config)` accepts market and limit
