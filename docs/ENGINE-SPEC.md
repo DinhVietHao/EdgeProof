@@ -238,7 +238,13 @@ For R12, normalize each bid OHLC quote with Python `round(bid, digits)`.
 Derive each ask quote with `round(round(bid, digits) + spread, digits)`
 using that row's spread. Use these quotes before comparing levels or doing
 arithmetic for touches, fills, gaps, risk, exits, equity, and excursions.
-Quote touches include equality.
+Quote-to-level comparisons treat prices as equal within
+`eps = 10 ** -(digits + 7)` (`1e-9` for XAUUSD), per D-117 and D-120.
+For prices `a` and `b`, `a ≥ b` means `a − b ≥ −eps` and `a ≤ b` means
+`a − b ≤ eps`. A strict comparison requires a difference beyond `eps`.
+This rule applies to touches, opening gaps, and fill geometry. A one-point
+miss stays a miss. Keep submitted and derived levels at their stored values
+and use those values for fills and exits specified at a level.
 
 | Rule | Long | Short |
 | --- | --- | --- |
@@ -260,10 +266,10 @@ eligible future row. The shared pending-plus-open cap applies.
 
 Initial price risk is `R = abs(fill − SL)` on the executable prices. Size
 with this risk and use the realized lot for the initial money-risk denominator.
-For a market fill, reject a long at or below SL or at or above an absolute
-target, and reject a short at or above SL or at or below an absolute target.
-Reject a gapped stop fill that reaches or passes an absolute target in the
-favorable direction. These rejections have reason `gap_invalid`. Nonfinite
+At fill, reject a long at or below SL or at or above an absolute target,
+and reject a short at or above SL or at or below an absolute target.
+This includes a gapped market or stop fill at the boundary. These
+rejections have reason `gap_invalid`. Nonfinite
 calculated risk or target geometry has reason `nonfinite_geometry`. After
 sizing, also reject with `nonfinite_geometry` if
 `abs(fill − SL) × contract_size × lot` is nonfinite. Keep an absolute

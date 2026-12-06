@@ -33,6 +33,16 @@ _PRESET = card_sim_config(CostModel(0.30, 0.15, 0, 0, 0, None))
 _REVIEW_SIGNAL: OHLC = (1980, 1980, 1980, 1980)
 _REVIEW_LIMIT_BAR: OHLC = (1980.50, 1980.80, 1980.13, 1980.50)
 _REVIEW_STOP_BAR: OHLC = (1980, 1980.08, 1979.90, 1980)
+_REVIEW_CONFIG = replace(
+    _PRESET,
+    sizing_balance=None,
+    lots=replace(_PRESET.lots, min_lot=0.5, lot_step=None, max_lot=0.5),
+    market_fill="signal_close",
+    max_hold_bars=1,
+    end_of_data="close_at_last_close",
+)
+_TARGET_REVIEW_SIGNAL: OHLC = (100, 100, 100, 100)
+_TARGET_REVIEW_CONFIG = replace(_REVIEW_CONFIG, max_hold_bars=2)
 
 
 @dataclass(frozen=True)
@@ -393,10 +403,10 @@ def _run_review_case(
     bar: OHLC,
     spread: float,
     *,
-    contract_size: float = 100,
-    lot: float = 0.5,
+    config: SimConfig = _REVIEW_CONFIG,
+    signal_bar: OHLC = _REVIEW_SIGNAL,
 ) -> SimResult[CardIntent]:
-    candles = _candles([_REVIEW_SIGNAL, bar], minutes=[0, 180])
+    candles = _candles([signal_bar, bar], minutes=[0, 180])
     costs = CostModel(
         np.asarray([0.75, spread]),
         0,
@@ -405,17 +415,7 @@ def _run_review_case(
         np.zeros(2),
         np.zeros(2, dtype=np.bool_),
     )
-    config = replace(
-        _PRESET,
-        contract_size=contract_size,
-        sizing_balance=None,
-        costs=costs,
-        lots=replace(_PRESET.lots, min_lot=lot, lot_step=None, max_lot=lot),
-        market_fill="signal_close",
-        max_hold_bars=1,
-        end_of_data="close_at_last_close",
-    )
-    return run(candles, [intent], np.ones(2), config)
+    return run(candles, [intent], np.ones(2), replace(config, costs=costs))
 
 
 @pytest.mark.parametrize(
@@ -483,8 +483,108 @@ def test_review_price_grid_rejects_gaps(
 
 def test_review_case_6009_rejects_nonfinite_realized_money_risk() -> None:
     intent = CardIntent(0, "long", "market", None, -1e308, 0.01, target_price=2000)
-    result = _run_review_case(intent, _REVIEW_SIGNAL, 0, contract_size=1, lot=4)
+    config = replace(
+        _REVIEW_CONFIG,
+        contract_size=1,
+        lots=replace(_REVIEW_CONFIG.lots, min_lot=4, max_lot=4),
+    )
+    result = _run_review_case(intent, _REVIEW_SIGNAL, 0, config=config)
     _assert_rejected(result, "nonfinite_geometry", "long")
+
+
+@pytest.mark.parametrize(
+    ("side", "stop", "bar", "grid_target", "stored_target"),
+    [
+        ("long", 99.82, (99.85, 100.36, 99.84, 100.10), 100.36, 100.36000000000001),
+        ("short", 100.18, (100, 100.01, 99.49, 99.84), 99.64, 99.63999999999999),
+    ],
+    ids=["8410-long", "8411-short"],
+)
+def test_review_derived_target_touches_grid_quote(
+    side: Direction, stop: float, bar: OHLC, grid_target: float, stored_target: float
+) -> None:
+    intent = CardIntent(0, side, "market", None, stop, 0.01, target_multiple=2)
+    result = _run_review_case(
+        intent,
+        bar,
+        0.15,
+        config=_TARGET_REVIEW_CONFIG,
+        signal_bar=_TARGET_REVIEW_SIGNAL,
+    )
+    trade = _assert_execution(
+        result, _Expected((1, 100), (1, grid_target, "tp"), 0.18, 2)
+    )
+    assert trade.exits[0].price == stored_target
+    assert trade.initial_lot == 0.5
+    assert result.final_balance == pytest.approx(10018, rel=0, abs=1e-9)
+
+
+@pytest.mark.parametrize(
+    ("side", "stop", "bar", "target", "expected"),
+    [
+        (
+            "long",
+            99.82,
+            (99.85, 100.36, 99.84, 100.10),
+            100.37,
+            _Expected((1, 100), (1, 100.10, "end_of_data"), 0.18, 0.10 / 0.18),
+        ),
+        (
+            "short",
+            100.18,
+            (100, 100.01, 99.49, 99.84),
+            99.63,
+            _Expected((1, 100), (1, 99.99, "end_of_data"), 0.18, 0.01 / 0.18),
+        ),
+    ],
+    ids=["long", "short"],
+)
+def test_card_target_one_point_past_quote_misses(
+    side: Direction, stop: float, bar: OHLC, target: float, expected: _Expected
+) -> None:
+    intent = CardIntent(0, side, "market", None, stop, 0.01, target_price=target)
+    result = _run_review_case(
+        intent,
+        bar,
+        0.15,
+        config=_TARGET_REVIEW_CONFIG,
+        signal_bar=_TARGET_REVIEW_SIGNAL,
+    )
+    _assert_execution(result, expected)
+
+
+def test_card_like_long_sl_touches_grid_quote_without_open_gap() -> None:
+    stop = 99.82000000000001
+    intent = CardIntent(0, "long", "market", None, stop, 0.01, target_price=101)
+    result = _run_review_case(intent, (99.82, 99.98, 99.82, 99.85), 0.15)
+    trade = _assert_execution(result, _Expected((1, 99.97), (1, stop, "sl"), 0.15, -1))
+    # The normalized bid open is equal within tolerance, so use the stored SL.
+    assert trade.exits[0].price == stop
+
+
+@pytest.mark.parametrize(
+    ("intent", "bid"),
+    [
+        (
+            CardIntent(
+                0, "long", "market", None, nextafter(100, -inf), 0.01, target_price=102
+            ),
+            99.85,
+        ),
+        (
+            CardIntent(
+                0, "short", "market", None, 102, 0.01, target_price=nextafter(100, -inf)
+            ),
+            100,
+        ),
+    ],
+    ids=["long-at-sl", "short-at-tp"],
+)
+def test_market_gap_invalid_at_binary64_noisy_equality(
+    intent: CardIntent, bid: float
+) -> None:
+    result = _run_review_case(intent, (bid,) * 4, 0.15)
+    _assert_rejected(result, "gap_invalid", intent.direction)
 
 
 @pytest.mark.parametrize(
@@ -494,7 +594,9 @@ def test_review_case_6009_rejects_nonfinite_realized_money_risk() -> None:
         (878.32, _Expected((1, 878.30), (1, 878, "max_hold"), 1.30, -0.30 / 1.30)),
         (
             nextafter(878.31, inf),
-            _Expected((1, 878.30), (1, 878, "max_hold"), 1.30, -0.30 / 1.30),
+            _Expected(
+                (1, 878.30), (1, nextafter(878.31, inf), "tp"), 1.30, 0.01 / 1.30
+            ),
         ),
     ],
     ids=["decimal-touch", "one-point-miss", "unrounded-level"],
@@ -506,7 +608,8 @@ def test_long_target_compares_normalized_bid(
     # The adjacent float preserves the artifact after parsing into binary64.
     high = nextafter(878.31, -inf)
     result = _run_review_case(intent, (878, high, 877.90, 878), 0.30)
-    _assert_execution(result, expected)
+    trade = _assert_execution(result, expected)
+    assert trade.exits[0].price == expected.exit[1]
 
 
 @pytest.mark.parametrize(

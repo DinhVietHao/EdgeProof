@@ -30,6 +30,8 @@ type _RunEndReason = Literal["balance_stop", "end_of_data"]
 type _RejectionReason = Literal["nonpositive_risk", "nonfinite_geometry", "gap_invalid"]
 
 _LOT_STEP_TOLERANCE = Fraction(1, 10**9)
+# At this precision even the grid point rounds to zero in binary64.
+_BINARY64_DECIMAL_UNDERFLOW = 324
 
 
 @dataclass(frozen=True, slots=True)
@@ -213,6 +215,17 @@ class _Position[IntentT: Intent]:
         )
 
 
+def _price_at_least(
+    price: float, level: float, digits: int | None, *, strict: bool = False
+) -> bool:
+    # Reverse the operands for downward comparisons. None selects legacy ordering.
+    if digits is None or digits >= _BINARY64_DECIMAL_UNDERFLOW:
+        return price > level if strict else price >= level
+    epsilon: float = 10 ** -(digits + 7)
+    difference = price - level
+    return difference > epsilon if strict else difference >= -epsilon
+
+
 @dataclass(frozen=True, slots=True)
 class _Bar:
     index: int
@@ -250,11 +263,19 @@ class _Bar:
         bid = self._on_grid(digits)
         return bid.on_ask()._on_grid(digits) if ask else bid
 
-    def adverse_touch(self, direction: Direction, price: float) -> bool:
-        return self.low <= price if direction == "long" else self.high >= price
+    def adverse_touch(
+        self, direction: Direction, price: float, digits: int | None = None
+    ) -> bool:
+        if direction == "long":
+            return _price_at_least(price, self.low, digits)
+        return _price_at_least(self.high, price, digits)
 
-    def favorable_touch(self, direction: Direction, price: float) -> bool:
-        return self.high >= price if direction == "long" else self.low <= price
+    def favorable_touch(
+        self, direction: Direction, price: float, digits: int | None = None
+    ) -> bool:
+        if direction == "long":
+            return _price_at_least(self.high, price, digits)
+        return _price_at_least(price, self.low, digits)
 
 
 def _floor_to_step(lot: float, step: float | None) -> float:
@@ -278,9 +299,11 @@ def _entry_price(order: _Order[Intent], bar: _Bar, digits: int | None) -> float 
     intent = order.intent
     level = order.entry_level
     direction = intent.direction
+    comparison_digits = None
     if isinstance(intent, CardIntent):
         assert digits is not None
         bar = bar.card_quote(digits, ask=direction == "long")
+        comparison_digits = digits
     elif isinstance(intent, StopIntent) and direction == "long":
         bar = bar.on_ask()
     if level is None:
@@ -288,11 +311,17 @@ def _entry_price(order: _Order[Intent], bar: _Bar, digits: int | None) -> float 
     if isinstance(intent, StopIntent) or (
         isinstance(intent, CardIntent) and intent.kind == "stop"
     ):
-        gaps_through = bar.open >= level if direction == "long" else bar.open <= level
+        gaps_through = (
+            _price_at_least(bar.open, level, comparison_digits)
+            if direction == "long"
+            else _price_at_least(level, bar.open, comparison_digits)
+        )
         if gaps_through:
             return bar.open
-        return level if bar.favorable_touch(direction, level) else None
-    return level if bar.adverse_touch(direction, level) else None
+        return (
+            level if bar.favorable_touch(direction, level, comparison_digits) else None
+        )
+    return level if bar.adverse_touch(direction, level, comparison_digits) else None
 
 
 class _Simulation[IntentT: Intent]:
@@ -344,8 +373,14 @@ class _Simulation[IntentT: Intent]:
             self._reject(order, bar, "nonfinite_geometry")
             return None
         sign = 1 if intent.direction == "long" else -1
+        digits = self.config.digits
+        assert digits is not None
         target = intent.target_price
-        if risk_per_lot <= 0 or (target is not None and (target - entry) * sign <= 0):
+        at_or_past_stop = _price_at_least(sign * order.stop, sign * entry, digits)
+        at_or_past_target = target is not None and _price_at_least(
+            sign * entry, sign * target, digits
+        )
+        if risk_per_lot <= 0 or at_or_past_stop or at_or_past_target:
             self._reject(order, bar, "gap_invalid")
             return None
         if target is None:
@@ -501,7 +536,11 @@ class _Simulation[IntentT: Intent]:
             OrderEvent("closed", order.intent_index, bar.index, price, reason)
         )
 
-    def _stop_price(self, position: _Position[IntentT], bar: _Bar) -> float:
+    def _stop_price(
+        self, position: _Position[IntentT], bar: _Bar, digits: int | None
+    ) -> float:
+        if self.config.gap_fill != "at_open":
+            return position.stop
         intent = position.order.intent
         if (
             bar.index == position.fill_bar
@@ -510,26 +549,30 @@ class _Simulation[IntentT: Intent]:
         ):
             # The fixed limit fill cannot be followed by a stop at the earlier open.
             return position.stop
-        if (
-            self.config.gap_fill == "at_open"
-            and (bar.open - position.stop) * position.sign < 0
-        ):
-            return bar.open
-        return position.stop
+        sign = position.sign
+        gaps_through = (
+            (bar.open - position.stop) * sign < 0
+            if digits is None
+            else _price_at_least(
+                sign * position.stop, sign * bar.open, digits, strict=True
+            )
+        )
+        return bar.open if gaps_through else position.stop
 
     def _manage(self, position: _Position[IntentT], bar: _Bar) -> None:
         intent = position.order.intent
         bar = position.exit_bar(bar, self.config.digits)
-        if bar.adverse_touch(intent.direction, position.stop):
+        digits = self.config.digits if isinstance(intent, CardIntent) else None
+        if bar.adverse_touch(intent.direction, position.stop, digits):
             reason: _ExitReason = "breakeven_sl" if position.breakeven else "sl"
-            self._close(position, bar, self._stop_price(position, bar), reason)
+            self._close(position, bar, self._stop_price(position, bar, digits), reason)
             return
         target_reason: _ExitReason = "tp"
         if isinstance(intent, OrderIntent):
             self._manage_legacy(position, bar, intent)
             target_reason = "tp2"
         max_hold = self.config.max_hold_bars
-        if bar.favorable_touch(intent.direction, position.target):
+        if bar.favorable_touch(intent.direction, position.target, digits):
             self._close(position, bar, position.target, target_reason)
         elif max_hold is not None and position.age >= max_hold:
             self._close(position, bar, bar.close, "max_hold")
