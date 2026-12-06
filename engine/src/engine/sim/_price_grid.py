@@ -25,13 +25,14 @@ def round_order_level(
     """
     if not isfinite(level):
         raise ValueError(f"level must be finite, got {level!r}")
+    level = float(level)
     if type(digits) is not int or digits < 0:
         raise ValueError(f"digits must be a nonnegative integer, got {digits!r}")
     if digits >= _BINARY64_DECIMAL_UNDERFLOW:
         # Moving by at most one tick cannot change any finite binary64 price.
-        return float(level)
+        return level
     if round(level, digits) == level:
-        return float(level)
+        return level
 
     scale = 10**digits
     ticks = Fraction(level) * scale

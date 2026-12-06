@@ -3,6 +3,7 @@
 from math import inf, nan, nextafter
 from random import Random
 
+import numpy as np
 import pytest
 from engine.sim import Direction, round_order_level
 from engine.sim._price_grid import OrderLevelRole
@@ -39,6 +40,30 @@ def test_canonical_tick_takes_precedence_over_epsilon(
 ) -> None:
     rounded = round_order_level(tick, digits=digits, direction=direction, role=role)
     assert rounded == tick
+
+
+@pytest.mark.parametrize(("direction", "role", "_up"), _CASES)
+def test_numpy_canonical_tick_matches_builtin_float(
+    direction: Direction, role: OrderLevelRole, _up: bool
+) -> None:
+    level = float.fromhex("0x1.00633d2b36ebcp+25")
+    builtin_rounded = round_order_level(level, digits=8, direction=direction, role=role)
+    numpy_rounded = round_order_level(
+        np.float64(level), digits=8, direction=direction, role=role
+    )
+    assert type(builtin_rounded) is type(numpy_rounded) is float
+    assert builtin_rounded.hex() == numpy_rounded.hex() == level.hex()
+
+
+@pytest.mark.filterwarnings("error::RuntimeWarning")
+@pytest.mark.parametrize("digits", [309, 323])
+def test_negative_zero_keeps_its_sign_at_high_precision(digits: int) -> None:
+    for level in (-0.0, np.float64(-0.0)):
+        rounded = round_order_level(
+            level, digits=digits, direction="long", role="entry"
+        )
+        assert type(rounded) is float
+        assert rounded.hex() == "-0x0.0p+0"
 
 
 @pytest.mark.parametrize(("direction", "role", "_up"), _CASES)
@@ -116,7 +141,9 @@ def test_nonfinite_order_level_raises(level: float) -> None:
 
 
 def test_precision_beyond_binary64_grid_resolution() -> None:
-    level = -5e-324
-    assert (
-        round_order_level(level, digits=10**10, direction="long", role="entry") == level
-    )
+    for level in (-5e-324, np.float64(-5e-324)):
+        rounded = round_order_level(
+            level, digits=10**10, direction="long", role="entry"
+        )
+        assert type(rounded) is float
+        assert rounded == level

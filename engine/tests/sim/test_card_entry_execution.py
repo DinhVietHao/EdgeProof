@@ -149,6 +149,25 @@ def test_limit_touches_at_equality(
     _assert_execution(result, _Expected((1, 100), (2, target, "tp"), 2, 1.925))
 
 
+def test_numpy_buy_limit_fills_at_its_canonical_tick() -> None:
+    entry = np.float64(float.fromhex("0x1.00633d2b36ebcp+25"))
+    intent = CardIntent(
+        0, "long", "limit", entry, 33_605_240, 0.01, target_price=33_605_250
+    )
+    candles = _candles(
+        [
+            (33_605_244, 33_605_245, 33_605_243, 33_605_244),
+            (33_605_244, 33_605_245, 33_605_241, 33_605_244),
+        ]
+    )
+    config = replace(_REVIEW_CONFIG, digits=8)
+    result = run(candles, [intent], np.ones(len(candles.ts)), config)
+    (trade,) = result.trades
+    assert trade.fill_bar == 1
+    assert trade.entry_price == 33_605_242.33761355
+    assert trade.intent.entry_level is entry
+
+
 @pytest.mark.parametrize(
     ("side", "bar"),
     [
