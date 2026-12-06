@@ -57,36 +57,49 @@ def test_link_destination_forms(markdown: str, targets: list[str]) -> None:
     assert [target for _, target in link_targets(lines)] == targets
 
 
+def test_cli_success_prints_exact_file_count(tmp_path: Path) -> None:
+    """Print one pass line for the two Markdown files checked."""
+    source = tmp_path / "source.md"
+    source.write_text("[target](target.md#target)\n", encoding="utf-8")
+    target = tmp_path / "target.md"
+    target.write_text("# Target\n", encoding="utf-8")
+    result = subprocess.run(
+        [sys.executable, str(CHECKER), str(source), str(target)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0
+    assert result.stdout == "check-docs: OK, 2 files checked\n"
+    assert result.stderr == ""
+
+
 @pytest.mark.parametrize(
-    ("content", "expected_code", "message"),
+    ("content", "message"),
     [
-        ("# Valid\n", 0, ""),
-        ("[bad](missing(a(b)).md)", 1, "C2 missing target missing(a(b)).md"),
+        ("[bad](missing(a(b)).md)", "C2 missing target missing(a(b)).md"),
         pytest.param(
             r'[a](missing.md "a \" b")',
-            1,
             "C2 missing target missing.md",
             id="escaped-double-quote-title",
         ),
         pytest.param(
             r"[a](missing.md 'a \' b')",
-            1,
             "C2 missing target missing.md",
             id="escaped-single-quote-title",
         ),
         pytest.param(
             r"[a](missing.md (a \) b))",
-            1,
             "C2 missing target missing.md",
             id="escaped-parenthesis-title",
         ),
-        ("B-99", 1, "C1 backlog id B-99"),
+        ("B-99", "C1 backlog id B-99"),
     ],
 )
-def test_cli_exit_codes(
-    tmp_path: Path, content: str, expected_code: int, message: str
+def test_cli_findings_print_only_the_finding(
+    tmp_path: Path, content: str, message: str
 ) -> None:
-    """Verify the real CLI's success and finding exit codes and messages."""
+    """Keep exit code 1 and the exact finding output."""
     source = tmp_path / "source.md"
     source.write_text(content, encoding="utf-8")
     result = subprocess.run(
@@ -95,8 +108,8 @@ def test_cli_exit_codes(
         text=True,
         check=False,
     )
-    assert result.returncode == expected_code
-    assert message in result.stdout
+    assert result.returncode == 1
+    assert result.stdout == f"{source}:1: {message}\n"
     assert result.stderr == ""
 
 
@@ -109,7 +122,9 @@ def test_cli_unreadable_source_returns_usage_error(tmp_path: Path) -> None:
         check=False,
     )
     assert result.returncode == 2
+    assert result.stdout == ""
     assert "error:" in result.stderr
+    assert "check-docs: OK" not in result.stderr
 
 
 @pytest.mark.parametrize(("opening", "closing"), [('"', '"'), ("'", "'"), ("(", ")")])
@@ -127,7 +142,7 @@ def test_title_escape_pairs_extract_only_valid_links(
 def test_title_escape_pairs_cli_reports_only_valid_links(
     tmp_path: Path, opening: str, closing: str, title: str, is_link: bool
 ) -> None:
-    """Check real files for exact C2 output or silent success for malformed links."""
+    """Check real files for exact C2 output or a pass line for malformed links."""
     source = tmp_path / "source.md"
     source.write_text(
         f"[a](missing.md {opening}{title.format(close=closing)})", encoding="utf-8"
@@ -140,6 +155,8 @@ def test_title_escape_pairs_cli_reports_only_valid_links(
     )
     assert result.returncode == int(is_link)
     assert result.stdout == (
-        f"{source}:1: C2 missing target missing.md\n" if is_link else ""
+        f"{source}:1: C2 missing target missing.md\n"
+        if is_link
+        else "check-docs: OK, 1 files checked\n"
     )
     assert result.stderr == ""

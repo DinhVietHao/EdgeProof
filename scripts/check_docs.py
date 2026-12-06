@@ -159,7 +159,7 @@ def check_file(path: Path) -> list[str]:
 
 
 def main() -> int:
-    """Parse optional paths and print findings; return 0, 1, or 2 for usage errors."""
+    """Check optional paths and print findings or a pass line, with exit codes 0–2."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("paths", nargs="*", type=Path)
     args = parser.parse_args()
@@ -181,8 +181,11 @@ def main() -> int:
         findings = [finding for path in paths for finding in check_file(path)]
     except (OSError, UnicodeError, ValueError, subprocess.CalledProcessError) as error:
         parser.error(str(error))
-    print("\n".join(findings), end="\n" if findings else "")
-    return int(bool(findings))
+    if findings:
+        print("\n".join(findings))
+        return 1
+    print(f"check-docs: OK, {len(paths)} files checked")
+    return 0
 
 
 if __name__ == "__main__":
