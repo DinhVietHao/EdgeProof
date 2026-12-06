@@ -678,6 +678,41 @@ evaluates that bar's signals. It uses the signal's bid entry and stop in a
 single full target at 2R. Count each final-bar signal in `no_next_bar` and exclude it
 from lifecycle selection.
 
+### R12 live zone overlap (D-131)
+
+Apply this rule separately to card zones within each versioned hypothesis.
+Controls follow their own formation rules. Batch-1 H-042 uses the congestion
+merge in §11 Card signals.
+
+- Process candidates by ascending `(form_bar, origin_bar, setup_id)`.
+  `form_bar` is the bar at whose close the zone exists. `origin_bar` is the
+  earliest defining bar. The nonnegative integer setup ID is unique within
+  the hypothesis.
+- Reject formation when an earlier formed, live zone on the same side
+  intersects the candidate's closed price interval. For candidate `N` and zone
+  `Z`, intersection means `N.bottom <= Z.top` and `Z.bottom <= N.top`. Use
+  exact binary64 detection levels. Edge contact counts, and any positive gap
+  separates the intervals. Opposite-side zones can form independently. A
+  rejected candidate never blocks later formation.
+- `end_bar` is the first bar on which the zone stops being live. Use the bar
+  of its order's first executable touch, the close that reads its card cancel
+  or expiry, or the last bar of its life, whichever comes first. Use `None`
+  for a zone live through the available data. A previously formed zone can
+  block at a candidate close only if its end is `None` or
+  `N.form_bar < Z.end_bar`. Resolve touches and close-based ends on that bar
+  before testing formation at the close. The card provides its own lifecycle.
+- For touch-based ends, use the simulator's
+  [R12 executable touch](#r12-card-entries-d-117-d-120) on the order level
+  after `round_order_level` (D-130). Start on the bar after arming and include
+  the last eligible bar. T3 uses executable bid or ask and includes equality.
+  The touch ends liveness on that bar for every terminal outcome, including
+  fill, busy skip, both-sides conflict, loss of arbitration, and rejection.
+- Convert bounds with builtin `float` and require finite `bottom <= top`.
+  Zero-width intervals are valid. Side must be `long` or `short`. Bar indices
+  are nonnegative integers, with `origin_bar <= form_bar` and
+  `end_bar >= form_bar` whenever supplied. A zone with `end_bar == form_bar`
+  never blocks. Invalid candidates or duplicate setup IDs raise `ValueError`.
+
 ### Execution costs and preset (D-089)
 
 `card_costs(candles, session_dates)` builds the ×1 costs using the dates
