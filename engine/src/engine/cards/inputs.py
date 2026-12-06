@@ -9,18 +9,49 @@ from engine.indicators import FloatArray, sma
 
 _VOLUME_WINDOW = 20
 _SPIKE_MULTIPLE = 3
+_MAX_FLOAT_TICK_COUNT = 2**53
 UNKNOWN = -1
 NON_SPIKE = 0
 SPIKE = 1
+
+
+def _tick_count(value: object, row: int) -> int:
+    if (
+        isinstance(value, (int, np.integer))
+        and not isinstance(value, (bool, np.timedelta64))
+        and value >= 0
+    ):
+        return int(value)
+    if isinstance(value, (float, np.floating)) and isfinite(value):
+        count = int(value)
+        if 0 <= count <= _MAX_FLOAT_TICK_COUNT and value == count:
+            return count
+    raise ValueError(
+        f"expected a nonnegative integer tick volume at row {row}, got {value!r}; "
+        f"floating-point counts must be at most {_MAX_FLOAT_TICK_COUNT}"
+    )
+
+
+def _tick_counts(volume: ArrayLike) -> list[int]:
+    # Inferred dtypes can round a mix of signed and unsigned integer counts.
+    series = (
+        volume if isinstance(volume, np.ndarray) else np.asarray(volume, dtype=object)
+    )
+    if series.ndim != 1:
+        raise ValueError(
+            f"expected a one-dimensional tick volume series, got {series.shape}"
+        )
+    values = series.tolist() if series.dtype.kind in "iuf" else series
+    return [_tick_count(value, row) for row, value in enumerate(values)]
 
 
 def volume_ma20(volume: ArrayLike) -> FloatArray:
     """Return float64 mean tick volume over 20 rows ending at each row.
 
     The chronological volume series includes all spikes. The first 19 rows
-    are NaN. Raise ValueError for invalid series shape or interior NaN.
+    are NaN. Raise ValueError for an invalid series shape or tick count.
     """
-    return sma(volume, _VOLUME_WINDOW)
+    return sma(_tick_counts(volume), _VOLUME_WINDOW)
 
 
 def spike_mask(volume: ArrayLike) -> NDArray[np.int8]:
@@ -28,27 +59,11 @@ def spike_mask(volume: ArrayLike) -> NDArray[np.int8]:
 
     Return int8 codes UNKNOWN for the first 19 rows, SPIKE when a bar's
     volume strictly exceeds three times its window mean, and NON_SPIKE
-    otherwise. Raise ValueError for nonintegral, negative or nonfinite counts
-    or an input other than a one-dimensional numeric series.
+    otherwise. Raise ValueError unless the series is one-dimensional and each
+    count is a nonnegative integer or an integral float up to 2**53.
     """
-    series = np.asarray(volume)
-    if series.ndim != 1 or series.dtype.kind not in "iuf":
-        raise ValueError(
-            f"expected a one-dimensional tick volume series, got {series.shape} "
-            f"with dtype {series.dtype}"
-        )
-    invalid = ~np.isfinite(series) | (series < 0)
-    if series.dtype.kind == "f":
-        invalid |= series != np.trunc(series)
-    if invalid.any():
-        row = int(invalid.argmax())
-        raise ValueError(
-            f"expected a nonnegative integer tick volume at row {row}, "
-            f"got {series[row]}"
-        )
-
     # Python integers keep both sides exact even when the products exceed int64.
-    ticks = [int(value) for value in series]
+    ticks = _tick_counts(volume)
     mask = np.full(len(ticks), UNKNOWN, dtype=np.int8)
     prior_rows = _VOLUME_WINDOW - 1
     total = sum(ticks[:prior_rows])
@@ -63,27 +78,33 @@ def spike_mask(volume: ArrayLike) -> NDArray[np.int8]:
 
 
 def spike_excluded_mean(
-    volume: FloatArray, mask: NDArray[np.int8], first: int, last: int
+    volume: ArrayLike, mask: NDArray[np.int8], first: int, last: int
 ) -> float | None:
-    """Return mean tick volume over the inclusive zero-based row range.
+    """Return the correctly rounded mean tick volume over an inclusive range.
 
-    The mask must classify the same volume series. Return None for an empty
-    or out-of-bounds range, unknown status in the range, or no retained rows.
-    Raise ValueError for mismatched volume and mask shapes.
+    The mask must classify the same chronological counts and use zero-based
+    rows. Return None for an empty or out-of-bounds range, unknown status in
+    the range, or no retained rows. Raise ValueError for invalid counts or
+    incompatible volume and mask shapes.
     """
-    if volume.ndim != 1 or mask.shape != volume.shape:
+    ticks = _tick_counts(volume)
+    if mask.shape != (len(ticks),):
         raise ValueError(
-            f"volume shape {volume.shape} and mask shape {mask.shape} "
+            f"volume shape {(len(ticks),)} and mask shape {mask.shape} "
             "must match as one-dimensional arrays"
         )
-    if not 0 <= first <= last < len(volume):
+    if not 0 <= first <= last < len(ticks):
         return None
     rows = slice(first, last + 1)
     statuses = mask[rows]
     if np.any(statuses == UNKNOWN):
         return None
-    retained = volume[rows][statuses == NON_SPIKE]
-    return float(retained.mean()) if retained.size else None
+    retained = [
+        tick
+        for tick, status in zip(ticks[rows], statuses, strict=True)
+        if status == NON_SPIKE
+    ]
+    return sum(retained) / len(retained) if retained else None
 
 
 def has_lookback(bar: int, rows: int) -> bool:

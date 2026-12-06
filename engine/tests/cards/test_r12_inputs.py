@@ -1,9 +1,13 @@
 """Pin R12 volume and availability inputs with hand-computed cases."""
 
+from fractions import Fraction
+from random import Random
+
 import numpy as np
 import pytest
 from engine.cards import inputs
 from engine.indicators import atr
+from numpy.typing import ArrayLike, DTypeLike
 
 _VOLUME = (1.0,) * 19 + (20.0, 20.0, 10.0, 4.0)
 
@@ -42,12 +46,63 @@ def test_spike_mask_keeps_a_one_tick_margin_at_large_integer_counts() -> None:
     volume = [1] * 18 + [6_533_221_859_438_799_518, 1_152_921_504_606_846_977]
 
     assert inputs.spike_mask(volume)[-1] == 1
+    assert inputs.spike_mask(np.array(volume, dtype=np.int64))[-1] == 1
+
+
+@pytest.mark.parametrize("dtype", [None, np.uint64], ids=["list", "uint64"])
+def test_spike_mask_preserves_counts_that_need_uint64(dtype: DTypeLike) -> None:
+    count = 2**62 + 1
+    ticks = [count] * 17 + [11, 0, 3 * count + 2]
+    volume = ticks if dtype is None else np.array(ticks, dtype=dtype)
+
+    assert inputs.spike_mask(volume)[-1] == 1
+
+
+def test_spike_mask_preserves_mixed_integer_scalars() -> None:
+    count = 2**62 + 1
+    volume: list[np.int64 | np.uint64] = [np.int64(count)] * 17
+    volume.extend([np.int64(11), np.int64(0), np.uint64(3 * count + 2)])
+
+    assert inputs.spike_mask(volume)[-1] == 1
 
 
 @pytest.mark.parametrize("bad", [0.5, -1.0, np.nan, np.inf])
 def test_spike_mask_rejects_invalid_tick_count(bad: float) -> None:
     with pytest.raises(ValueError, match="nonnegative integer tick volume at row 1"):
         inputs.spike_mask([1.0, bad])
+
+
+@pytest.mark.parametrize(
+    ("volume", "row"),
+    [
+        pytest.param(np.array([0.0, float(2**53 + 2)]), 1, id="float64-above-limit"),
+        pytest.param([0, float(2**53 + 2)], 1, id="mixed-list-float-above-limit"),
+        pytest.param([0, -1], 1, id="negative-int"),
+        pytest.param([0, True], 1, id="mixed-list-bool"),
+        pytest.param(np.array([False, True]), 0, id="bool-array"),
+    ],
+)
+def test_volume_inputs_reject_invalid_counts_at_their_row(
+    volume: ArrayLike, row: int
+) -> None:
+    mask = np.zeros(2, dtype=np.int8)
+    message = f"nonnegative integer tick volume at row {row}"
+
+    with pytest.raises(ValueError, match=message):
+        inputs.spike_mask(volume)
+    with pytest.raises(ValueError, match=message):
+        inputs.spike_excluded_mean(volume, mask, 0, 1)
+    with pytest.raises(ValueError, match=message):
+        inputs.volume_ma20(volume)
+
+
+def test_volume_inputs_accept_float64_at_the_limit() -> None:
+    volume = np.full(20, float(2**53), dtype=np.float64)
+    mask = inputs.spike_mask(volume)
+
+    assert mask[-1] == 0
+    assert inputs.spike_excluded_mean(volume, mask, 19, 19) == 2**53
+    assert inputs.volume_ma20(volume)[-1] == 2**53
 
 
 @pytest.mark.parametrize(
@@ -76,6 +131,43 @@ def test_spike_excluded_mean_can_return_a_valid_zero() -> None:
     volume = np.zeros(20, dtype=np.float64)
 
     assert inputs.spike_excluded_mean(volume, inputs.spike_mask(volume), 19, 19) == 0.0
+
+
+@pytest.mark.parametrize(
+    "dtype",
+    [None, np.int64, np.uint64, np.float64],
+    ids=["list", "int64", "uint64", "float64"],
+)
+def test_spike_excluded_mean_rounds_the_exact_sum(dtype: DTypeLike) -> None:
+    ticks = [2**53] * 20 + [1, 1]
+    volume = ticks if dtype is None else np.array(ticks, dtype=dtype)
+
+    assert (
+        inputs.spike_excluded_mean(volume, inputs.spike_mask(volume), 19, 21)
+        == 3_002_399_751_580_331.5
+    )
+
+
+def test_spike_excluded_mean_matches_fraction_on_seeded_series() -> None:
+    rng = Random(73)
+
+    for _ in range(500):
+        bit_width = rng.choice([53, 63, 64, 80])
+        size = rng.randint(20, 90)
+        volume = [rng.getrandbits(rng.randint(0, bit_width)) for _ in range(size)]
+        first = rng.randrange(19, len(volume))
+        last = rng.randrange(first, len(volume))
+        retained = [
+            volume[row]
+            for row in range(first, last + 1)
+            if volume[row] <= 3 * Fraction(sum(volume[row - 19 : row + 1]), 20)
+        ]
+        expected = float(Fraction(sum(retained), len(retained))) if retained else None
+
+        assert (
+            inputs.spike_excluded_mean(volume, inputs.spike_mask(volume), first, last)
+            == expected
+        )
 
 
 def test_available_atr_starts_at_row_14_with_production_wilder_seed() -> None:

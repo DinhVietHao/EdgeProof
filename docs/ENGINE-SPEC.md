@@ -64,6 +64,10 @@ Parity tolerance: PF and mean PF ±0.01, trades exact, worst maxDD ±0.05 percen
 
 ### R12 card inputs
 
+- R12 volume inputs are one-dimensional. Nonnegative Python and NumPy
+  integers keep their exact counts. Floating-point counts must be finite,
+  nonnegative, integral and at most `2**53` (inclusive). Invalid counts,
+  including booleans, raise `ValueError` with the zero-based row (D-117, D-123).
 - Use the 20 observed rows ending at the stated bar, including that bar, for
   the float64 tick-volume MA20. Include every volume in MA20. MA20 is
   unavailable until the twentieth row. Count only observed rows for all bar
@@ -74,7 +78,9 @@ Parity tolerance: PF and mean PF ±0.01, trades exact, worst maxDD ±0.05 percen
   is strictly greater than `3 × sum of the 20 volumes`. Equality is a
   non-spike. The first 19 rows have unknown spike status (D-123).
 - A spike-excluded volume mean uses the non-spike rows of the requested
-  inclusive row range. It is unavailable (`None`) if the range is empty,
+  inclusive row range. Sum the retained counts as exact integers and divide
+  by the number of retained rows to return a correctly rounded float
+  (D-117, D-123). It is unavailable (`None`) if the range is empty,
   extends outside the observed rows, contains an unknown spike status or has
   no non-spike rows. A required unavailable mean yields no setup or no vote,
   according to the card rule.
