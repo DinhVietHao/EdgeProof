@@ -262,7 +262,14 @@ the same stop intents and derives levels using the doubled spread input.
 `CardIntent` takes the zero-based submission bar `s`, direction, entry kind,
 protective stop, and risk fraction. Supply an entry level for a limit or stop
 and exactly one target specification, an absolute price or a positive initial
-R multiple. Use submitted levels as given. The price grid is
+R multiple. Round each submitted order level once, at submission or replace,
+to the grid one tick against the trader: buy entry levels up, sell entry
+levels down; long SL down, short SL up; long absolute targets up, short
+absolute targets down. A level already on a tick, `round(level, digits) == level`,
+stays unchanged; another level within `eps` of a tick stays on that tick (D-128).
+`round_order_level` implements this rule; card code uses it for
+trade-like level races, and detection levels stay exact. Nonfinite levels are
+not rounded. The price grid is
 `point = 10 ** -digits`, with `digits` from `SimConfig`. The XAUUSD card
 preset supplies `digits=2` (point `0.01`). Raise `ValueError` if a
 `run()` input or `run_policy()` submission contains a `CardIntent` and
@@ -277,8 +284,8 @@ Quote-to-level comparisons treat prices as equal within
 For prices `a` and `b`, `a ≥ b` means `a − b ≥ −eps` and `a ≤ b` means
 `a − b ≤ eps`. A strict comparison requires a difference beyond `eps`.
 This rule applies to touches, opening gaps, and fill geometry. A one-point
-miss stays a miss. Keep submitted and derived levels at their stored values
-and use those values for fills and exits specified at a level.
+miss stays a miss. Keep rounded levels at their stored values and use those
+values for fills and exits specified at a level.
 
 | Rule | Long | Short |
 | --- | --- | --- |
@@ -304,9 +311,9 @@ rejections have reason `gap_invalid`. Nonfinite
 calculated risk or target geometry has reason `nonfinite_geometry`. After
 sizing, also reject with `nonfinite_geometry` if
 `abs(fill − SL) × contract_size × lot` is nonfinite. Keep an absolute
-target at its submitted level. Resolve a submitted R multiple `k` once at
+target at its rounded level. Resolve a submitted R multiple `k` once at
 fill as `fill + k × R` in bid terms for a long or `fill − k × R` in ask
-terms for a short.
+terms for a short, then round it like an absolute target.
 
 Check SL before the full target on every managed row, including the fill
 row. When a limit fills on a row that also touches SL, exit at the SL

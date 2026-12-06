@@ -1,5 +1,6 @@
 """Public bar-event simulator inputs, results and runner."""
 
+from engine.sim._price_grid import round_order_level
 from engine.sim.config import (
     BoolArray,
     CancelOrder,
@@ -48,6 +49,7 @@ __all__ = [
     "SimResult",
     "StopIntent",
     "TradeRecord",
+    "round_order_level",
     "run",
     "run_policy",
 ]

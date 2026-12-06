@@ -432,6 +432,45 @@ def test_policy_actions_match_precomputed_close_schedule() -> None:
     )
 
 
+def test_replace_rounds_all_levels_before_the_next_touch() -> None:
+    initial = _card("long", "limit", 99)
+    replacement = ReplaceOrder(
+        1, 0, entry_level=99.505, stop_level=94.505, target_price=104.505
+    )
+
+    class Policy:
+        def on_bar(
+            self, bar: int, events: Sequence[OrderEvent]
+        ) -> Sequence[CardIntent | CardOrderAction]:
+            if bar == 0:
+                return (initial,)
+            if bar == replacement.bar:
+                return (replacement,)
+            return ()
+
+    touch = (100, 100, 99.51, 100)
+    bars = [_QUIET, touch, touch, (104.50, 104.51, 104.50, 104.51)]
+    result = run_policy(_candles(bars), Policy(), np.ones(len(bars)), _CONFIG)
+    assert result == _run([initial], bars, actions=[replacement])
+    assert result.events == (
+        OrderEvent("placed", 0, 0, setup_id=0),
+        OrderEvent("replaced", 0, 1, setup_id=0),
+        OrderEvent("filled", 0, 2, 99.51, setup_id=0),
+        OrderEvent("closed", 0, 3, 104.51, "tp", setup_id=0),
+    )
+    (trade,) = result.trades
+    assert (trade.entry_price, trade.initial_stop, trade.exits[0].price) == (
+        99.51,
+        94.50,
+        104.51,
+    )
+    assert (
+        trade.intent.entry_level,
+        trade.intent.stop_level,
+        trade.intent.target_price,
+    ) == (99.505, 94.505, 104.505)
+
+
 def test_setup_identity_ignores_presimulation_intents() -> None:
     """Preserve the precomputed index while allocating IDs only at submission."""
     result = _run(
