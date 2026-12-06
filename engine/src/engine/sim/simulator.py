@@ -10,6 +10,11 @@ import numpy as np
 
 from engine.data import Candles
 from engine.indicators import FloatArray
+from engine.sim._price_grid import (
+    _BINARY64_DECIMAL_UNDERFLOW,
+    OrderLevelRole,
+    round_order_level,
+)
 from engine.sim.config import (
     CancelOrder,
     CardIntent,
@@ -42,8 +47,6 @@ type _RejectionReason = Literal["nonpositive_risk", "nonfinite_geometry", "gap_i
 type _EventReason = _ExitReason | _RunEndReason | _RejectionReason
 
 _LOT_STEP_TOLERANCE = Fraction(1, 10**9)
-# At this precision even the grid point rounds to zero in binary64.
-_BINARY64_DECIMAL_UNDERFLOW = 324
 _TERMINAL_SETUP_KINDS = (
     "filled",
     "expired",
@@ -189,6 +192,7 @@ class _Order[IntentT: Intent]:
     stop: float
     entry_level: float | None
     setup_id: int | None = None
+    target_price: float | None = None
 
     def event(
         self,
@@ -441,20 +445,25 @@ class _Simulation[IntentT: Intent]:
         sign = 1 if intent.direction == "long" else -1
         digits = self.config.digits
         assert digits is not None
-        target = intent.target_price
+        absolute_target = order.target_price
         at_or_past_stop = _price_at_least(sign * order.stop, sign * entry, digits)
-        at_or_past_target = target is not None and _price_at_least(
-            sign * entry, sign * target, digits
+        at_or_past_target = absolute_target is not None and _price_at_least(
+            sign * entry, sign * absolute_target, digits
         )
         if risk_per_lot <= 0 or at_or_past_stop or at_or_past_target:
             self._reject(order, bar, "gap_invalid")
             return None
+        target = absolute_target
         if target is None:
             assert intent.target_multiple is not None
             target = entry + sign * intent.target_multiple * abs(entry - order.stop)
         if not isfinite(target):
             self._reject(order, bar, "nonfinite_geometry")
             return None
+        if absolute_target is None:
+            return round_order_level(
+                target, digits=digits, direction=intent.direction, role="target"
+            )
         return target
 
     def _reject(
@@ -578,19 +587,35 @@ class _Simulation[IntentT: Intent]:
             life = 1
         self.resting[order.setup_id] = _RestingOrder(order, armed_bar, armed_bar + life)
 
+    def _build_card_order(
+        self, intent: IntentT, intent_index: int, setup_id: int | None
+    ) -> _Order[IntentT]:
+        digits = self.config.digits
+        assert digits is not None and isinstance(intent, CardIntent)
+
+        def round_level(level: float, role: OrderLevelRole) -> float:
+            if not isfinite(level):
+                return level
+            return round_order_level(
+                level, digits=digits, direction=intent.direction, role=role
+            )
+
+        entry, target = intent.entry_level, intent.target_price
+        return _Order(
+            intent,
+            intent_index,
+            round_level(intent.stop_level, "stop"),
+            round_level(entry, "entry") if entry is not None else None,
+            setup_id,
+            target_price=round_level(target, "target") if target is not None else None,
+        )
+
     def _submit_card_intents(
         self, intents: Sequence[tuple[int, IntentT]], bar: _Bar, last_bar: int
     ) -> None:
         opposing = len({intent.direction for _, intent in intents}) > 1
         for intent_index, intent in intents:
-            assert isinstance(intent, CardIntent)
-            order: _Order[IntentT] = _Order(
-                intent,
-                intent_index,
-                intent.stop_level,
-                intent.entry_level,
-                self.next_setup_id,
-            )
+            order = self._build_card_order(intent, intent_index, self.next_setup_id)
             self.next_setup_id += 1
             if opposing:
                 self.events.append(order.event("both_sides", bar.index))
@@ -629,11 +654,8 @@ class _Simulation[IntentT: Intent]:
             pending_bars=action.pending_bars,
         )
         # dataclasses.replace preserves the original intent's concrete type.
-        updated = replace(
-            order,
-            intent=cast(IntentT, intent),
-            stop=action.stop_level,
-            entry_level=action.entry_level,
+        updated = self._build_card_order(
+            cast(IntentT, intent), order.intent_index, order.setup_id
         )
         self._arm_card_order(updated, bar.index)
         self.events.append(updated.event("replaced", bar.index))

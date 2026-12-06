@@ -401,6 +401,107 @@ def _assert_rejected(
     print(f"VALUES | {side} | expected {reason} 1 | engine {result.events[-1]} | pass")
 
 
+def test_buy_limit_waits_for_the_rounded_ask_touch() -> None:
+    intent = CardIntent(0, "long", "limit", 1980.013, 1979.505, 0.01, target_price=1981)
+    bars: list[OHLC] = [(1980, 1980.10, 1979.73, 1980), (1980, 1980.10, 1979.72, 1980)]
+    result = _run(intent, bars, replace(_PRESET, max_pending_bars=2))
+    assert result.events == (
+        OrderEvent("placed", 0, 0, setup_id=0),
+        OrderEvent("filled", 0, 2, 1980.02, setup_id=0),
+    )
+    (position,) = result.open_at_end
+    assert position.intent is intent
+    assert position.intent.entry_level == 1980.013
+    assert position.intent.stop_level == 1979.505
+    assert (position.entry_price, position.stop_loss) == (1980.02, 1979.50)
+
+
+def test_sell_limit_and_absolute_target_round_down() -> None:
+    intent = CardIntent(
+        0, "short", "limit", 1980.013, 1981, 0.01, target_price=1979.505
+    )
+    result = _run(
+        intent, [(1980, 1980.01, 1979.30, 1980), (1979.30, 1980, 1979.20, 1979.30)]
+    )
+    (trade,) = result.trades
+    assert trade.intent is intent
+    assert trade.intent.target_price == 1979.505
+    assert trade.entry_price == 1980.01
+    assert trade.exits[0].price == 1979.50
+    assert result.events == (
+        OrderEvent("placed", 0, 0, setup_id=0),
+        OrderEvent("filled", 0, 1, 1980.01, setup_id=0),
+        OrderEvent("closed", 0, 2, 1979.50, "tp", setup_id=0),
+    )
+
+
+def test_long_absolute_target_rounds_up() -> None:
+    intent = CardIntent(
+        0, "long", "market", None, 1979.505, 0.01, target_price=1980.505
+    )
+    result = _run(
+        intent, [(1980, 1980.50, 1979.90, 1980), (1980, 1980.51, 1979.90, 1980)]
+    )
+    (trade,) = result.trades
+    assert trade.initial_stop == 1979.50
+    assert trade.exits[0].price == 1980.51
+    assert result.events[-1] == OrderEvent("closed", 0, 2, 1980.51, "tp", setup_id=0)
+
+
+@pytest.mark.parametrize(
+    ("side", "target", "bars", "stop"),
+    [
+        (
+            "long",
+            1981,
+            [(1979.90, 1980, 1979.51, 1979.90), (1979.90, 1980, 1979.50, 1979.90)],
+            1979.50,
+        ),
+        (
+            "short",
+            1978,
+            [(1979.10, 1979.20, 1979, 1979.10), (1979.10, 1979.21, 1979, 1979.10)],
+            1979.51,
+        ),
+    ],
+)
+def test_stop_loss_uses_rounded_level_on_executable_side(
+    side: Direction, target: float, bars: list[OHLC], stop: float
+) -> None:
+    intent = CardIntent(0, side, "market", None, 1979.505, 0.01, target_price=target)
+    result = _run(intent, bars)
+    (trade,) = result.trades
+    assert trade.initial_stop == stop
+    assert trade.exits[0].price == stop
+    assert result.events[-1] == OrderEvent("closed", 0, 2, stop, "sl", setup_id=0)
+
+
+@pytest.mark.parametrize(
+    ("side", "stop", "bars", "target"),
+    [
+        ("long", 99.995, [(100, 100.01, 100, 100), (100, 100.02, 100, 100)], 100.02),
+        ("short", 100.005, [(100, 100, 99.99, 100), (100, 100, 99.98, 100)], 99.98),
+    ],
+)
+def test_fractional_r_target_rounds_after_using_rounded_stop(
+    side: Direction, stop: float, bars: list[OHLC], target: float
+) -> None:
+    config = replace(_PRESET, costs=replace(_PRESET.costs, spread=0))
+    intent = CardIntent(0, side, "market", None, stop, 0.01, target_multiple=1.5)
+    result = _run(intent, bars, config)
+    (trade,) = result.trades
+    assert trade.exits[0].price == target
+    assert result.events[-1] == OrderEvent("closed", 0, 2, target, "tp", setup_id=0)
+
+
+def test_rounded_limit_fill_at_target_is_gap_invalid() -> None:
+    intent = CardIntent(
+        0, "long", "limit", 1980.013, 1979.50, 0.01, target_price=1980.02
+    )
+    result = _run(intent, [(1980, 1980.10, 1979.71, 1980)])
+    _assert_rejected(result, "gap_invalid", "long")
+
+
 def _run_review_case(
     intent: CardIntent,
     bar: OHLC,
@@ -496,15 +597,15 @@ def test_review_case_6009_rejects_nonfinite_realized_money_risk() -> None:
 
 
 @pytest.mark.parametrize(
-    ("side", "stop", "bar", "grid_target", "stored_target"),
+    ("side", "stop", "bar", "grid_target"),
     [
-        ("long", 99.82, (99.85, 100.36, 99.84, 100.10), 100.36, 100.36000000000001),
-        ("short", 100.18, (100, 100.01, 99.49, 99.84), 99.64, 99.63999999999999),
+        ("long", 99.82, (99.85, 100.36, 99.84, 100.10), 100.36),
+        ("short", 100.18, (100, 100.01, 99.49, 99.84), 99.64),
     ],
     ids=["8410-long", "8411-short"],
 )
 def test_review_derived_target_touches_grid_quote(
-    side: Direction, stop: float, bar: OHLC, grid_target: float, stored_target: float
+    side: Direction, stop: float, bar: OHLC, grid_target: float
 ) -> None:
     intent = CardIntent(0, side, "market", None, stop, 0.01, target_multiple=2)
     result = _run_review_case(
@@ -517,7 +618,7 @@ def test_review_derived_target_touches_grid_quote(
     trade = _assert_execution(
         result, _Expected((1, 100), (1, grid_target, "tp"), 0.18, 2)
     )
-    assert trade.exits[0].price == stored_target
+    assert trade.exits[0].price == grid_target
     assert trade.initial_lot == 0.5
     assert result.final_balance == pytest.approx(10018, rel=0, abs=1e-9)
 
@@ -560,9 +661,11 @@ def test_card_like_long_sl_touches_grid_quote_without_open_gap() -> None:
     stop = 99.82000000000001
     intent = CardIntent(0, "long", "market", None, stop, 0.01, target_price=101)
     result = _run_review_case(intent, (99.82, 99.98, 99.82, 99.85), 0.15)
-    trade = _assert_execution(result, _Expected((1, 99.97), (1, stop, "sl"), 0.15, -1))
-    # The normalized bid open is equal within tolerance, so use the stored SL.
-    assert trade.exits[0].price == stop
+    grid_stop = 99.82
+    trade = _assert_execution(
+        result, _Expected((1, 99.97), (1, grid_stop, "sl"), 0.15, -1)
+    )
+    assert trade.exits[0].price == grid_stop
 
 
 @pytest.mark.parametrize(
@@ -597,9 +700,7 @@ def test_market_gap_invalid_at_binary64_noisy_equality(
         (878.32, _Expected((1, 878.30), (1, 878, "max_hold"), 1.30, -0.30 / 1.30)),
         (
             nextafter(878.31, inf),
-            _Expected(
-                (1, 878.30), (1, nextafter(878.31, inf), "tp"), 1.30, 0.01 / 1.30
-            ),
+            _Expected((1, 878.30), (1, 878.31, "tp"), 1.30, 0.01 / 1.30),
         ),
     ],
     ids=["decimal-touch", "one-point-miss", "unrounded-level"],
