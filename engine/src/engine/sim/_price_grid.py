@@ -18,9 +18,10 @@ def round_order_level(
 ) -> float:
     """Return an R12 price in quote units on the grid of 10**-digits.
 
-    Snap within 1e-7 of a tick. Otherwise round long entries and targets
-    up and long stops down, reversing the rule for shorts. Raise ValueError
-    for a nonfinite level or invalid decimal precision.
+    Keep canonical ticks unchanged and snap other levels within 1e-7 of a
+    tick. Otherwise round long entries and targets up and long stops down,
+    reversing the rule for shorts. Raise ValueError for a nonfinite level or
+    invalid decimal precision.
     """
     if not isfinite(level):
         raise ValueError(f"level must be finite, got {level!r}")
@@ -28,7 +29,9 @@ def round_order_level(
         raise ValueError(f"digits must be a nonnegative integer, got {digits!r}")
     if digits >= _BINARY64_DECIMAL_UNDERFLOW:
         # Moving by at most one tick cannot change any finite binary64 price.
-        return float(level) if level else 0.0
+        return float(level)
+    if round(level, digits) == level:
+        return float(level)
 
     scale = 10**digits
     ticks = Fraction(level) * scale

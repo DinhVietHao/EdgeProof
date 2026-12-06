@@ -265,8 +265,9 @@ and exactly one target specification, an absolute price or a positive initial
 R multiple. Round each submitted order level once, at submission or replace,
 to the grid one tick against the trader: buy entry levels up, sell entry
 levels down; long SL down, short SL up; long absolute targets up, short
-absolute targets down. A level within `eps` of a tick stays on that tick
-(D-128). `round_order_level` implements this rule; card code uses it for
+absolute targets down. A level already on a tick, `round(level, digits) == level`,
+stays unchanged; another level within `eps` of a tick stays on that tick (D-128).
+`round_order_level` implements this rule; card code uses it for
 trade-like level races, and detection levels stay exact. Nonfinite levels are
 not rounded. The price grid is
 `point = 10 ** -digits`, with `digits` from `SimConfig`. The XAUUSD card

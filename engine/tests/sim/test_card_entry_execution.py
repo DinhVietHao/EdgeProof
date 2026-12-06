@@ -749,6 +749,20 @@ def test_legacy_stop_uses_raw_quotes_with_card_grid_configured() -> None:
     assert with_grid.trades[0].exits[0].price == 100.001 + 0.30
 
 
+def test_legacy_stop_preserves_off_grid_trigger_with_card_grid_configured() -> None:
+    candles = _candles([_SIGNAL, (100, 101, 99, 100), (101, 102.1, 100, 101)])
+    intent = StopIntent(0, "short", 99.505, 102.005, 2, 0.01)
+    config = replace(_PRESET, digits=2, costs=replace(_PRESET.costs, spread=0.0))
+
+    result = run(candles, [intent], np.ones(3), config)
+
+    (trade,) = result.trades
+    (exit_,) = trade.exits
+    assert trade.fill_bar == 1
+    assert (trade.entry_price, trade.initial_stop) == (99.505, 102.005)
+    assert (exit_.bar, exit_.reason, exit_.price) == (2, "sl", 102.005)
+
+
 @pytest.mark.parametrize(
     ("side", "bars", "spread", "expected"),
     [

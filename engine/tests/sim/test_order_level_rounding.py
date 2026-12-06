@@ -1,6 +1,7 @@
 """Check the public R12 helper against the exact decimal grid rule."""
 
-from math import inf, nan
+from math import inf, nan, nextafter
+from random import Random
 
 import pytest
 from engine.sim import Direction, round_order_level
@@ -14,6 +15,9 @@ _CASES: tuple[tuple[Direction, OrderLevelRole, bool], ...] = (
     ("long", "target", True),
     ("short", "target", False),
 )
+_CANONICAL_TICK_SEED = 20261206
+_CANONICAL_TICK_SAMPLES = 1000
+_MAX_CANONICAL_LEVEL = 25_000_000
 
 
 @pytest.mark.parametrize(("direction", "role", "_up"), _CASES)
@@ -23,6 +27,44 @@ def test_every_cent_tick_is_unchanged(
     for index in range(400_001):
         tick = round(index / 100, 2)
         assert round_order_level(tick, digits=2, direction=direction, role=role) == tick
+
+
+@pytest.mark.parametrize(("direction", "role", "_up"), _CASES)
+@pytest.mark.parametrize(
+    ("tick", "digits"),
+    [(20.01, 8), (25_000_000.01, 2), (337.27102894, 8), (4_501_906.11966243, 8)],
+)
+def test_canonical_tick_takes_precedence_over_epsilon(
+    direction: Direction, role: OrderLevelRole, _up: bool, tick: float, digits: int
+) -> None:
+    rounded = round_order_level(tick, digits=digits, direction=direction, role=role)
+    assert rounded == tick
+
+
+@pytest.mark.parametrize(("direction", "role", "_up"), _CASES)
+@pytest.mark.parametrize("digits", [2, 8])
+def test_seeded_canonical_ticks_are_unchanged(
+    direction: Direction, role: OrderLevelRole, _up: bool, digits: int
+) -> None:
+    rng = Random(_CANONICAL_TICK_SEED)
+    scale = 10**digits
+    max_index = _MAX_CANONICAL_LEVEL * scale
+    for _ in range(_CANONICAL_TICK_SAMPLES):
+        tick = rng.randint(-max_index, max_index) / scale
+        assert round(tick, digits) == tick
+        rounded = round_order_level(tick, digits=digits, direction=direction, role=role)
+        assert rounded == tick
+
+
+@pytest.mark.parametrize(
+    ("direction", "expected"), [("long", 25_000_000.02), ("short", 25_000_000.01)]
+)
+def test_adjacent_noncanonical_price_outside_epsilon_rounds_directionally(
+    direction: Direction, expected: float
+) -> None:
+    level = nextafter(25_000_000.01, inf)
+    rounded = round_order_level(level, digits=2, direction=direction, role="entry")
+    assert rounded == expected
 
 
 @pytest.mark.parametrize(("direction", "role", "up"), _CASES)
