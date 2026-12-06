@@ -260,8 +260,10 @@ once at fill as `fill + k × R` in bid terms for a long or `fill − k × R` in
 ask terms for a short.
 
 Check SL before the full target on every managed row, including the fill
-row. A limit bar through entry and SL is a filled loss. Use `gap_fill` on
-the executable side for SL exits. Fill targets at their level even on
+row. When a limit fills on a row that also touches SL, exit at the SL
+level. The opening quote precedes the assumed limit fill. Use `gap_fill`
+on the executable side from the next row for limit entries and from the
+fill row for stop and market entries. Fill targets at their level even on
 favorable gaps. Breakeven and partial exits are disabled. Exit quote,
 equity and excursions use bid prices for longs and ask prices for shorts.
 Configured time and end-of-data policies apply. The §12 Card runs preset

@@ -481,6 +481,14 @@ class _Simulation[IntentT: Intent]:
         )
 
     def _stop_price(self, position: _Position[IntentT], bar: _Bar) -> float:
+        intent = position.order.intent
+        if (
+            bar.index == position.fill_bar
+            and isinstance(intent, CardIntent)
+            and intent.kind == "limit"
+        ):
+            # The fixed limit fill cannot be followed by a stop at the earlier open.
+            return position.stop
         if (
             self.config.gap_fill == "at_open"
             and (bar.open - position.stop) * position.sign < 0

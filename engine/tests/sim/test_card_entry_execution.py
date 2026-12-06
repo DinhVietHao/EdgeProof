@@ -274,18 +274,38 @@ def test_stop_wins_when_both_exits_touch_fill_bar(
 
 
 @pytest.mark.parametrize(
-    ("side", "bar", "exit_quote", "net_r"),
+    ("side", "bar", "stop"),
     [
-        ("long", (97, 100, 96, 99), 97, -1.575),
-        ("short", (103, 104, 100, 103), 103.30, -1.725),
+        ("long", (97, 100, 96, 99), 98),
+        ("short", (103, 104, 100, 103), 102),
     ],
     ids=["long", "short"],
 )
 def test_limit_through_stop_is_filled_loss(
-    side: Direction, bar: OHLC, exit_quote: float, net_r: float
+    side: Direction, bar: OHLC, stop: float
 ) -> None:
     result = _run(_intent(side), [bar])
-    _assert_execution(result, _Expected((1, 100), (1, exit_quote, "sl"), 2, net_r))
+    # The 50 units lose 2.00 each at SL, plus 0.15 each in exit slippage.
+    trade = _assert_execution(result, _Expected((1, 100), (1, stop, "sl"), 2, -1.075))
+    (exit_,) = trade.exits
+    assert trade.initial_lot == 0.50
+    assert exit_.gross_pnl == -100
+    assert exit_.cost == 7.50
+
+
+@pytest.mark.parametrize(
+    ("side", "bars", "exit_quote", "net_r"),
+    [
+        ("long", [(100, 100.5, 99.70, 100), (97, 100, 96, 99)], 97, -1.575),
+        ("short", [(99.5, 100, 99, 99.5), (103, 104, 100, 103)], 103.30, -1.725),
+    ],
+    ids=["long", "short"],
+)
+def test_limit_stop_gap_on_next_row_exits_at_open(
+    side: Direction, bars: list[OHLC], exit_quote: float, net_r: float
+) -> None:
+    result = _run(_intent(side), bars)
+    _assert_execution(result, _Expected((1, 100), (2, exit_quote, "sl"), 2, net_r))
 
 
 @pytest.mark.parametrize(
