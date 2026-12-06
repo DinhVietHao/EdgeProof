@@ -1,21 +1,24 @@
 """Replay order intents against OHLC bars using explicit execution policies."""
 
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from fractions import Fraction
 from math import floor, isfinite
-from typing import Literal, Protocol
+from typing import Literal, Protocol, cast
 
 import numpy as np
 
 from engine.data import Candles
 from engine.indicators import FloatArray
 from engine.sim.config import (
+    CancelOrder,
     CardIntent,
+    CardOrderAction,
     Direction,
     Intent,
     LotRules,
     OrderIntent,
+    ReplaceOrder,
     SimConfig,
     StopIntent,
 )
@@ -24,14 +27,31 @@ type _ExitReason = Literal[
     "sl", "breakeven_sl", "tp", "tp1", "tp2", "max_hold", "end_of_data"
 ]
 type _EventKind = Literal[
-    "placed", "filled", "expired", "skipped_busy", "rejected", "closed"
+    "placed",
+    "filled",
+    "expired",
+    "skipped_busy",
+    "rejected",
+    "closed",
+    "both_sides",
+    "cancelled",
+    "replaced",
 ]
 type _RunEndReason = Literal["balance_stop", "end_of_data"]
 type _RejectionReason = Literal["nonpositive_risk", "nonfinite_geometry", "gap_invalid"]
+type _EventReason = _ExitReason | _RunEndReason | _RejectionReason
 
 _LOT_STEP_TOLERANCE = Fraction(1, 10**9)
 # At this precision even the grid point rounds to zero in binary64.
 _BINARY64_DECIMAL_UNDERFLOW = 324
+_TERMINAL_SETUP_KINDS = (
+    "filled",
+    "expired",
+    "skipped_busy",
+    "rejected",
+    "both_sides",
+    "cancelled",
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,22 +60,27 @@ class OrderEvent:
 
     Prices are in execution price units and present for fills and closes.
     Reasons are present for rejections, closes and run-end expiries.
+    R12 events carry a stable, zero-based setup ID.
     """
 
     kind: _EventKind
     intent_index: int
     bar: int
     price: float | None = None
-    reason: _ExitReason | _RunEndReason | _RejectionReason | None = None
+    reason: _EventReason | None = None
+    setup_id: int | None = None
 
 
 class Policy[IntentT: Intent = Intent](Protocol):
-    """Choose new intents for each processed candle after receiving order events."""
+    """Choose intents and R12 actions at each processed candle's close."""
 
-    def on_bar(self, bar: int, events: Sequence[OrderEvent]) -> Sequence[IntentT]:
-        """Return intents for this candle index in submission order.
+    def on_bar(
+        self, bar: int, events: Sequence[OrderEvent]
+    ) -> Sequence[IntentT | CardOrderAction]:
+        """Return intents and close actions with this candle index.
 
         Events are the ordered events emitted since the previous callback.
+        The runner applies actions before new submissions on this close.
         """
         ...
 
@@ -89,6 +114,7 @@ class TradeRecord[IntentT: Intent = OrderIntent]:
     r_multiple: float
     mfe_price: float
     mae_price: float
+    setup_id: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -105,6 +131,7 @@ class OpenPosition[IntentT: Intent = OrderIntent]:
     swap_total: float
     mfe_price: float
     mae_price: float
+    setup_id: int | None = None
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -124,6 +151,16 @@ class SimResult[IntentT: Intent = OrderIntent]:
     config: SimConfig
     rejected_at_fill: int = 0
     events: tuple[OrderEvent, ...] = ()
+
+    @property
+    def setup_outcomes(self) -> tuple[OrderEvent, ...]:
+        """Return the terminal order event for each R12 setup in setup ID order."""
+        outcomes = {
+            event.setup_id: event
+            for event in self.events
+            if event.setup_id is not None and event.kind in _TERMINAL_SETUP_KINDS
+        }
+        return tuple(outcomes[setup_id] for setup_id in sorted(outcomes))
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, SimResult):
@@ -151,6 +188,32 @@ class _Order[IntentT: Intent]:
     intent_index: int
     stop: float
     entry_level: float | None
+    setup_id: int | None = None
+
+    def event(
+        self,
+        kind: _EventKind,
+        bar: int,
+        price: float | None = None,
+        reason: _EventReason | None = None,
+    ) -> OrderEvent:
+        return OrderEvent(kind, self.intent_index, bar, price, reason, self.setup_id)
+
+
+@dataclass(frozen=True, slots=True)
+class _RestingOrder[IntentT: Intent]:
+    order: _Order[IntentT]
+    armed_bar: int
+    last_eligible_bar: int
+
+
+@dataclass(frozen=True, slots=True)
+class _CardTouch:
+    setup_id: int
+    armed_bar: int
+    direction: Direction
+    entry: float
+    distance: float
 
 
 @dataclass(slots=True)
@@ -212,6 +275,7 @@ class _Position[IntentT: Intent]:
             self.swap_total,
             self.mfe_price,
             self.mae_price,
+            self.order.setup_id,
         )
 
 
@@ -221,9 +285,13 @@ def _price_at_least(
     # Reverse the operands for downward comparisons. None selects legacy ordering.
     if digits is None or digits >= _BINARY64_DECIMAL_UNDERFLOW:
         return price > level if strict else price >= level
-    epsilon: float = 10 ** -(digits + 7)
+    epsilon = _card_epsilon(digits)
     difference = price - level
     return difference > epsilon if strict else difference >= -epsilon
+
+
+def _card_epsilon(digits: int) -> float:
+    return 0.0 if digits >= _BINARY64_DECIMAL_UNDERFLOW else 10 ** -(digits + 7)
 
 
 @dataclass(frozen=True, slots=True)
@@ -295,16 +363,13 @@ def _partial_lot(remaining: float, rules: LotRules) -> float:
     return stepped if stepped >= rules.min_lot else 0.0
 
 
-def _entry_price(order: _Order[Intent], bar: _Bar, digits: int | None) -> float | None:
+def _entry_price(
+    order: _Order[Intent], bar: _Bar, digits: int | None = None
+) -> float | None:
     intent = order.intent
     level = order.entry_level
     direction = intent.direction
-    comparison_digits = None
-    if isinstance(intent, CardIntent):
-        assert digits is not None
-        bar = bar.card_quote(digits, ask=direction == "long")
-        comparison_digits = digits
-    elif isinstance(intent, StopIntent) and direction == "long":
+    if isinstance(intent, StopIntent) and direction == "long":
         bar = bar.on_ask()
     if level is None:
         return bar.open
@@ -312,16 +377,14 @@ def _entry_price(order: _Order[Intent], bar: _Bar, digits: int | None) -> float 
         isinstance(intent, CardIntent) and intent.kind == "stop"
     ):
         gaps_through = (
-            _price_at_least(bar.open, level, comparison_digits)
+            _price_at_least(bar.open, level, digits)
             if direction == "long"
-            else _price_at_least(level, bar.open, comparison_digits)
+            else _price_at_least(level, bar.open, digits)
         )
         if gaps_through:
             return bar.open
-        return (
-            level if bar.favorable_touch(direction, level, comparison_digits) else None
-        )
-    return level if bar.adverse_touch(direction, level, comparison_digits) else None
+        return level if bar.favorable_touch(direction, level, digits) else None
+    return level if bar.adverse_touch(direction, level, digits) else None
 
 
 class _Simulation[IntentT: Intent]:
@@ -329,6 +392,8 @@ class _Simulation[IntentT: Intent]:
         self.config = config
         self.balance = config.start_balance
         self.pending: list[_Order[IntentT]] = []
+        self.resting: dict[int, _RestingOrder[IntentT]] = {}
+        self.next_setup_id = 0
         self.open: list[_Position[IntentT]] = []
         self.trades: list[TradeRecord[IntentT]] = []
         self.events: list[OrderEvent] = []
@@ -336,7 +401,7 @@ class _Simulation[IntentT: Intent]:
         self.skipped = 0
         self.rejected_at_fill = 0
 
-    def _fill(self, order: _Order[IntentT], bar: _Bar, entry: float) -> None:
+    def _fill(self, order: _Order[IntentT], bar: _Bar, entry: float) -> bool:
         intent = order.intent
         sign = 1 if intent.direction == "long" else -1
         stop_distance = (entry - order.stop) * sign
@@ -344,25 +409,26 @@ class _Simulation[IntentT: Intent]:
         if isinstance(intent, CardIntent):
             target = self._card_fill_target(order, bar, entry, risk_per_lot)
             if target is None:
-                return
+                return False
         elif not risk_per_lot > 0:
             self._reject(order, bar, "nonpositive_risk")
-            return
+            return False
         elif isinstance(intent, StopIntent):
             target = entry + sign * intent.target_multiple * stop_distance
             if not isfinite(risk_per_lot) or not isfinite(target):
                 self._reject(order, bar, "nonfinite_geometry")
-                return
+                return False
         else:
             target = intent.tp2
         lot = self._size_lot(intent.risk_fraction, risk_per_lot)
         if isinstance(intent, CardIntent) and not isfinite(risk_per_lot * lot):
             self._reject(order, bar, "nonfinite_geometry")
-            return
+            return False
         self.open.append(
             _Position(order, bar.index, entry, lot, lot, order.stop, target)
         )
-        self.events.append(OrderEvent("filled", order.intent_index, bar.index, entry))
+        self.events.append(order.event("filled", bar.index, entry))
+        return True
 
     def _card_fill_target(
         self, order: _Order[IntentT], bar: _Bar, entry: float, risk_per_lot: float
@@ -398,9 +464,7 @@ class _Simulation[IntentT: Intent]:
         reason: _RejectionReason,
     ) -> None:
         self.rejected_at_fill += 1
-        self.events.append(
-            OrderEvent("rejected", order.intent_index, bar.index, reason=reason)
-        )
+        self.events.append(order.event("rejected", bar.index, reason=reason))
 
     def _size_lot(self, risk_fraction: float, risk_per_lot: float) -> float:
         rules = self.config.lots
@@ -425,14 +489,15 @@ class _Simulation[IntentT: Intent]:
         # Preserve the historical counter for ordinary expiries.
         if reason is None:
             self.expired += 1
-        self.events.append(
-            OrderEvent("expired", order.intent_index, bar.index, reason=reason)
-        )
+        self.events.append(order.event("expired", bar.index, reason=reason))
 
     def fill_pending(self, bar: _Bar) -> None:
+        if self.resting:
+            self._fill_card_orders(bar, busy=bool(self.open))
+            return
         pending: list[_Order[IntentT]] = []
         for order in self.pending:
-            entry = _entry_price(order, bar, self.config.digits)
+            entry = _entry_price(order, bar)
             if entry is not None:
                 self._fill(order, bar, entry)
                 continue
@@ -447,7 +512,142 @@ class _Simulation[IntentT: Intent]:
             pending.append(order)
         self.pending = pending
 
-    def submit(
+    def _card_touches(self, bar: _Bar, digits: int) -> list[_CardTouch]:
+        bid = bar.card_quote(digits, ask=False)
+        ask = bar.card_quote(digits, ask=True)
+        touched: list[_CardTouch] = []
+        for setup_id, resting in self.resting.items():
+            order = resting.order
+            side = order.intent.direction
+            quote = ask if side == "long" else bid
+            entry = _entry_price(order, quote, digits)
+            if entry is None:
+                continue
+            level = order.entry_level
+            distance = abs(quote.open - level) if level is not None else 0.0
+            touched.append(
+                _CardTouch(setup_id, resting.armed_bar, side, entry, distance)
+            )
+        return touched
+
+    def _consume_touches(
+        self,
+        touches: Sequence[_CardTouch],
+        bar: _Bar,
+        kind: Literal["skipped_busy", "both_sides"],
+    ) -> None:
+        for touch in touches:
+            order = self.resting.pop(touch.setup_id).order
+            self.events.append(order.event(kind, bar.index))
+
+    def _arbitrate_touches(
+        self, touches: list[_CardTouch], bar: _Bar, epsilon: float
+    ) -> None:
+        while touches:
+            nearest = min(touch.distance for touch in touches)
+            winner = min(
+                (touch for touch in touches if touch.distance <= nearest + epsilon),
+                key=lambda touch: (touch.armed_bar, touch.setup_id),
+            )
+            touches.remove(winner)
+            order = self.resting.pop(winner.setup_id).order
+            if self._fill(order, bar, winner.entry):
+                self._consume_touches(touches, bar, "skipped_busy")
+                return
+
+    def _fill_card_orders(self, bar: _Bar, *, busy: bool) -> None:
+        digits = self.config.digits
+        assert digits is not None
+        touches = self._card_touches(bar, digits)
+        if busy:
+            self._consume_touches(touches, bar, "skipped_busy")
+        elif len({touch.direction for touch in touches}) > 1:
+            self._consume_touches(touches, bar, "both_sides")
+        else:
+            self._arbitrate_touches(touches, bar, _card_epsilon(digits))
+        for setup_id, resting in tuple(self.resting.items()):
+            if bar.index == resting.last_eligible_bar:
+                self._expire(resting.order, bar)
+                del self.resting[setup_id]
+
+    def _arm_card_order(self, order: _Order[IntentT], armed_bar: int) -> None:
+        intent = order.intent
+        assert isinstance(intent, CardIntent) and order.setup_id is not None
+        life = intent.pending_bars or self.config.max_pending_bars
+        if intent.kind == "market":
+            life = 1
+        self.resting[order.setup_id] = _RestingOrder(order, armed_bar, armed_bar + life)
+
+    def _submit_card_intents(
+        self, intents: Sequence[tuple[int, IntentT]], bar: _Bar, last_bar: int
+    ) -> None:
+        opposing = len({intent.direction for _, intent in intents}) > 1
+        for intent_index, intent in intents:
+            assert isinstance(intent, CardIntent)
+            order: _Order[IntentT] = _Order(
+                intent,
+                intent_index,
+                intent.stop_level,
+                intent.entry_level,
+                self.next_setup_id,
+            )
+            self.next_setup_id += 1
+            if opposing:
+                self.events.append(order.event("both_sides", bar.index))
+                continue
+            self.events.append(order.event("placed", bar.index))
+            if bar.index == last_bar:
+                self._expire(order, bar)
+            else:
+                self._arm_card_order(order, bar.index)
+
+    def apply_card_action(self, action: CardOrderAction, bar: _Bar) -> None:
+        setup_id = action.setup_id
+        if type(setup_id) is not int or not 0 <= setup_id < self.next_setup_id:
+            raise ValueError(f"unknown setup id {setup_id!r}")
+        resting = self.resting.get(setup_id)
+        if resting is None:
+            return
+        order = resting.order
+        if isinstance(action, CancelOrder):
+            del self.resting[setup_id]
+            self.events.append(order.event("cancelled", bar.index))
+            return
+        self._replace_card_order(order, action, bar)
+
+    def _replace_card_order(
+        self, order: _Order[IntentT], action: ReplaceOrder, bar: _Bar
+    ) -> None:
+        original = order.intent
+        assert isinstance(original, CardIntent)
+        intent = replace(
+            original,
+            entry_level=action.entry_level,
+            stop_level=action.stop_level,
+            target_price=action.target_price,
+            target_multiple=action.target_multiple,
+            pending_bars=action.pending_bars,
+        )
+        # dataclasses.replace preserves the original intent's concrete type.
+        updated = replace(
+            order,
+            intent=cast(IntentT, intent),
+            stop=action.stop_level,
+            entry_level=action.entry_level,
+        )
+        self._arm_card_order(updated, bar.index)
+        self.events.append(updated.event("replaced", bar.index))
+
+    def submit_intents(
+        self, intents: Sequence[tuple[int, IntentT]], bar: _Bar, last_bar: int
+    ) -> None:
+        if intents and isinstance(intents[0][1], CardIntent):
+            self._submit_card_intents(intents, bar, last_bar)
+            return
+        for intent_index, intent in intents:
+            self._submit_legacy(intent, intent_index, bar, last_bar)
+
+    def _submit_legacy(
         self, intent: IntentT, intent_index: int, bar: _Bar, last_bar: int
     ) -> None:
         cap = self.config.max_open
@@ -456,14 +656,8 @@ class _Simulation[IntentT: Intent]:
             self.events.append(OrderEvent("skipped_busy", intent_index, bar.index))
             return
         self.events.append(OrderEvent("placed", intent_index, bar.index))
+        assert not isinstance(intent, CardIntent)
         order: _Order[IntentT]
-        if isinstance(intent, CardIntent):
-            order = _Order(intent, intent_index, intent.stop_level, intent.entry_level)
-            if bar.index == last_bar:
-                self._expire(order, bar)
-            else:
-                self.pending.append(order)
-            return
         if isinstance(intent, StopIntent):
             trigger, stop = intent.entry_level, intent.stop_level
             if intent.direction == "long":
@@ -530,11 +724,10 @@ class _Simulation[IntentT: Intent]:
                 net / risk,
                 position.mfe_price,
                 position.mae_price,
+                order.setup_id,
             )
         )
-        self.events.append(
-            OrderEvent("closed", order.intent_index, bar.index, price, reason)
-        )
+        self.events.append(order.event("closed", bar.index, price, reason))
 
     def _stop_price(
         self, position: _Position[IntentT], bar: _Bar, digits: int | None
@@ -620,6 +813,9 @@ class _Simulation[IntentT: Intent]:
         for order in self.pending:
             self._expire(order, bar, reason)
         self.pending.clear()
+        for resting in self.resting.values():
+            self._expire(resting.order, bar, reason)
+        self.resting.clear()
 
     def finish(self, bar: _Bar, reason: _RunEndReason) -> None:
         self._expire_pending(bar, reason)
@@ -664,39 +860,75 @@ def _validate_intent(intent: Intent, length: int, digits: int | None) -> None:
         raise ValueError("SimConfig.digits is required for CardIntent")
 
 
+def _check_intent_family(intent: Intent, card_run: bool | None) -> bool:
+    card_intent = isinstance(intent, CardIntent)
+    if card_run is not None and card_intent != card_run:
+        raise ValueError("cannot mix CardIntent with legacy OrderIntent or StopIntent")
+    return card_intent
+
+
 def _count_ignored_intents(
     intents: Sequence[Intent], length: int, config: SimConfig
 ) -> int:
     previous = -1
     ignored = 0
+    card_run: bool | None = None
     for intent in intents:
         _validate_intent(intent, length, config.digits)
         if intent.bar < previous:
             raise ValueError(f"intent bar {intent.bar} follows later bar {previous}")
         previous = intent.bar
         ignored += int(intent.bar < config.start_bar)
+        card_run = _check_intent_family(intent, card_run)
     return ignored
 
 
+def _actions_by_bar(
+    actions: Sequence[CardOrderAction], length: int, start_bar: int
+) -> dict[int, list[CardOrderAction]]:
+    by_bar: dict[int, list[CardOrderAction]] = {}
+    previous = -1
+    for action in actions:
+        bar = action.bar
+        if type(bar) is not int or not start_bar <= bar < length:
+            raise ValueError(f"action bar {bar!r} outside [{start_bar}, {length})")
+        if bar < previous:
+            raise ValueError(f"action bar {bar} follows later bar {previous}")
+        by_bar.setdefault(bar, []).append(action)
+        previous = bar
+    return by_bar
+
+
 def run[IntentT: Intent](
-    candles: Candles, intents: Sequence[IntentT], atr: FloatArray, config: SimConfig
+    candles: Candles,
+    intents: Sequence[IntentT],
+    atr: FloatArray,
+    config: SimConfig,
+    *,
+    actions: Sequence[CardOrderAction] = (),
 ) -> SimResult[IntentT]:
     """Simulate sorted intents over OHLC candles and same-length ATR in price units.
 
     Return per-bar balance and equity, trades, open positions, counters and events.
-    Raise ValueError for incompatible lengths, invalid intent indices, or missing
-    price-grid digits for CardIntent.
+    Apply sorted R12 actions at their decision closes before new submissions.
+    Raise ValueError for incompatible lengths, invalid indices or actions, mixed
+    intent families, or missing price-grid digits for CardIntent.
     """
     length = len(candles.ts)
     _validate_arrays(length, atr, config)
     ignored = _count_ignored_intents(intents, length, config)
+    by_bar = _actions_by_bar(actions, length, config.start_bar)
     next_intent = ignored
 
     def submit(simulation: _Simulation[IntentT], bar: _Bar, last_bar: int) -> None:
         nonlocal next_intent
+        for action in by_bar.get(bar.index, ()):
+            simulation.apply_card_action(action, bar)
+        batch = []
         while next_intent < len(intents) and intents[next_intent].bar == bar.index:
-            simulation.submit(intents[next_intent], next_intent, bar, last_bar)
+            batch.append((next_intent, intents[next_intent]))
             next_intent += 1
+        simulation.submit_intents(batch, bar, last_bar)
 
     return _run(candles, atr, config, submit, ignored)
 
@@ -707,30 +939,54 @@ def run_policy[IntentT: Intent](
     """Simulate OHLC candles with a per-bar policy and same-length ATR in price units.
 
     Call the policy after pending orders, position management and swap, starting
-    at config.start_bar. Return the same result fields as run, with no ignored
-    intents. Raise ValueError for incompatible lengths, invalid intent indices,
-    or missing price-grid digits for CardIntent.
+    at config.start_bar. Apply close actions before new submissions. Return the
+    same result fields as run, with no ignored intents. Raise ValueError for
+    incompatible lengths, invalid indices or actions, mixed intent families, or
+    missing price-grid digits for CardIntent.
     """
     length = len(candles.ts)
     _validate_arrays(length, atr, config)
     next_intent = 0
     event_cursor = 0
+    card_run: bool | None = None
 
     def submit(simulation: _Simulation[IntentT], bar: _Bar, last_bar: int) -> None:
-        nonlocal event_cursor, next_intent
+        nonlocal event_cursor, next_intent, card_run
         events = tuple(simulation.events[event_cursor:])
         event_cursor = len(simulation.events)
-        for intent in policy.on_bar(bar.index, events):
-            if intent.bar != bar.index:
-                raise ValueError(
-                    f"policy intent bar {intent.bar!r} "
-                    f"must match current bar {bar.index}"
-                )
-            _validate_intent(intent, length, config.digits)
-            simulation.submit(intent, next_intent, bar, last_bar)
+        actions: list[CardOrderAction] = []
+        batch: list[tuple[int, IntentT]] = []
+        for decision in policy.on_bar(bar.index, events):
+            if isinstance(decision, (CancelOrder, ReplaceOrder)):
+                _validate_policy_action(decision, bar.index)
+                actions.append(decision)
+                continue
+            _validate_policy_intent(decision, bar.index, length, config.digits)
+            card_run = _check_intent_family(decision, card_run)
+            batch.append((next_intent, decision))
             next_intent += 1
+        for action in actions:
+            simulation.apply_card_action(action, bar)
+        simulation.submit_intents(batch, bar, last_bar)
 
     return _run(candles, atr, config, submit, 0)
+
+
+def _validate_policy_action(action: CardOrderAction, bar: int) -> None:
+    if type(action.bar) is not int or action.bar != bar:
+        raise ValueError(
+            f"policy action bar {action.bar!r} must match current bar {bar}"
+        )
+
+
+def _validate_policy_intent(
+    intent: Intent, bar: int, length: int, digits: int | None
+) -> None:
+    if intent.bar != bar:
+        raise ValueError(
+            f"policy intent bar {intent.bar!r} must match current bar {bar}"
+        )
+    _validate_intent(intent, length, digits)
 
 
 def _run[IntentT: Intent](

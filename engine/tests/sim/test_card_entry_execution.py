@@ -106,9 +106,9 @@ def _assert_execution(
     assert trade.r_multiple == pytest.approx(expected.net_r, rel=0, abs=1e-12)
     assert exit_.lot == trade.initial_lot
     assert result.events == (
-        OrderEvent("placed", 0, trade.intent.bar),
-        OrderEvent("filled", 0, trade.fill_bar, trade.entry_price),
-        OrderEvent("closed", 0, exit_.bar, exit_.price, exit_.reason),
+        OrderEvent("placed", 0, trade.intent.bar, setup_id=0),
+        OrderEvent("filled", 0, trade.fill_bar, trade.entry_price, setup_id=0),
+        OrderEvent("closed", 0, exit_.bar, exit_.price, exit_.reason, setup_id=0),
     )
     print(
         f"VALUES | {trade.intent.direction} | expected {expected.fill}, "
@@ -121,7 +121,10 @@ def _assert_execution(
 
 
 def _assert_expired(result: SimResult[CardIntent], side: Direction, row: int) -> None:
-    assert result.events == (OrderEvent("placed", 0, 0), OrderEvent("expired", 0, row))
+    assert result.events == (
+        OrderEvent("placed", 0, 0, setup_id=0),
+        OrderEvent("expired", 0, row, setup_id=0),
+    )
     assert result.expired_orders == 1
     assert result.trades == ()
     assert result.open_at_end == ()
@@ -388,8 +391,8 @@ def _assert_rejected(
     side: Direction,
 ) -> None:
     assert result.events == (
-        OrderEvent("placed", 0, 0),
-        OrderEvent("rejected", 0, 1, reason=reason),
+        OrderEvent("placed", 0, 0, setup_id=0),
+        OrderEvent("rejected", 0, 1, reason=reason, setup_id=0),
     )
     assert result.rejected_at_fill == 1
     assert result.trades == ()

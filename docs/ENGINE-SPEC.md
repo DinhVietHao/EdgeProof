@@ -99,6 +99,8 @@ Parity tolerance: PF and mean PF ±0.01, trades exact, worst maxDD ±0.05 percen
 retaining input order within a bar. It ignores and counts intents before
 `start_bar` and rejects out-of-range indices. Entry sides use `Direction`.
 `OrderIntent` kinds use `EntryKind` and `CardIntent` kinds use `CardEntryKind`.
+Combining `CardIntent` with either legacy intent type raises `ValueError`,
+including when the precomputed input contains an ignored intent.
 `SimConfig` contains `CostModel` and `LotRules`. ATR
 and per-bar spread, swap and rollover arrays match candle length. `BoolArray`
 is the rollover mask type.
@@ -118,12 +120,12 @@ is the rollover mask type.
 | `gap_fill` | `at_level` | `at_open` |
 | `costs` | Spread 0.30, slippage 0.15, zero commission and swap, no rollover mask | Explicit spread (scalar or per bar), slippage, commission, signed swap rates (scalar or per bar for each side), and optional rollover mask |
 | `lots` | Minimum 0.01, no step or cap, `allow` for partials | Explicit minimum, optional step and cap, and `allow` or `skip` for partials |
-| `max_open` | `None` | Optional combined cap on open positions and pending orders |
+| `max_open` | `None` | Optional combined cap on legacy open positions and pending orders |
 | `end_of_data` | `discard` | Explicit `discard` or `close_at_last_close` |
 
 1. If `stop_on_ruin` is `True`, stop before processing a bar when balance is
    nonpositive.
-2. Fill pending orders in creation order. Markets fill at the next open and
+2. Fill legacy pending orders in creation order. Markets fill at the next open and
    limits at their fixed price on a touch. The limit's final eligible bar is
    the signal bar plus `max_pending_bars`. Check the touch before expiring it.
    `StopIntent` and `CardIntent` follow their execution rules below.
@@ -157,7 +159,7 @@ is the rollover mask type.
    close at the executable bar close when holding age reaches a configured
    maximum. Increment the age of survivors.
    Apply rollover swap to positions that survive management.
-4. Process new intents. Count intents skipped by the open-plus-pending cap.
+4. Process new intents. Count legacy intents skipped by the open-plus-pending cap.
    Signal-close entries are sized at
    that close and first become eligible for management (at age one) and swap
    on the next bar. A next-open market intent on the last bar
@@ -198,21 +200,23 @@ final exit bar adds only the exit price (D-074).
 ### Policy runs
 
 `engine.sim.run_policy(candles, policy, atr, config)` takes a `Policy`
-implementing `on_bar(bar, events) -> Sequence[Intent]`. At each processed bar
-from `start_bar`, handle pending fills and ordinary expiries in pending-order
-creation order, manage open positions, apply rollover swap, then call the
-policy before processing new intents. Pass all events emitted since the
+implementing `on_bar(bar, events) -> Sequence[Intent | CardOrderAction]`. At
+each processed bar from `start_bar`, handle pending fills and ordinary
+expiries, manage open positions, apply rollover swap, then call the policy
+before processing close actions and new intents. Pass all events emitted since the
 previous call in processing order. This includes the previous bar's submission
 events, such as `placed` and `skipped_busy`, before the current bar's events.
 
-Every returned intent must have the current bar as its signal index. Invalid
-indices raise `ValueError`, including a `StopIntent` on the final candle. Process
-the intents in returned order and assign zero-based indices in submission order
-across the run. When the run stops, terminal expiry and close-out events are
+Every returned intent or action must name the current bar. Invalid indices
+raise `ValueError`, including a `StopIntent` on the final candle. A batch
+that combines CardIntent and legacy intents or changes the established intent
+family raises `ValueError`. Process the intents in returned order and assign
+zero-based intent indices in submission order across the run. When the run stops,
+terminal expiry and close-out events are
 recorded in `SimResult.events`. The callback runs only on processed bars.
 `ignored_intents` is always zero. For sorted precomputed intents with no
-signal before `start_bar`, returning the same intents in order on their signal
-bars produces the same `SimResult` as `run()`.
+signal before `start_bar`, returning the same intents and close actions on
+their respective bars produces the same `SimResult` as `run()`.
 
 ### Stop entries
 
@@ -287,12 +291,9 @@ and use those values for fills and exits specified at a level.
 On a limit touch, fill at the limit price, including on a favorable opening
 gap. On a stop-entry touch, use the ask open if it is at or above the long
 trigger, or the bid open if it is at or below the short trigger. Other stop
-entries fill at the trigger. Limit and stop entries are eligible from
-`s + 1` through `s + max_pending_bars`, inclusive. Test for a fill before
-expiring on the final eligible row. Market orders fill only on row `s + 1`,
-regardless of `market_fill`. Count observed rows across timestamp gaps.
-All three kinds expire on submission on the final row, which has no
-eligible future row. The shared pending-plus-open cap applies.
+entries fill at the trigger. Market orders touch only on row `s + 1`,
+regardless of `market_fill`. All three kinds expire on submission on the
+final row if placed there, which has no eligible future row.
 
 Initial price risk is `R = abs(fill − SL)` on the executable prices. Size
 with this risk and use the realized lot for the initial money-risk denominator.
@@ -325,18 +326,73 @@ Net R is the trade net P&L divided by initial money risk. Use the existing
 §12 Card runs costs, rollover and sizing preset. Cost stress replays the
 same submitted levels using the stressed costs.
 
+#### R12 resting orders (D-117, D-120, D-124)
+
+- A simulation run represents one hypothesis. An open position makes it
+  busy. Resting orders use no slot in the legacy combined cap. At each close,
+  place all same-side CardIntent submissions independently. If both sides
+  are submitted at the close, emit `both_sides` for each new setup without
+  placing an order. Previously resting orders remain live.
+- Assign a zero-based setup ID in bar and input order to every processed
+  submission, including a submission ending as `both_sides`. The ID survives
+  replacement and appears on its events, closed trade, and open-position
+  snapshot where applicable. `intent_index` still identifies the original
+  submission.
+- A resting limit or stop armed on row `s` is eligible on rows `s + 1` through
+  `s + life`, inclusive. `CardIntent.pending_bars` is an optional positive
+  integer life in observed rows. The default is `SimConfig.max_pending_bars`.
+  Count rows across timestamp gaps. Check the touch on the last eligible row
+  before logging `expired` for an untouched order. A market order always uses
+  one row and supplying `pending_bars` for it raises `ValueError`.
+- Freeze busy at the start of the row, before position management. Use the
+  entry-kind touch rules above on all eligible orders. If busy, consume every
+  touch as `skipped_busy`, even when a position exits on that row. If flat
+  and both sides touch, consume all touches as `both_sides`.
+- If flat and one side touches, calculate distance in float64. Let
+  `bid_open_t = round(open_t, digits)` and
+  `ask_open_t = round(bid_open_t + spread_t, digits)`. For a stored entry
+  level `E`, use `d = abs(ask_open_t − E)` for buys and
+  `d = abs(bid_open_t − E)` for sells. A market touch has `d = 0`.
+  Find the smallest distance `d_min` among remaining touches. Among orders
+  with `d <= d_min + eps`, choose the earliest arming row, then the lowest
+  setup ID. Use `eps = 10 ** -(digits + 7)`. A rejected attempt consumes that
+  order with its rejection reason. Recompute the choice from the remaining
+  touches until one fills or none remain. Once one fills, consume all other
+  touches as `skipped_busy`. Touches are consumed exactly once.
+- `run(..., actions=...)` accepts close actions sorted by decision bar inside
+  the simulation range. `run_policy` can return the same actions from
+  `on_bar`. At a processed close, apply the actions in their supplied order
+  before new submissions. Fills, ordinary expiries, position management and
+  swap on that row have already occurred. Action effects on eligibility
+  begin on the next observed row.
+- `CancelOrder(bar, setup_id)` removes a resting order and emits `cancelled`.
+  `ReplaceOrder(bar, setup_id, ...)` updates the entry, stop, target and life,
+  and emits `replaced`. Validate the replacement as a new CardIntent.
+  Preserve the setup ID, direction, entry kind, risk fraction and original
+  submission row. The replace row becomes the arming row for the new life
+  and the arbitration time key. An action on a known terminal setup has no
+  effect or event. An unknown setup ID raises `ValueError` naming that ID.
+
 ### Order events
 
 `SimResult.events` lists events in processing order for all intent types.
 Each event carries its kind, the intent's zero-based position in the input
 sequence for `run()` or in submission order for `run_policy()`, and the event
 bar. `placed` marks submission. `filled` records
-the entry price. Each placed intent has exactly one subsequent terminal
+the entry price. Each placed legacy intent has exactly one subsequent terminal
 event, either `filled`, `expired`, or `rejected`. A rejection discovered
 at fill follows `placed` and records the reason, such as `nonfinite_geometry`,
 `nonpositive_risk`, or `gap_invalid`. The combined cap (`max_open=1` for card
-runs) emits `skipped_busy` for an intent arriving while the cap is full.
+runs using StopIntent) emits `skipped_busy` for an intent arriving while the cap is full.
 That intent has no placement or terminal event.
+
+For CardIntent, `SimResult.setup_outcomes` gives one terminal event per
+setup in setup ID order. The terminal kinds are `filled`, `expired`,
+`rejected`, `skipped_busy`, `both_sides` and `cancelled`. `replaced`
+records a close action while the same setup remains live. R12 logs each
+fill attempt in arbitration order, then skips remaining touches in setup ID
+order. Busy and both-sides touch outcomes also use setup ID order. Ordinary
+expiries follow touch processing.
 
 Ordinary expiries record their existing bar without a reason. When a run
 ends with pending orders, emit `expired` for each in input order at the

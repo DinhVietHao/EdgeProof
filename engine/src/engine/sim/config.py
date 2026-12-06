@@ -101,6 +101,7 @@ class CardIntent:
     Levels are executable quote prices. Market entries use the next row's open
     and have no entry level. Supply a target price or a positive multiple of the
     initial fill-to-stop distance. Risk is a fraction of the sizing basis.
+    A limit or stop can override its life in observed rows with pending_bars.
     Raise ValueError for invalid order fields; the runner validates the index.
     """
 
@@ -113,12 +114,14 @@ class CardIntent:
     _: KW_ONLY
     target_price: float | None = None
     target_multiple: float | None = None
+    pending_bars: int | None = None
 
     def __post_init__(self) -> None:
         if self.direction not in ("long", "short"):
             raise ValueError(f"invalid direction {self.direction!r}")
         if self.kind not in ("limit", "stop", "market"):
             raise ValueError(f"invalid entry kind {self.kind!r}")
+        self._validate_pending_bars()
         if (self.kind == "market") != (self.entry_level is None):
             raise ValueError(
                 f"invalid entry_level {self.entry_level!r} for {self.kind}"
@@ -133,6 +136,15 @@ class CardIntent:
         if self.target_multiple is not None:
             _positive("target_multiple", self.target_multiple)
         self._validate_levels()
+
+    def _validate_pending_bars(self) -> None:
+        life = self.pending_bars
+        if life is None:
+            return
+        if self.kind == "market":
+            raise ValueError(f"market orders cannot specify pending_bars={life!r}")
+        if type(life) is not int or life <= 0:
+            raise ValueError(f"pending_bars must be a positive integer, got {life!r}")
 
     def _validate_levels(self) -> None:
         for name, level in (
@@ -159,6 +171,39 @@ class CardIntent:
 
 
 type Intent = OrderIntent | StopIntent | CardIntent
+
+
+@dataclass(frozen=True, slots=True)
+class CancelOrder:
+    """Cancel a resting R12 setup after processing this zero-based bar.
+
+    The runner raises ValueError for an invalid bar or unknown setup ID.
+    """
+
+    bar: int
+    setup_id: int
+
+
+@dataclass(frozen=True, slots=True)
+class ReplaceOrder:
+    """Replace a resting R12 setup after processing this zero-based bar.
+
+    Use executable quote levels and one absolute or initial-R target. Life is
+    an optional count of observed rows after the decision bar. The runner
+    raises ValueError for an invalid bar, unknown ID, or invalid live replacement.
+    """
+
+    bar: int
+    setup_id: int
+    _: KW_ONLY
+    entry_level: float | None
+    stop_level: float
+    target_price: float | None = None
+    target_multiple: float | None = None
+    pending_bars: int | None = None
+
+
+type CardOrderAction = CancelOrder | ReplaceOrder
 
 
 def _validated_rate(
