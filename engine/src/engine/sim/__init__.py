@@ -2,6 +2,8 @@
 
 from engine.sim.config import (
     BoolArray,
+    CardEntryKind,
+    CardIntent,
     CostModel,
     Direction,
     EntryKind,
@@ -24,6 +26,8 @@ from engine.sim.simulator import (
 
 __all__ = [
     "BoolArray",
+    "CardEntryKind",
+    "CardIntent",
     "CostModel",
     "Direction",
     "EntryKind",

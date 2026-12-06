@@ -1,6 +1,6 @@
 """Explicit inputs for a bar-event simulation."""
 
-from dataclasses import dataclass
+from dataclasses import KW_ONLY, dataclass
 from math import isfinite
 from typing import Literal
 
@@ -12,6 +12,7 @@ from engine.indicators import FloatArray
 type BoolArray = NDArray[np.bool_]
 type Direction = Literal["long", "short"]
 type EntryKind = Literal["market", "limit"]
+type CardEntryKind = Literal["limit", "stop", "market"]
 
 
 def _positive(name: str, value: float) -> None:
@@ -93,7 +94,71 @@ class StopIntent:
         _positive("risk_fraction", self.risk_fraction)
 
 
-type Intent = OrderIntent | StopIntent
+@dataclass(frozen=True, slots=True)
+class CardIntent:
+    """Submit an R12 entry at a zero-based bar index with one full target.
+
+    Levels are executable quote prices. Market entries use the next row's open
+    and have no entry level. Supply a target price or a positive multiple of the
+    initial fill-to-stop distance. Risk is a fraction of the sizing basis.
+    Raise ValueError for invalid order fields; the runner validates the index.
+    """
+
+    bar: int
+    direction: Direction
+    kind: CardEntryKind
+    entry_level: float | None
+    stop_level: float
+    risk_fraction: float
+    _: KW_ONLY
+    target_price: float | None = None
+    target_multiple: float | None = None
+
+    def __post_init__(self) -> None:
+        if self.direction not in ("long", "short"):
+            raise ValueError(f"invalid direction {self.direction!r}")
+        if self.kind not in ("limit", "stop", "market"):
+            raise ValueError(f"invalid entry kind {self.kind!r}")
+        if (self.kind == "market") != (self.entry_level is None):
+            raise ValueError(
+                f"invalid entry_level {self.entry_level!r} for {self.kind}"
+            )
+        if (self.target_price is None) == (self.target_multiple is None):
+            raise ValueError(
+                "supply exactly one target: "
+                f"target_price={self.target_price!r}, "
+                f"target_multiple={self.target_multiple!r}"
+            )
+        _positive("risk_fraction", self.risk_fraction)
+        if self.target_multiple is not None:
+            _positive("target_multiple", self.target_multiple)
+        self._validate_levels()
+
+    def _validate_levels(self) -> None:
+        for name, level in (
+            ("entry_level", self.entry_level),
+            ("stop_level", self.stop_level),
+            ("target_price", self.target_price),
+        ):
+            if level is not None and not isfinite(level):
+                raise ValueError(f"{name} must be finite, got {level!r}")
+        sign = 1 if self.direction == "long" else -1
+        entry = self.entry_level
+        target = self.target_price
+        if entry is not None and (entry - self.stop_level) * sign <= 0:
+            raise ValueError(
+                f"invalid {self.direction} entry_level {entry!r} "
+                f"and stop_level {self.stop_level!r}"
+            )
+        target_boundary = self.stop_level if entry is None else entry
+        if target is not None and (target - target_boundary) * sign <= 0:
+            raise ValueError(
+                f"invalid {self.direction} target_price {target!r} "
+                f"for entry_level {entry!r} and stop_level {self.stop_level!r}"
+            )
+
+
+type Intent = OrderIntent | StopIntent | CardIntent
 
 
 def _validated_rate(

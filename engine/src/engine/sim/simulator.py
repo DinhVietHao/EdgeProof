@@ -11,6 +11,7 @@ import numpy as np
 from engine.data import Candles
 from engine.indicators import FloatArray
 from engine.sim.config import (
+    CardIntent,
     Direction,
     Intent,
     LotRules,
@@ -26,6 +27,7 @@ type _EventKind = Literal[
     "placed", "filled", "expired", "skipped_busy", "rejected", "closed"
 ]
 type _RunEndReason = Literal["balance_stop", "end_of_data"]
+type _RejectionReason = Literal["nonpositive_risk", "nonfinite_geometry", "gap_invalid"]
 
 _LOT_STEP_TOLERANCE = Fraction(1, 10**9)
 
@@ -42,12 +44,7 @@ class OrderEvent:
     intent_index: int
     bar: int
     price: float | None = None
-    reason: (
-        _ExitReason
-        | _RunEndReason
-        | Literal["nonpositive_risk", "nonfinite_geometry"]
-        | None
-    ) = None
+    reason: _ExitReason | _RunEndReason | _RejectionReason | None = None
 
 
 class Policy[IntentT: Intent = Intent](Protocol):
@@ -176,7 +173,7 @@ class _Position[IntentT: Intent]:
         return 1 if self.order.intent.direction == "long" else -1
 
     def exit_bar(self, bar: _Bar) -> _Bar:
-        if isinstance(self.order.intent, StopIntent) and self.sign < 0:
+        if isinstance(self.order.intent, (StopIntent, CardIntent)) and self.sign < 0:
             return bar.on_ask()
         return bar
 
@@ -259,11 +256,17 @@ def _partial_lot(remaining: float, rules: LotRules) -> float:
 
 
 def _entry_price(order: _Order[Intent], bar: _Bar) -> float | None:
+    intent = order.intent
     level = order.entry_level
+    if isinstance(intent, CardIntent) and intent.kind != "stop":
+        entry_bar = bar.on_ask() if intent.direction == "long" else bar
+        if level is None:
+            return entry_bar.open
+        return level if entry_bar.adverse_touch(intent.direction, level) else None
     if level is None:
         return bar.open
-    direction = order.intent.direction
-    if isinstance(order.intent, StopIntent):
+    direction = intent.direction
+    if isinstance(intent, (StopIntent, CardIntent)):
         entry_bar = bar.on_ask() if direction == "long" else bar
         gaps_through = (
             entry_bar.open >= level if direction == "long" else entry_bar.open <= level
@@ -291,10 +294,14 @@ class _Simulation[IntentT: Intent]:
         sign = 1 if intent.direction == "long" else -1
         stop_distance = (entry - order.stop) * sign
         risk_per_lot = stop_distance * self.config.contract_size
-        if not risk_per_lot > 0:
+        if isinstance(intent, CardIntent):
+            target = self._card_fill_target(order, bar, entry, risk_per_lot)
+            if target is None:
+                return
+        elif not risk_per_lot > 0:
             self._reject(order, bar, "nonpositive_risk")
             return
-        if isinstance(intent, StopIntent):
+        elif isinstance(intent, StopIntent):
             target = entry + sign * intent.target_multiple * stop_distance
             if not isfinite(risk_per_lot) or not isfinite(target):
                 self._reject(order, bar, "nonfinite_geometry")
@@ -307,11 +314,32 @@ class _Simulation[IntentT: Intent]:
         )
         self.events.append(OrderEvent("filled", order.intent_index, bar.index, entry))
 
+    def _card_fill_target(
+        self, order: _Order[IntentT], bar: _Bar, entry: float, risk_per_lot: float
+    ) -> float | None:
+        intent = order.intent
+        assert isinstance(intent, CardIntent)
+        if not isfinite(risk_per_lot):
+            self._reject(order, bar, "nonfinite_geometry")
+            return None
+        sign = 1 if intent.direction == "long" else -1
+        target = intent.target_price
+        if risk_per_lot <= 0 or (target is not None and (target - entry) * sign <= 0):
+            self._reject(order, bar, "gap_invalid")
+            return None
+        if target is None:
+            assert intent.target_multiple is not None
+            target = entry + sign * intent.target_multiple * abs(entry - order.stop)
+        if not isfinite(target):
+            self._reject(order, bar, "nonfinite_geometry")
+            return None
+        return target
+
     def _reject(
         self,
         order: _Order[IntentT],
         bar: _Bar,
-        reason: Literal["nonpositive_risk", "nonfinite_geometry"],
+        reason: _RejectionReason,
     ) -> None:
         self.rejected_at_fill += 1
         self.events.append(
@@ -373,6 +401,13 @@ class _Simulation[IntentT: Intent]:
             return
         self.events.append(OrderEvent("placed", intent_index, bar.index))
         order: _Order[IntentT]
+        if isinstance(intent, CardIntent):
+            order = _Order(intent, intent_index, intent.stop_level, intent.entry_level)
+            if bar.index == last_bar:
+                self._expire(order, bar)
+            else:
+                self.pending.append(order)
+            return
         if isinstance(intent, StopIntent):
             trigger, stop = intent.entry_level, intent.stop_level
             if intent.direction == "long":
@@ -401,7 +436,7 @@ class _Simulation[IntentT: Intent]:
     ) -> None:
         price, reason = event
         costs = self.config.costs
-        spread = 0.0 if isinstance(position.order.intent, StopIntent) else bar.spread
+        spread = bar.spread if isinstance(position.order.intent, OrderIntent) else 0.0
         contract = self.config.contract_size
         cost = (
             spread + costs.slippage
