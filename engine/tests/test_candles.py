@@ -1,6 +1,7 @@
 """Exercise candle parsing and registered dataset integrity checks."""
 
 import csv
+from datetime import datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 from typing import cast
@@ -399,6 +400,47 @@ def test_csv_rejects_other_date_shapes_and_out_of_range_parts(
     path.write_text(HEADER + f"{date};10;14;8;12;0\n", encoding="utf-8")
     with pytest.raises(CandleDataError, match="invalid Date"):
         read_candles_csv(path, volume_kind="tick", timezone=None)
+
+
+@pytest.mark.parametrize(
+    ("prefix", "suffix"),
+    [
+        pytest.param(" ", "", id="leading-1-space"),
+        pytest.param(" " * 6, "", id="leading-6-spaces"),
+        pytest.param(" " * 9, "", id="leading-9-spaces"),
+        pytest.param(" " * 12, "", id="leading-12-spaces"),
+        pytest.param("\t", "", id="leading-1-tab"),
+        pytest.param("\t" * 6, "", id="leading-6-tabs"),
+        pytest.param("\t" * 9, "", id="leading-9-tabs"),
+        pytest.param("\t" * 12, "", id="leading-12-tabs"),
+        pytest.param(" \t" * 3, "", id="leading-mixed"),
+        pytest.param("", " ", id="trailing-1-space"),
+        pytest.param("", "\t", id="trailing-1-tab"),
+    ],
+)
+def test_csv_rejects_whitespace_around_date(
+    tmp_path: Path, prefix: str, suffix: str
+) -> None:
+    """Reject surrounding whitespace when the bulk reader checks the date.
+
+    Ten thousand valid, increasing rows trigger the bulk scanner's
+    "end - offset > _SCAN_BYTES" condition. The malformed first row fails
+    "_PLAIN_ROWS.fullmatch(raw, offset, end)" and falls back to strict CSV.
+    """
+    path = tmp_path / "candles.csv"
+    first_minute = datetime(2024, 1, 1)
+    following_rows = "".join(
+        f"{first_minute + timedelta(minutes=minute):%Y.%m.%d %H:%M};1;2;-2;-1;0\n"
+        for minute in range(1, 10_001)
+    )
+    first_row = f"{prefix}{first_minute:%Y.%m.%d %H:%M}{suffix};1;2;-2;-1;0\n"
+    path.write_text(HEADER + first_row + following_rows, encoding="utf-8")
+
+    with pytest.raises(CandleDataError) as error:
+        read_candles_csv(path, volume_kind="tick", timezone=None)
+
+    assert ":2: invalid Date" in str(error.value)
+    assert "expected YYYY.MM.DD HH:MM" in str(error.value)
 
 
 @pytest.mark.parametrize(
