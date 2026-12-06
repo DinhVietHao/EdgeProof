@@ -314,6 +314,7 @@ class SimConfig:
 
     Size from current balance unless sizing_balance supplies fixed account units.
     With stop_on_ruin enabled, skip further bars after balance falls to zero or below.
+    The digits field specifies the instrument's price decimal places for CardIntent.
     Raise ValueError for invalid numeric parameters or policies. The runner
     validates candle-relative array lengths.
     """
@@ -332,12 +333,19 @@ class SimConfig:
     end_of_data: Literal["discard", "close_at_last_close"]
     sizing_balance: float | None = None
     stop_on_ruin: bool = True
+    digits: int | None = None
 
     def __post_init__(self) -> None:
         _positive("start_balance", self.start_balance)
         self._validate_sizing_balance()
         _positive("contract_size", self.contract_size)
         _nonnegative("breakeven_atr_multiple", self.breakeven_atr_multiple)
+        if self.digits is not None and (
+            type(self.digits) is not int or self.digits < 0
+        ):
+            raise ValueError(
+                f"digits must be a nonnegative integer, got {self.digits!r}"
+            )
         if not isinstance(self.start_bar, int) or self.start_bar < 0:
             raise ValueError(f"invalid start_bar {self.start_bar!r}")
         periods = {"max_pending_bars": self.max_pending_bars}

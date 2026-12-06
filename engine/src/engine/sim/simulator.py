@@ -172,8 +172,11 @@ class _Position[IntentT: Intent]:
     def sign(self) -> int:
         return 1 if self.order.intent.direction == "long" else -1
 
-    def exit_bar(self, bar: _Bar) -> _Bar:
-        if isinstance(self.order.intent, (StopIntent, CardIntent)) and self.sign < 0:
+    def exit_bar(self, bar: _Bar, digits: int | None) -> _Bar:
+        if isinstance(self.order.intent, CardIntent):
+            assert digits is not None
+            return bar.card_quote(digits, ask=self.sign < 0)
+        if isinstance(self.order.intent, StopIntent) and self.sign < 0:
             return bar.on_ask()
         return bar
 
@@ -185,11 +188,11 @@ class _Position[IntentT: Intent]:
         self.mfe_price = max(self.mfe_price, (favorable_price - self.entry) * sign)
         self.mae_price = max(self.mae_price, (self.entry - adverse_price) * sign)
 
-    def record_managed_range(self, bar: _Bar) -> None:
+    def record_managed_range(self, bar: _Bar, digits: int | None) -> None:
         # Age advances only after management, excluding signal-close fills.
         if self.age == 1:
             return
-        bar = self.exit_bar(bar)
+        bar = self.exit_bar(bar, digits)
         if self.sign > 0:
             self.record_excursion(bar.high, bar.low)
         else:
@@ -231,6 +234,22 @@ class _Bar:
             self.spread,
         )
 
+    def _on_grid(self, digits: int) -> _Bar:
+        return _Bar(
+            self.index,
+            round(self.open, digits),
+            round(self.high, digits),
+            round(self.low, digits),
+            round(self.close, digits),
+            self.atr,
+            self.spread,
+        )
+
+    def card_quote(self, digits: int, *, ask: bool) -> _Bar:
+        # Discard bid representation artifacts before adding the row's spread.
+        bid = self._on_grid(digits)
+        return bid.on_ask()._on_grid(digits) if ask else bid
+
     def adverse_touch(self, direction: Direction, price: float) -> bool:
         return self.low <= price if direction == "long" else self.high >= price
 
@@ -255,25 +274,24 @@ def _partial_lot(remaining: float, rules: LotRules) -> float:
     return stepped if stepped >= rules.min_lot else 0.0
 
 
-def _entry_price(order: _Order[Intent], bar: _Bar) -> float | None:
+def _entry_price(order: _Order[Intent], bar: _Bar, digits: int | None) -> float | None:
     intent = order.intent
     level = order.entry_level
-    if isinstance(intent, CardIntent) and intent.kind != "stop":
-        entry_bar = bar.on_ask() if intent.direction == "long" else bar
-        if level is None:
-            return entry_bar.open
-        return level if entry_bar.adverse_touch(intent.direction, level) else None
+    direction = intent.direction
+    if isinstance(intent, CardIntent):
+        assert digits is not None
+        bar = bar.card_quote(digits, ask=direction == "long")
+    elif isinstance(intent, StopIntent) and direction == "long":
+        bar = bar.on_ask()
     if level is None:
         return bar.open
-    direction = intent.direction
-    if isinstance(intent, (StopIntent, CardIntent)):
-        entry_bar = bar.on_ask() if direction == "long" else bar
-        gaps_through = (
-            entry_bar.open >= level if direction == "long" else entry_bar.open <= level
-        )
+    if isinstance(intent, StopIntent) or (
+        isinstance(intent, CardIntent) and intent.kind == "stop"
+    ):
+        gaps_through = bar.open >= level if direction == "long" else bar.open <= level
         if gaps_through:
-            return entry_bar.open
-        return level if entry_bar.favorable_touch(direction, level) else None
+            return bar.open
+        return level if bar.favorable_touch(direction, level) else None
     return level if bar.adverse_touch(direction, level) else None
 
 
@@ -309,6 +327,9 @@ class _Simulation[IntentT: Intent]:
         else:
             target = intent.tp2
         lot = self._size_lot(intent.risk_fraction, risk_per_lot)
+        if isinstance(intent, CardIntent) and not isfinite(risk_per_lot * lot):
+            self._reject(order, bar, "nonfinite_geometry")
+            return
         self.open.append(
             _Position(order, bar.index, entry, lot, lot, order.stop, target)
         )
@@ -376,7 +397,7 @@ class _Simulation[IntentT: Intent]:
     def fill_pending(self, bar: _Bar) -> None:
         pending: list[_Order[IntentT]] = []
         for order in self.pending:
-            entry = _entry_price(order, bar)
+            entry = _entry_price(order, bar, self.config.digits)
             if entry is not None:
                 self._fill(order, bar, entry)
                 continue
@@ -498,7 +519,7 @@ class _Simulation[IntentT: Intent]:
 
     def _manage(self, position: _Position[IntentT], bar: _Bar) -> None:
         intent = position.order.intent
-        bar = position.exit_bar(bar)
+        bar = position.exit_bar(bar, self.config.digits)
         if bar.adverse_touch(intent.direction, position.stop):
             reason: _ExitReason = "breakeven_sl" if position.breakeven else "sl"
             self._close(position, bar, self._stop_price(position, bar), reason)
@@ -535,7 +556,7 @@ class _Simulation[IntentT: Intent]:
             # A survivor's full range counts once a later bar is processed.
             # Finish can still liquidate at the previous bar's close.
             if previous_bar is not None:
-                position.record_managed_range(previous_bar)
+                position.record_managed_range(previous_bar, self.config.digits)
             self._manage(position, bar)
             if position.remaining_lot > 0:
                 position.age += 1
@@ -561,17 +582,18 @@ class _Simulation[IntentT: Intent]:
         self._expire_pending(bar, reason)
         if self.config.end_of_data == "discard":
             for position in self.open:
-                position.record_managed_range(bar)
+                position.record_managed_range(bar, self.config.digits)
             return
         for position in self.open:
-            self._close(position, bar, position.exit_bar(bar).close, "end_of_data")
+            close = position.exit_bar(bar, self.config.digits).close
+            self._close(position, bar, close, "end_of_data")
         self.open.clear()
 
     def equity(self, bar: _Bar) -> float:
         floating_pnl = 0.0
         contract = self.config.contract_size
         for position in self.open:
-            close = position.exit_bar(bar).close
+            close = position.exit_bar(bar, self.config.digits).close
             floating_pnl += position.gross_pnl(close, contract, position.remaining_lot)
         return self.balance + floating_pnl
 
@@ -590,24 +612,26 @@ def _validate_arrays(length: int, atr: FloatArray, config: SimConfig) -> None:
             )
 
 
-def _validate_intent_index(intent: Intent, length: int) -> None:
+def _validate_intent(intent: Intent, length: int, digits: int | None) -> None:
     if not isinstance(intent.bar, int) or not 0 <= intent.bar < length:
         raise ValueError(f"intent bar {intent.bar!r} outside {length} candles")
     if isinstance(intent, StopIntent) and intent.bar == length - 1:
         raise ValueError(f"stop intent bar {intent.bar} has no next candle")
+    if isinstance(intent, CardIntent) and digits is None:
+        raise ValueError("SimConfig.digits is required for CardIntent")
 
 
 def _count_ignored_intents(
-    intents: Sequence[Intent], length: int, start_bar: int
+    intents: Sequence[Intent], length: int, config: SimConfig
 ) -> int:
     previous = -1
     ignored = 0
     for intent in intents:
-        _validate_intent_index(intent, length)
+        _validate_intent(intent, length, config.digits)
         if intent.bar < previous:
             raise ValueError(f"intent bar {intent.bar} follows later bar {previous}")
         previous = intent.bar
-        ignored += int(intent.bar < start_bar)
+        ignored += int(intent.bar < config.start_bar)
     return ignored
 
 
@@ -617,11 +641,12 @@ def run[IntentT: Intent](
     """Simulate sorted intents over OHLC candles and same-length ATR in price units.
 
     Return per-bar balance and equity, trades, open positions, counters and events.
-    Raise ValueError for incompatible lengths or invalid intent indices.
+    Raise ValueError for incompatible lengths, invalid intent indices, or missing
+    price-grid digits for CardIntent.
     """
     length = len(candles.ts)
     _validate_arrays(length, atr, config)
-    ignored = _count_ignored_intents(intents, length, config.start_bar)
+    ignored = _count_ignored_intents(intents, length, config)
     next_intent = ignored
 
     def submit(simulation: _Simulation[IntentT], bar: _Bar, last_bar: int) -> None:
@@ -640,7 +665,8 @@ def run_policy[IntentT: Intent](
 
     Call the policy after pending orders, position management and swap, starting
     at config.start_bar. Return the same result fields as run, with no ignored
-    intents. Raise ValueError for incompatible lengths or invalid intent indices.
+    intents. Raise ValueError for incompatible lengths, invalid intent indices,
+    or missing price-grid digits for CardIntent.
     """
     length = len(candles.ts)
     _validate_arrays(length, atr, config)
@@ -657,7 +683,7 @@ def run_policy[IntentT: Intent](
                     f"policy intent bar {intent.bar!r} "
                     f"must match current bar {bar.index}"
                 )
-            _validate_intent_index(intent, length)
+            _validate_intent(intent, length, config.digits)
             simulation.submit(intent, next_intent, bar, last_bar)
             next_intent += 1
 

@@ -2,7 +2,7 @@
 
 from collections.abc import Sequence
 from dataclasses import FrozenInstanceError, dataclass, replace
-from math import inf, nan
+from math import inf, nan, nextafter
 from typing import Literal, TypedDict
 
 import numpy as np
@@ -17,6 +17,7 @@ from engine.sim import (
     OrderEvent,
     SimConfig,
     SimResult,
+    StopIntent,
     TradeRecord,
     run,
     run_policy,
@@ -29,6 +30,9 @@ _SIGNAL: OHLC = (100, 101, 99, 100.5)
 _LONG_TP: OHLC = (104.4, 105, 104, 104.4)
 _SHORT_TP: OHLC = (95, 95.5, 94.5, 95)
 _PRESET = card_sim_config(CostModel(0.30, 0.15, 0, 0, 0, None))
+_REVIEW_SIGNAL: OHLC = (1980, 1980, 1980, 1980)
+_REVIEW_LIMIT_BAR: OHLC = (1980.50, 1980.80, 1980.13, 1980.50)
+_REVIEW_STOP_BAR: OHLC = (1980, 1980.08, 1979.90, 1980)
 
 
 @dataclass(frozen=True)
@@ -141,7 +145,8 @@ def test_limit_touches_at_equality(
     ids=["long", "short"],
 )
 def test_limit_misses_by_one_billionth(side: Direction, bar: OHLC) -> None:
-    result = _run(_intent(side), [bar])
+    config = replace(_PRESET, digits=9)
+    result = _run(_intent(side), [bar], config)
     _assert_expired(result, side, 1)
 
 
@@ -383,6 +388,160 @@ def _assert_rejected(
     print(f"VALUES | {side} | expected {reason} 1 | engine {result.events[-1]} | pass")
 
 
+def _run_review_case(
+    intent: CardIntent,
+    bar: OHLC,
+    spread: float,
+    *,
+    contract_size: float = 100,
+    lot: float = 0.5,
+) -> SimResult[CardIntent]:
+    candles = _candles([_REVIEW_SIGNAL, bar], minutes=[0, 180])
+    costs = CostModel(
+        np.asarray([0.75, spread]),
+        0,
+        0,
+        np.zeros(2),
+        np.zeros(2),
+        np.zeros(2, dtype=np.bool_),
+    )
+    config = replace(
+        _PRESET,
+        contract_size=contract_size,
+        sizing_balance=None,
+        costs=costs,
+        lots=replace(_PRESET.lots, min_lot=lot, lot_step=None, max_lot=lot),
+        market_fill="signal_close",
+        max_hold_bars=1,
+        end_of_data="close_at_last_close",
+    )
+    return run(candles, [intent], np.ones(2), config)
+
+
+@pytest.mark.parametrize(
+    ("intent", "bar", "spread", "expected"),
+    [
+        (
+            CardIntent(0, "long", "limit", 1980.28, 1978, 0.01, target_price=1983),
+            _REVIEW_LIMIT_BAR,
+            0.15,
+            _Expected((1, 1980.28), (1, 1980.50, "max_hold"), 2.28, 0.22 / 2.28),
+        ),
+        (
+            CardIntent(0, "long", "stop", 1980.38, 1978, 0.01, target_price=1983),
+            _REVIEW_STOP_BAR,
+            0.30,
+            _Expected((1, 1980.38), (1, 1980, "max_hold"), 2.38, -0.38 / 2.38),
+        ),
+        (
+            CardIntent(0, "short", "market", None, 1980.38, 0.01, target_price=1978),
+            _REVIEW_STOP_BAR,
+            0.30,
+            _Expected((1, 1980), (1, 1980.38, "sl"), 0.38, -1),
+        ),
+        (
+            CardIntent(0, "short", "market", None, 1983, 0.01, target_price=1980.28),
+            _REVIEW_LIMIT_BAR,
+            0.15,
+            _Expected((1, 1980.50), (1, 1980.28, "tp"), 2.50, 0.088),
+        ),
+    ],
+    ids=["6000-long-limit", "6001-long-stop", "6002-short-sl", "6003-short-tp"],
+)
+def test_review_price_grid_touches(
+    intent: CardIntent, bar: OHLC, spread: float, expected: _Expected
+) -> None:
+    result = _run_review_case(intent, bar, spread)
+    trade = _assert_execution(result, expected)
+    assert trade.entry_price == expected.fill[1]
+    assert trade.exits[0].price == expected.exit[1]
+    assert trade.initial_lot == 0.5
+
+
+@pytest.mark.parametrize(
+    ("intent", "bid", "spread"),
+    [
+        (
+            CardIntent(0, "long", "market", None, 1980.28, 0.01, target_price=1983),
+            1980.13,
+            0.15,
+        ),
+        (
+            CardIntent(0, "long", "stop", 1979, 1978, 0.01, target_price=1980.38),
+            1980.08,
+            0.30,
+        ),
+    ],
+    ids=["6004-market-at-sl", "6005-stop-at-tp"],
+)
+def test_review_price_grid_rejects_gaps(
+    intent: CardIntent, bid: float, spread: float
+) -> None:
+    result = _run_review_case(intent, (bid, bid, bid, bid), spread)
+    _assert_rejected(result, "gap_invalid", "long")
+
+
+def test_review_case_6009_rejects_nonfinite_realized_money_risk() -> None:
+    intent = CardIntent(0, "long", "market", None, -1e308, 0.01, target_price=2000)
+    result = _run_review_case(intent, _REVIEW_SIGNAL, 0, contract_size=1, lot=4)
+    _assert_rejected(result, "nonfinite_geometry", "long")
+
+
+@pytest.mark.parametrize(
+    ("target", "expected"),
+    [
+        (878.31, _Expected((1, 878.30), (1, 878.31, "tp"), 1.30, 0.01 / 1.30)),
+        (878.32, _Expected((1, 878.30), (1, 878, "max_hold"), 1.30, -0.30 / 1.30)),
+        (
+            nextafter(878.31, inf),
+            _Expected((1, 878.30), (1, 878, "max_hold"), 1.30, -0.30 / 1.30),
+        ),
+    ],
+    ids=["decimal-touch", "one-point-miss", "unrounded-level"],
+)
+def test_long_target_compares_normalized_bid(
+    target: float, expected: _Expected
+) -> None:
+    intent = CardIntent(0, "long", "market", None, 877, 0.01, target_price=target)
+    # The adjacent float preserves the artifact after parsing into binary64.
+    high = nextafter(878.31, -inf)
+    result = _run_review_case(intent, (878, high, 877.90, 878), 0.30)
+    _assert_execution(result, expected)
+
+
+@pytest.mark.parametrize(
+    ("entry", "expected"),
+    [
+        (882.94, _Expected((1, 882.94), (1, 883.24, "max_hold"), 1.06, -0.30 / 1.06)),
+        (882.93, None),
+    ],
+    ids=["decimal-touch", "one-point-miss"],
+)
+def test_short_stop_compares_normalized_bid(
+    entry: float, expected: _Expected | None
+) -> None:
+    intent = CardIntent(0, "short", "stop", entry, 884, 0.01, target_price=881)
+    bid = nextafter(882.94, inf)
+    result = _run_review_case(intent, (bid, bid, bid, bid), 0.30)
+    if expected is None:
+        _assert_expired(result, "short", 1)
+        return
+    trade = _assert_execution(result, expected)
+    assert trade.entry_price == expected.fill[1]
+    assert trade.exits[0].price == expected.exit[1]
+
+
+def test_legacy_stop_uses_raw_quotes_with_card_grid_configured() -> None:
+    candles = _candles([_SIGNAL, (100, 100, 100, 100), (100, 100.001, 100, 100.001)])
+    intent = StopIntent(0, "short", 100, 102, 2, 0.01)
+    config = replace(_PRESET, end_of_data="close_at_last_close")
+    legacy_config = replace(config, digits=None)
+    with_grid = run(candles, [intent], np.ones(3), config)
+    without_grid = run(candles, [intent], np.ones(3), legacy_config)
+    assert replace(with_grid, config=legacy_config) == without_grid
+    assert with_grid.trades[0].exits[0].price == 100.001 + 0.30
+
+
 @pytest.mark.parametrize(
     ("side", "bars", "spread", "expected"),
     [
@@ -487,6 +646,21 @@ def test_card_limit_is_supported_by_policy_runner() -> None:
     result = run_policy(candles, SubmitAtClose(), atr, _PRESET)
     assert result == run(candles, [intent], atr, _PRESET)
     _assert_execution(result, _Expected((1, 100), (2, 104, "tp"), 2, 1.925))
+    with pytest.raises(ValueError, match=r"SimConfig\.digits.*CardIntent"):
+        run_policy(candles, SubmitAtClose(), atr, replace(_PRESET, digits=None))
+
+
+@pytest.mark.parametrize("start_bar", [0, 1], ids=["processed", "ignored"])
+def test_precomputed_card_intents_require_price_grid(start_bar: int) -> None:
+    config = replace(_PRESET, digits=None, start_bar=start_bar)
+    with pytest.raises(ValueError, match=r"SimConfig\.digits.*CardIntent"):
+        _run(_intent("long"), [(100, 100, 100, 100)], config)
+
+
+@pytest.mark.parametrize("digits", [-1, True])
+def test_price_grid_requires_nonnegative_integer_digits(digits: int) -> None:
+    with pytest.raises(ValueError, match="digits must be a nonnegative integer"):
+        replace(_PRESET, digits=digits)
 
 
 @pytest.mark.parametrize(

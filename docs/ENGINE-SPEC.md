@@ -5,7 +5,7 @@
 2. Orders created at bar i act from bar i+1. Limit fills only on later bars; expire after max pending.
 3. Intrabar ambiguity: if SL and TP are both reachable in one bar, SL first.
 4. Costs always on: spread (per-session/news widening model), slippage, commission, swap per night held. A "no-cost" run must be explicitly flagged in its output.
-5. Gaps: if bar opens beyond SL, fill at open, not at SL.
+5. Gaps: if a bar opens beyond SL, fill at the open. Apply the [R12 limit fill-row exception](#r12-card-entries-d-117-d-120) when the position opens on that row.
 6. One trade = one result row (partial closes aggregated); win/loss decided at full close.
 7. Parameters are explicit inputs (frozen dataclass/Pydantic). No module-level mutable config.
 8. Deterministic: same data hash + params + seed → identical output. Reports record data hash, params, seed, engine version.
@@ -78,6 +78,7 @@ is the rollover mask type.
 | `start_balance` | 1000 | Explicit positive account balance |
 | `sizing_balance` | `None` | `None` uses realized balance at each fill. A finite positive value supplies a fixed sizing balance in account units. |
 | `stop_on_ruin` | `True` | Stop before a bar when realized balance is nonpositive. `False` allows processing through the last bar. |
+| `digits` | `None` | Nonnegative price decimal places. Required for runs that contain or produce a `CardIntent`. |
 | `contract_size` | 100 | Explicit positive units per lot |
 | `start_bar` | 200 | Explicit first simulated bar index |
 | `max_hold_bars` | 120 | Explicit positive holding period or `None` for no holding cap |
@@ -112,9 +113,10 @@ is the rollover mask type.
    `max_lot` before applying `min_lot`, or raise `ValueError` if no cap exists.
 3. Manage open positions in position creation order. Pending fills start at
    age one. Limit, SL, and TP touches include equality. Check the existing
-   SL first. `at_level` exits at SL. With `at_open`, use the open only if it
-   is strictly below SL for a long or strictly above SL for a short, and use
-   SL otherwise. For `OrderIntent` positions, then set breakeven if the
+   SL first. `at_level` exits at SL. With `at_open`, use the open if it
+   is strictly below SL for a long or strictly above SL for a short, subject
+   to the [R12 limit fill-row exception](#r12-card-entries-d-117-d-120).
+   Otherwise use SL. For `OrderIntent` positions, then set breakeven if the
    favorable close move reaches the configured multiple of current ATR. NaN ATR
    prevents a breakeven adjustment. Test the adjusted stop from the next
    bar. At TP1 close exactly half under `allow`. Under `skip`, apply the same
@@ -226,8 +228,16 @@ the same stop intents and derives levels using the doubled spread input.
 `CardIntent` takes the zero-based submission bar `s`, direction, entry kind,
 protective stop, and risk fraction. Supply an entry level for a limit or stop
 and exactly one target specification, an absolute price or a positive initial
-R multiple. All submitted levels use their executable quote and stay fixed.
-Construct each bar's ask OHLC by adding that bar's spread to its bid OHLC.
+R multiple. Use submitted levels as given. The price grid is
+`point = 10 ** -digits`, with `digits` from `SimConfig`. The XAUUSD card
+preset supplies `digits=2` (point `0.01`). Raise `ValueError` if a
+`run()` input or `run_policy()` submission contains a `CardIntent` and
+`digits` is missing. Legacy order and stop intents ignore `digits`.
+
+For R12, normalize each bid OHLC quote with Python `round(bid, digits)`.
+Derive each ask quote with `round(round(bid, digits) + spread, digits)`
+using that row's spread. Use these quotes before comparing levels or doing
+arithmetic for touches, fills, gaps, risk, exits, equity, and excursions.
 Quote touches include equality.
 
 | Rule | Long | Short |
@@ -254,10 +264,12 @@ For a market fill, reject a long at or below SL or at or above an absolute
 target, and reject a short at or above SL or at or below an absolute target.
 Reject a gapped stop fill that reaches or passes an absolute target in the
 favorable direction. These rejections have reason `gap_invalid`. Nonfinite
-calculated risk or target geometry has reason `nonfinite_geometry`. Keep an
-absolute target at its submitted level. Resolve a submitted R multiple `k`
-once at fill as `fill + k × R` in bid terms for a long or `fill − k × R` in
-ask terms for a short.
+calculated risk or target geometry has reason `nonfinite_geometry`. After
+sizing, also reject with `nonfinite_geometry` if
+`abs(fill − SL) × contract_size × lot` is nonfinite. Keep an absolute
+target at its submitted level. Resolve a submitted R multiple `k` once at
+fill as `fill + k × R` in bid terms for a long or `fill − k × R` in ask
+terms for a short.
 
 Check SL before the full target on every managed row, including the fill
 row. When a limit fills on a row that also touches SL, exit at the SL
@@ -580,7 +592,8 @@ bars. A multi-day data gap or holiday produces one rollover charge at the
 observed session transition.
 
 `card_sim_config(costs)` starts at bar zero with 10,000 in balance, a fixed
-sizing balance of 10,000, and 100 units per lot. With `stop_on_ruin=False`,
+sizing balance of 10,000, 100 units per lot, and two price decimal places for
+[R12 card entries](#r12-card-entries-d-117-d-120). With `stop_on_ruin=False`,
 the run processes through the last bar even if balance is nonpositive.
 Balance and equity metrics use fixed-risk, non-compounding sizing. The minimum
 lot can raise initial money risk above the 1% target. Net R per trade is
