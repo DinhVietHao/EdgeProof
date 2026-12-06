@@ -2,14 +2,17 @@
 
 from engine.sim.config import (
     BoolArray,
+    CancelOrder,
     CardEntryKind,
     CardIntent,
+    CardOrderAction,
     CostModel,
     Direction,
     EntryKind,
     Intent,
     LotRules,
     OrderIntent,
+    ReplaceOrder,
     SimConfig,
     StopIntent,
 )
@@ -26,8 +29,10 @@ from engine.sim.simulator import (
 
 __all__ = [
     "BoolArray",
+    "CancelOrder",
     "CardEntryKind",
     "CardIntent",
+    "CardOrderAction",
     "CostModel",
     "Direction",
     "EntryKind",
@@ -38,6 +43,7 @@ __all__ = [
     "OrderEvent",
     "OrderIntent",
     "Policy",
+    "ReplaceOrder",
     "SimConfig",
     "SimResult",
     "StopIntent",
