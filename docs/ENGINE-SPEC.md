@@ -5,7 +5,7 @@
 2. Orders created at bar i act from bar i+1. Limit fills only on later bars; expire after max pending.
 3. Intrabar ambiguity: if SL and TP are both reachable in one bar, SL first.
 4. Costs always on: spread (per-session/news widening model), slippage, commission, swap per night held. A "no-cost" run must be explicitly flagged in its output.
-5. Gaps: if bar opens beyond SL, fill at open, not at SL.
+5. Gaps: if a bar opens beyond SL, fill at the open. Apply the [R12 limit fill-row exception](#r12-card-entries-d-117-d-120) when the position opens on that row.
 6. One trade = one result row (partial closes aggregated); win/loss decided at full close.
 7. Parameters are explicit inputs (frozen dataclass/Pydantic). No module-level mutable config.
 8. Deterministic: same data hash + params + seed → identical output. Reports record data hash, params, seed, engine version.
@@ -65,10 +65,11 @@ Parity tolerance: PF and mean PF ±0.01, trades exact, worst maxDD ±0.05 percen
 ## §6 Simulator
 
 `engine.sim.run(candles, intents, atr, config)` accepts market and limit
-`OrderIntent` values and `StopIntent` values sorted by candle index, retaining
-input order within a bar. It ignores and counts intents before `start_bar` and
-rejects out-of-range indices. Entry sides use `Direction`. Market and limit
-kinds use `EntryKind`. `SimConfig` contains `CostModel` and `LotRules`. ATR
+`OrderIntent`, `StopIntent`, and R12 `CardIntent` values sorted by candle index,
+retaining input order within a bar. It ignores and counts intents before
+`start_bar` and rejects out-of-range indices. Entry sides use `Direction`.
+`OrderIntent` kinds use `EntryKind` and `CardIntent` kinds use `CardEntryKind`.
+`SimConfig` contains `CostModel` and `LotRules`. ATR
 and per-bar spread, swap and rollover arrays match candle length. `BoolArray`
 is the rollover mask type.
 
@@ -77,6 +78,7 @@ is the rollover mask type.
 | `start_balance` | 1000 | Explicit positive account balance |
 | `sizing_balance` | `None` | `None` uses realized balance at each fill. A finite positive value supplies a fixed sizing balance in account units. |
 | `stop_on_ruin` | `True` | Stop before a bar when realized balance is nonpositive. `False` allows processing through the last bar. |
+| `digits` | `None` | Nonnegative price decimal places. Required for runs that contain or produce a `CardIntent`. |
 | `contract_size` | 100 | Explicit positive units per lot |
 | `start_bar` | 200 | Explicit first simulated bar index |
 | `max_hold_bars` | 120 | Explicit positive holding period or `None` for no holding cap |
@@ -94,7 +96,7 @@ is the rollover mask type.
 2. Fill pending orders in creation order. Markets fill at the next open and
    limits at their fixed price on a touch. The limit's final eligible bar is
    the signal bar plus `max_pending_bars`. Check the touch before expiring it.
-   Stop entries follow the next-bar rules below.
+   `StopIntent` and `CardIntent` follow their execution rules below.
    For every fill, including signal-close entries, reject the order before
    sizing if its price is at or below SL for a long or at or above SL for a
    short, or if per-lot risk (absolute fill-to-stop distance × contract size)
@@ -111,18 +113,19 @@ is the rollover mask type.
    `max_lot` before applying `min_lot`, or raise `ValueError` if no cap exists.
 3. Manage open positions in position creation order. Pending fills start at
    age one. Limit, SL, and TP touches include equality. Check the existing
-   SL first. `at_level` exits at SL. With `at_open`, use the open only if it
-   is strictly below SL for a long or strictly above SL for a short, and use
-   SL otherwise. For market and limit entries, then set breakeven if the
+   SL first. `at_level` exits at SL. With `at_open`, use the open if it
+   is strictly below SL for a long or strictly above SL for a short, subject
+   to the [R12 limit fill-row exception](#r12-card-entries-d-117-d-120).
+   Otherwise use SL. For `OrderIntent` positions, then set breakeven if the
    favorable close move reaches the configured multiple of current ATR. NaN ATR
    prevents a breakeven adjustment. Test the adjusted stop from the next
    bar. At TP1 close exactly half under `allow`. Under `skip`, apply the same
    step floor to half if a step is configured and retain the whole lot if that
-   half is below the minimum. Check TP2 next. Stop-entry positions use a single
-   full target after the SL check. All targets fill at their levels, including
-   on a more favorable open. After the target checks, close at the executable
-   bar close when holding age reaches a configured maximum. Increment the age
-   of survivors.
+   half is below the minimum. Check TP2 next. `StopIntent` and `CardIntent`
+   positions use a single full target after the SL check. All targets fill at
+   their levels, including on a more favorable open. After the target checks,
+   close at the executable bar close when holding age reaches a configured
+   maximum. Increment the age of survivors.
    Apply rollover swap to positions that survive management.
 4. Process new intents. Count intents skipped by the open-plus-pending cap.
    Signal-close entries are sized at
@@ -130,10 +133,10 @@ is the rollover mask type.
    on the next bar. A next-open market intent on the last bar
    counts as expired.
 
-Market and limit exits, including partials, immediately update balance by gross P&L less
+`OrderIntent` exits, including partials, immediately update balance by gross P&L less
 `(spread_at_exit + slippage) × contract_size × closed_lot +
-commission_per_lot × closed_lot`. Stop entries incorporate spread in execution
-prices, so their exits charge only `slippage × contract_size × closed_lot +
+commission_per_lot × closed_lot`. `StopIntent` and `CardIntent` incorporate spread in
+execution prices, so their exits charge only `slippage × contract_size × closed_lot +
 commission_per_lot × closed_lot`. Each marked rollover adds the signed per-lot
 swap rate for the position's side × remaining lots to balance and the
 position's P&L. Use the scalar rate or the array element at the rollover bar
@@ -173,7 +176,7 @@ previous call in processing order. This includes the previous bar's submission
 events, such as `placed` and `skipped_busy`, before the current bar's events.
 
 Every returned intent must have the current bar as its signal index. Invalid
-indices raise `ValueError`, including a stop intent on the final candle. Process
+indices raise `ValueError`, including a `StopIntent` on the final candle. Process
 the intents in returned order and assign zero-based indices in submission order
 across the run. When the run stops, terminal expiry and close-out events are
 recorded in `SimResult.events`. The callback runs only on processed bars.
@@ -220,18 +223,90 @@ and excursions use bid prices for longs and ask prices for shorts. The
 configured end-of-data policy applies. Cost stress (§9 Cost stress) replays
 the same stop intents and derives levels using the doubled spread input.
 
+### R12 card entries (D-117, D-120)
+
+`CardIntent` takes the zero-based submission bar `s`, direction, entry kind,
+protective stop, and risk fraction. Supply an entry level for a limit or stop
+and exactly one target specification, an absolute price or a positive initial
+R multiple. Use submitted levels as given. The price grid is
+`point = 10 ** -digits`, with `digits` from `SimConfig`. The XAUUSD card
+preset supplies `digits=2` (point `0.01`). Raise `ValueError` if a
+`run()` input or `run_policy()` submission contains a `CardIntent` and
+`digits` is missing. Legacy order and stop intents ignore `digits`.
+
+For R12, normalize each bid OHLC quote with Python `round(bid, digits)`.
+Derive each ask quote with `round(round(bid, digits) + spread, digits)`
+using that row's spread. Use these quotes before comparing levels or doing
+arithmetic for touches, fills, gaps, risk, exits, equity, and excursions.
+Quote-to-level comparisons treat prices as equal within
+`eps = 10 ** -(digits + 7)` (`1e-9` for XAUUSD), per D-117 and D-120.
+For prices `a` and `b`, `a ≥ b` means `a − b ≥ −eps` and `a ≤ b` means
+`a − b ≤ eps`. A strict comparison requires a difference beyond `eps`.
+This rule applies to touches, opening gaps, and fill geometry. A one-point
+miss stays a miss. Keep submitted and derived levels at their stored values
+and use those values for fills and exits specified at a level.
+
+| Rule | Long | Short |
+| --- | --- | --- |
+| Limit entry | Ask low ≤ entry level | Bid high ≥ entry level |
+| Stop entry | Ask high ≥ entry level | Bid low ≤ entry level |
+| Market entry | Next row's ask open | Next row's bid open |
+| Protective SL | Bid low ≤ SL | Ask high ≥ SL |
+| Full TP | Bid high ≥ target | Ask low ≤ target |
+
+On a limit touch, fill at the limit price, including on a favorable opening
+gap. On a stop-entry touch, use the ask open if it is at or above the long
+trigger, or the bid open if it is at or below the short trigger. Other stop
+entries fill at the trigger. Limit and stop entries are eligible from
+`s + 1` through `s + max_pending_bars`, inclusive. Test for a fill before
+expiring on the final eligible row. Market orders fill only on row `s + 1`,
+regardless of `market_fill`. Count observed rows across timestamp gaps.
+All three kinds expire on submission on the final row, which has no
+eligible future row. The shared pending-plus-open cap applies.
+
+Initial price risk is `R = abs(fill − SL)` on the executable prices. Size
+with this risk and use the realized lot for the initial money-risk denominator.
+At fill, reject a long at or below SL or at or above an absolute target,
+and reject a short at or above SL or at or below an absolute target.
+This includes a gapped market or stop fill at the boundary. These
+rejections have reason `gap_invalid`. Nonfinite
+calculated risk or target geometry has reason `nonfinite_geometry`. After
+sizing, also reject with `nonfinite_geometry` if
+`abs(fill − SL) × contract_size × lot` is nonfinite. Keep an absolute
+target at its submitted level. Resolve a submitted R multiple `k` once at
+fill as `fill + k × R` in bid terms for a long or `fill − k × R` in ask
+terms for a short.
+
+Check SL before the full target on every managed row, including the fill
+row. When a limit fills on a row that also touches SL, exit at the SL
+level. The opening quote precedes the assumed limit fill. Use `gap_fill`
+on the executable side from the next row for limit entries and from the
+fill row for stop and market entries. Fill targets at their level even on
+favorable gaps. Breakeven and partial exits are disabled. Exit quote,
+equity and excursions use bid prices for longs and ask prices for shorts.
+Configured time and end-of-data policies apply. The §12 Card runs preset
+has no holding cap and discards open positions at the end.
+
+Gross P&L is the side-signed difference between entry and exit quotes times
+the filled units. Spread is embedded in those prices. At a full exit, book
+slippage times the units and commission per lot times the lot size, then
+include any signed swap in trade net P&L. There is no entry slippage charge.
+Net R is the trade net P&L divided by initial money risk. Use the existing
+§12 Card runs costs, rollover and sizing preset. Cost stress replays the
+same submitted levels using the stressed costs.
+
 ### Order events
 
-`SimResult.events` lists events in processing order for both intent types.
+`SimResult.events` lists events in processing order for all intent types.
 Each event carries its kind, the intent's zero-based position in the input
 sequence for `run()` or in submission order for `run_policy()`, and the event
 bar. `placed` marks submission. `filled` records
 the entry price. Each placed intent has exactly one subsequent terminal
 event, either `filled`, `expired`, or `rejected`. A rejection discovered
-at fill follows `placed` and records the reason, such as `nonfinite_geometry`
-or `nonpositive_risk`. The combined cap (`max_open=1` for card runs) emits
-`skipped_busy` for an intent arriving while the cap is full. That intent
-has no placement or terminal event.
+at fill follows `placed` and records the reason, such as `nonfinite_geometry`,
+`nonpositive_risk`, or `gap_invalid`. The combined cap (`max_open=1` for card
+runs) emits `skipped_busy` for an intent arriving while the cap is full.
+That intent has no placement or terminal event.
 
 Ordinary expiries record their existing bar without a reason. When a run
 ends with pending orders, emit `expired` for each in input order at the
@@ -239,8 +314,9 @@ last processed bar. The reason is `balance_stop` if a bar was skipped
 because the balance was nonpositive, or `end_of_data` when data runs out.
 `expired_orders` counts only ordinary expiries.
 
-`closed` records a full close with its price and reason. For stop-entry
-positions, the close reasons are `sl`, `tp`, `max_hold` and `end_of_data`.
+`closed` records a full close with its price and reason. For `StopIntent` and
+`CardIntent` positions, the close reasons are `sl`, `tp`, `max_hold` and
+`end_of_data`.
 
 ## §7 Slicing and metrics
 
@@ -522,7 +598,8 @@ bars. A multi-day data gap or holiday produces one rollover charge at the
 observed session transition.
 
 `card_sim_config(costs)` starts at bar zero with 10,000 in balance, a fixed
-sizing balance of 10,000, and 100 units per lot. With `stop_on_ruin=False`,
+sizing balance of 10,000, 100 units per lot, and two price decimal places for
+[R12 card entries](#r12-card-entries-d-117-d-120). With `stop_on_ruin=False`,
 the run processes through the last bar even if balance is nonpositive.
 Balance and equity metrics use fixed-risk, non-compounding sizing. The minimum
 lot can raise initial money risk above the 1% target. Net R per trade is

@@ -25,6 +25,7 @@ from engine.sim import (
 )
 
 _CONTRACT_SIZE = 100
+_XAU_PRICE_DIGITS = 2
 _START_BALANCE = 10_000
 _RISK_FRACTION = 0.01
 _TARGET_MULTIPLE = 2
@@ -114,7 +115,7 @@ def card_costs(candles: Candles, session_dates: NDArray[np.datetime64]) -> CostM
 
 
 def card_sim_config(costs: CostModel) -> SimConfig:
-    """Return the D-089 XAU card preset for the supplied execution costs."""
+    """Return the XAU card preset with the R12 price grid and supplied costs."""
     return SimConfig(
         start_balance=_START_BALANCE,
         contract_size=_CONTRACT_SIZE,
@@ -132,6 +133,7 @@ def card_sim_config(costs: CostModel) -> SimConfig:
         end_of_data="discard",
         sizing_balance=_START_BALANCE,
         stop_on_ruin=False,
+        digits=_XAU_PRICE_DIGITS,
     )
 
 
