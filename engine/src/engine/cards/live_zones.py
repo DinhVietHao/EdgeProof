@@ -84,6 +84,28 @@ class ZoneCandidate:
         object.__setattr__(self, "end_bar", end_bar)
 
 
+def _is_live_at(zone: ZoneCandidate, form_bar: int) -> bool:
+    return zone.end_bar is None or form_bar < zone.end_bar
+
+
+def is_zone_blocked(
+    candidate: ZoneCandidate, admitted: Iterable[ZoneCandidate]
+) -> bool:
+    """Return whether an earlier admitted zone blocks formation under D-131.
+
+    Supply zones already admitted earlier in formation order. A zone blocks
+    only on the same side, while live at the candidate's formation close,
+    if their closed price intervals in quote units intersect.
+    """
+    return any(
+        zone.side == candidate.side
+        and _is_live_at(zone, candidate.form_bar)
+        and candidate.bottom <= zone.top
+        and zone.bottom <= candidate.top
+        for zone in admitted
+    )
+
+
 def filter_live_zones(candidates: Iterable[ZoneCandidate]) -> tuple[ZoneCandidate, ...]:
     """Return formed zones from one versioned hypothesis in formation order.
 
@@ -103,13 +125,10 @@ def filter_live_zones(candidates: Iterable[ZoneCandidate]) -> tuple[ZoneCandidat
         live = [
             zone
             for zone in live_by_side[candidate.side]
-            if zone.end_bar is None or candidate.form_bar < zone.end_bar
+            if _is_live_at(zone, candidate.form_bar)
         ]
         live_by_side[candidate.side] = live
-        if any(
-            candidate.bottom <= zone.top and zone.bottom <= candidate.top
-            for zone in live
-        ):
+        if is_zone_blocked(candidate, live):
             continue
         formed.append(candidate)
         live.append(candidate)

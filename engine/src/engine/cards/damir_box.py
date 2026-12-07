@@ -6,7 +6,7 @@ from typing import Literal
 
 from engine.cards._swing import Pivot, SwingSeries, swing_series
 from engine.cards.inputs import available_atr, validate_raw_candles
-from engine.cards.live_zones import ZoneCandidate, filter_live_zones
+from engine.cards.live_zones import ZoneCandidate, is_zone_blocked
 from engine.data import Candles
 from engine.indicators import FloatArray, atr
 from engine.sim import Direction
@@ -177,14 +177,13 @@ def _admit(
             origin_bar=box.origin_bar,
             setup_id=box.candidate.setup_id,
         )
-        # The remaining blockers coexist at this close and will all be
-        # re-admitted by D-131. Ended or suppressed boxes cannot block again.
+        # Retire ends at this close before testing the new formation.
         live = [
             prior
             for prior in live
             if prior.end_bar is None or zone.form_bar < prior.end_bar
         ]
-        if filter_live_zones((*live, zone))[-1] is not zone:
+        if is_zone_blocked(zone, live):
             continue
         # The projected end matters to admission only from its own close on.
         end = (

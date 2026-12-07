@@ -1,6 +1,6 @@
 """Damir box rule boundaries, admission order and prefix causality."""
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import replace
 from math import inf, nan, nextafter
 from typing import Literal
@@ -8,7 +8,7 @@ from unittest.mock import Mock
 
 import numpy as np
 import pytest
-from engine.cards import damir_box
+from engine.cards import damir_box, live_zones
 from engine.cards._swing import Pivot, SwingSeries
 from engine.cards.damir_box import (
     DamirBoxDetection,
@@ -231,6 +231,35 @@ def _three_intervals(
     prices = (*_PRICES, 12, 10, 12, 10, 12, 12, 14, 12, 14)
     _inject_box(monkeypatch, prices)
     return detect_damir_boxes(_closes([10] * 9, form_close=10), profile=profile)
+
+
+def test_admission_compares_only_new_box_against_live_boxes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    comparisons: list[int] = []
+
+    def count_comparisons(overlaps: Iterable[bool]) -> bool:
+        comparisons.append(0)
+        for overlap in overlaps:
+            comparisons[-1] += 1
+            if overlap:
+                return True
+        return False
+
+    monkeypatch.setattr(live_zones, "any", count_comparisons, raising=False)
+    prices = (*_PRICES, 12, 10, 12, 10, 12, 10.125, 14, 10.125, 14, 10.125)
+    _inject_box(monkeypatch, prices)
+    # This close stays within the first-break buffer of both disjoint boxes.
+    close = 10.0625
+    detection = detect_damir_boxes(
+        _closes([close] * 10, form_close=close), profile="first_break"
+    )
+
+    assert [box.candidate.setup_id for box in detection.boxes] == [0, 9]
+    assert all(box.end_bar is None for box in detection.boxes)
+    assert detection.candidates[5].status == "overlap_suppressed"
+    assert detection.candidates[10].status == "overlap_suppressed"
+    assert comparisons == [0, 1, 1, 1, 1, 2]
 
 
 @pytest.mark.parametrize("profile", _PROFILES)

@@ -11,6 +11,7 @@ from engine.cards.live_zones import (
     ZoneCandidate,
     filter_live_zones,
     first_touch_end_bar,
+    is_zone_blocked,
 )
 from engine.sim import CardIntent, CostModel, Direction, run
 
@@ -21,6 +22,24 @@ def _zone(setup_id: int = 0) -> ZoneCandidate:
     return ZoneCandidate(
         bottom=99, top=100, side="long", form_bar=2, origin_bar=1, setup_id=setup_id
     )
+
+
+@pytest.mark.parametrize(
+    ("side", "end_bar", "bottom", "blocked"),
+    [
+        ("long", 4, 99.5, True),
+        ("long", None, 100.0, True),
+        ("long", 3, 99.5, False),
+        ("short", None, 99.5, False),
+    ],
+    ids=["live-overlap", "edge-contact", "at-end-close", "other-side"],
+)
+def test_single_candidate_admission(
+    side: Direction, end_bar: int | None, bottom: float, blocked: bool
+) -> None:
+    prior = replace(_zone(), side=side, end_bar=end_bar)
+    candidate = replace(_zone(1), form_bar=3, bottom=bottom, top=101)
+    assert is_zone_blocked(candidate, [prior]) is blocked
 
 
 @pytest.mark.parametrize(
