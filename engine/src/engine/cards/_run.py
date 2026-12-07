@@ -2,7 +2,7 @@
 
 from collections import Counter, defaultdict
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, is_dataclass
 from datetime import date
 
 import numpy as np
@@ -135,6 +135,40 @@ def card_sim_config(costs: CostModel) -> SimConfig:
         stop_on_ruin=False,
         digits=_XAU_PRICE_DIGITS,
     )
+
+
+def _matches_preset_value(actual: object, expected: object) -> bool:
+    if type(actual) is not type(expected):
+        return False
+    if is_dataclass(expected) and not isinstance(expected, type):
+        return all(
+            _matches_preset_value(
+                getattr(actual, field.name), getattr(expected, field.name)
+            )
+            for field in fields(expected)
+        )
+    return actual == expected
+
+
+def _resolve_card_sim_config(config: SimConfig | None, run_name: str) -> SimConfig:
+    """Return the default preset or the supplied config with its costs intact.
+
+    Raise ValueError naming the run and the first non-cost field in SimConfig
+    declaration order whose type or value differs from the card preset.
+    """
+    if config is None:
+        return card_sim_config(CostModel(0.30, 0.15, 0, 0, 0, None))
+    preset = card_sim_config(config.costs)
+    for field in fields(SimConfig):
+        if field.name == "costs":
+            continue
+        expected = getattr(preset, field.name)
+        actual = getattr(config, field.name)
+        if not _matches_preset_value(actual, expected):
+            raise ValueError(
+                f"{run_name} requires {field.name}={expected!r}, got {actual!r}"
+            )
+    return config
 
 
 @dataclass(frozen=True, slots=True)

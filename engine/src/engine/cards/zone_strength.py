@@ -1,12 +1,12 @@
 """Recognize H-054 base and V zones from exact bid OHLC."""
 
-from dataclasses import dataclass, fields
+from dataclasses import dataclass
 from math import isfinite
 from typing import Literal
 
 import numpy as np
 
-from engine.cards._run import card_sim_config
+from engine.cards._run import _resolve_card_sim_config
 from engine.cards._zone_strength_absorption import AbsorptionEvidence
 from engine.cards.inputs import available_atr, validate_raw_candles
 from engine.data import Candles
@@ -14,7 +14,6 @@ from engine.indicators import FloatArray, atr
 from engine.sim import (
     CancelOrder,
     CardIntent,
-    CostModel,
     Direction,
     OrderEvent,
     SimConfig,
@@ -496,16 +495,6 @@ def run_zone_strength(
         raise ValueError(
             "zone-strength detection belongs to a different Candles instance"
         )
-    preset = card_sim_config(CostModel(0.30, 0.15, 0, 0, 0, None))
-    if config is None:
-        return _run_zone_strength(detection, preset, hypothesis)
-    for field in fields(SimConfig):
-        if field.name == "costs":
-            continue
-        expected = getattr(preset, field.name)
-        actual = getattr(config, field.name)
-        if actual != expected:
-            raise ValueError(
-                f"{hypothesis} requires {field.name}={expected!r}, got {actual!r}"
-            )
-    return _run_zone_strength(detection, config, hypothesis)
+    return _run_zone_strength(
+        detection, _resolve_card_sim_config(config, hypothesis), hypothesis
+    )

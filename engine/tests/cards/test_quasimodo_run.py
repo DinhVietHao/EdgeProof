@@ -1,7 +1,9 @@
 """Exercise Quasimodo formation and next-row CardIntent execution together."""
 
 from dataclasses import replace
+from fractions import Fraction
 from math import nan
+from typing import cast
 
 import numpy as np
 import pytest
@@ -10,7 +12,8 @@ from engine.cards._run import card_sim_config
 from engine.cards._swing import Pivot
 from engine.cards.engulfing import EngulfingCluster
 from engine.cards.live_zones import first_touch_end_bar
-from engine.sim import CostModel, Direction
+from engine.cost_stress import stressed_costs
+from engine.sim import CostModel, Direction, SimConfig
 
 from ._fixtures import SIDES, Bar
 from .test_engulfing import bid_candles, neighbors
@@ -25,6 +28,7 @@ from .test_quasimodo import (
 )
 
 UNBROKEN: Bar = (100.5, 101, 100, 100.5)
+PRESET = card_sim_config(CostModel(0.30, 0.15, 0, 0, 0, None))
 
 
 @pytest.mark.parametrize("hypothesis", ["base", "H-045@R12"])
@@ -168,23 +172,106 @@ def test_run_records_stamped_fakeouts_and_swings_until_return(
     )
 
 
-@pytest.mark.parametrize("digits", [0, 2, 3])
-def test_quasimodo_enforces_two_digit_grid(digits: int) -> None:
+@pytest.mark.parametrize("hypothesis", ["base", "H-045@R12"])
+@pytest.mark.parametrize(
+    ("field", "config"),
+    [
+        pytest.param(
+            "start_balance", replace(PRESET, start_balance=20_000), id="start_balance"
+        ),
+        pytest.param(
+            "contract_size", replace(PRESET, contract_size=10), id="contract_size"
+        ),
+        pytest.param("start_bar", replace(PRESET, start_bar=1), id="start_bar"),
+        pytest.param(
+            "max_hold_bars", replace(PRESET, max_hold_bars=1), id="max_hold_bars"
+        ),
+        pytest.param(
+            "max_pending_bars",
+            replace(PRESET, max_pending_bars=2),
+            id="max_pending_bars",
+        ),
+        pytest.param(
+            "breakeven_atr_multiple",
+            replace(PRESET, breakeven_atr_multiple=1.0),
+            id="breakeven_atr_multiple",
+        ),
+        pytest.param(
+            "market_fill", replace(PRESET, market_fill="signal_close"), id="market_fill"
+        ),
+        pytest.param("gap_fill", replace(PRESET, gap_fill="at_level"), id="gap_fill"),
+        pytest.param(
+            "lots", replace(PRESET, lots=replace(PRESET.lots, min_lot=0.02)), id="lots"
+        ),
+        pytest.param("max_open", replace(PRESET, max_open=2), id="max_open"),
+        pytest.param(
+            "end_of_data",
+            replace(PRESET, end_of_data="close_at_last_close"),
+            id="end_of_data",
+        ),
+        pytest.param(
+            "sizing_balance", replace(PRESET, sizing_balance=None), id="sizing_balance"
+        ),
+        pytest.param(
+            "stop_on_ruin", replace(PRESET, stop_on_ruin=True), id="stop_on_ruin"
+        ),
+        pytest.param("digits", replace(PRESET, digits=3), id="digits"),
+        pytest.param("digits", replace(PRESET, digits=0), id="digits_zero"),
+    ],
+)
+def test_run_rejects_non_cost_overrides_naming_the_field(
+    hypothesis: str, field: str, config: SimConfig
+) -> None:
     source = bid_candles([], "short")
     detection = qm.detect_quasimodo(source)
-    config = replace(
-        card_sim_config(CostModel(0.30, 0.15, 0, 0, 0, None)), digits=digits
+    with pytest.raises(ValueError, match=rf"\b{field}="):
+        qm.run_quasimodo(source, detection, hypothesis=hypothesis, config=config)
+
+
+@pytest.mark.parametrize("hypothesis", ["base", "H-045@R12"])
+def test_run_rejects_equal_fraction_lot_step(hypothesis: str) -> None:
+    source = bid_candles([], "short")
+    detection = qm.detect_quasimodo(source)
+    step = PRESET.lots.lot_step
+    assert step is not None
+    fraction = Fraction.from_float(step)
+    config = replace(PRESET, lots=replace(PRESET.lots, lot_step=cast(float, fraction)))
+    assert config.lots == PRESET.lots
+    with pytest.raises(ValueError, match=rf"^Quasimodo {hypothesis} requires lots="):
+        qm.run_quasimodo(source, detection, hypothesis=hypothesis, config=config)
+
+
+@pytest.mark.parametrize("hypothesis", ["base", "H-045@R12"])
+def test_run_rejects_first_mismatch_in_declaration_order(hypothesis: str) -> None:
+    source = bid_candles([], "short")
+    detection = qm.detect_quasimodo(source)
+    for field, config in (
+        ("start_balance", replace(PRESET, digits=3, start_balance=20_000)),
+        ("contract_size", replace(PRESET, gap_fill="at_level", contract_size=10)),
+    ):
+        with pytest.raises(
+            ValueError, match=rf"^Quasimodo {hypothesis} requires {field}="
+        ):
+            qm.run_quasimodo(source, detection, hypothesis=hypothesis, config=config)
+
+
+@pytest.mark.parametrize("hypothesis", ["base", "H-045@R12"])
+def test_run_accepts_doubled_costs_with_rollover(hypothesis: str) -> None:
+    source = bid_candles([UNBROKEN] * 2, "short")
+    detection = qm.detect_quasimodo(source)
+    costs = CostModel(np.full(2, 0.30), 0.15, 0.75, -1, -2, np.array([True, False]))
+    config = card_sim_config(stressed_costs(costs))
+    run = qm.run_quasimodo(source, detection, hypothesis=hypothesis, config=config)
+    assert run.sim.config is config
+
+
+@pytest.mark.parametrize("hypothesis", ["base", "H-045@R12"])
+def test_run_uses_default_card_preset(hypothesis: str) -> None:
+    source = bid_candles([UNBROKEN], "short")
+    detection = qm.detect_quasimodo(source)
+    assert (
+        qm.run_quasimodo(source, detection, hypothesis=hypothesis).sim.config == PRESET
     )
-    if digits == 2:
-        assert (
-            qm.run_quasimodo(
-                source, detection, hypothesis="base", config=config
-            ).sim.config
-            == config
-        )
-    else:
-        with pytest.raises(ValueError, match="two-digit"):
-            qm.run_quasimodo(source, detection, hypothesis="base", config=config)
 
 
 @pytest.mark.parametrize("side", SIDES)

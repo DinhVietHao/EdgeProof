@@ -1,7 +1,10 @@
 """H-046 order and live-zone behavior through the R12 simulator."""
 
 from dataclasses import replace
+from decimal import Decimal
+from fractions import Fraction
 from math import inf, nextafter
+from typing import cast
 
 import numpy as np
 import pytest
@@ -9,6 +12,7 @@ from engine.cards import card_costs, card_sim_config, midzone
 from engine.cards._swing import DOWN, UP
 from engine.cards.live_zones import first_touch_end_bar
 from engine.clock import build_h4
+from engine.cost_stress import stressed_costs
 from engine.sim import (
     CardIntent,
     CostModel,
@@ -435,18 +439,131 @@ def test_future_perturbation_preserves_visible_facts_actions_and_events(
 
 
 @pytest.mark.parametrize(
-    "config",
+    ("field", "config"),
     [
-        replace(CONFIG, digits=None),
-        replace(CONFIG, digits=3),
-        replace(CONFIG, start_bar=1),
-        replace(CONFIG, stop_on_ruin=True),
+        pytest.param(
+            "start_balance", replace(CONFIG, start_balance=20_000), id="start_balance"
+        ),
+        pytest.param(
+            "contract_size", replace(CONFIG, contract_size=10), id="contract_size"
+        ),
+        pytest.param("start_bar", replace(CONFIG, start_bar=1), id="start_bar"),
+        pytest.param(
+            "max_hold_bars", replace(CONFIG, max_hold_bars=1), id="max_hold_bars"
+        ),
+        pytest.param(
+            "max_pending_bars",
+            replace(CONFIG, max_pending_bars=2),
+            id="max_pending_bars",
+        ),
+        pytest.param(
+            "breakeven_atr_multiple",
+            replace(CONFIG, breakeven_atr_multiple=1.0),
+            id="breakeven_atr_multiple",
+        ),
+        pytest.param(
+            "market_fill", replace(CONFIG, market_fill="signal_close"), id="market_fill"
+        ),
+        pytest.param("gap_fill", replace(CONFIG, gap_fill="at_level"), id="gap_fill"),
+        pytest.param(
+            "lots", replace(CONFIG, lots=replace(CONFIG.lots, min_lot=0.02)), id="lots"
+        ),
+        pytest.param("max_open", replace(CONFIG, max_open=2), id="max_open"),
+        pytest.param(
+            "end_of_data",
+            replace(CONFIG, end_of_data="close_at_last_close"),
+            id="end_of_data",
+        ),
+        pytest.param(
+            "sizing_balance", replace(CONFIG, sizing_balance=None), id="sizing_balance"
+        ),
+        pytest.param(
+            "stop_on_ruin", replace(CONFIG, stop_on_ruin=True), id="stop_on_ruin"
+        ),
+        pytest.param("digits", replace(CONFIG, digits=3), id="digits"),
+        pytest.param("digits", replace(CONFIG, digits=None), id="digits_none"),
     ],
 )
-def test_run_requires_full_horizon_two_digit_config(config: SimConfig) -> None:
+def test_run_rejects_non_cost_overrides_naming_the_field(
+    field: str, config: SimConfig
+) -> None:
     source = bid_candles([], "short")
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match=rf"\b{field}="):
         midzone.run_midzone(source, midzone.detect_midzone(source), config=config)
+
+
+def test_run_rejects_equal_fraction_lot_step() -> None:
+    rows = wilder_rows()
+    rows[F + 1] = (101, 101.4, 97, 100)
+    source = bid_candles(rows, "short")
+    detection = midzone.detect_midzone(source)
+    run = midzone.run_midzone(source, detection, config=CONFIG)
+    (trade,) = run.sim.trades
+    assert trade.fill_bar == F + 1
+    step = CONFIG.lots.lot_step
+    assert step is not None
+    fraction = Fraction.from_float(step)
+    config = replace(CONFIG, lots=replace(CONFIG.lots, lot_step=cast(float, fraction)))
+    assert config.lots == CONFIG.lots
+    with pytest.raises(ValueError, match=r"^H-046@R12 requires lots="):
+        midzone.run_midzone(source, detection, config=config)
+
+
+def test_run_rejects_first_mismatch_in_declaration_order() -> None:
+    source = bid_candles([], "short")
+    detection = midzone.detect_midzone(source)
+    for field, config in (
+        ("start_balance", replace(CONFIG, digits=3, start_balance=20_000)),
+        ("contract_size", replace(CONFIG, gap_fill="at_level", contract_size=10)),
+    ):
+        with pytest.raises(ValueError, match=rf"^H-046@R12 requires {field}="):
+            midzone.run_midzone(source, detection, config=config)
+
+
+def test_run_rejects_other_equal_non_cost_values_with_different_types() -> None:
+    source = bid_candles([], "short")
+    detection = midzone.detect_midzone(source)
+    step = CONFIG.lots.lot_step
+    assert step is not None
+    for field, config in (
+        ("start_bar", replace(CONFIG, start_bar=False)),
+        ("max_pending_bars", replace(CONFIG, max_pending_bars=True)),
+        ("start_balance", replace(CONFIG, start_balance=float(CONFIG.start_balance))),
+        (
+            "lots",
+            replace(
+                CONFIG,
+                lots=replace(CONFIG.lots, min_lot=np.float64(CONFIG.lots.min_lot)),
+            ),
+        ),
+        (
+            "lots",
+            replace(
+                CONFIG,
+                lots=replace(
+                    CONFIG.lots, lot_step=cast(float, Decimal.from_float(step))
+                ),
+            ),
+        ),
+    ):
+        assert config == CONFIG
+        with pytest.raises(ValueError, match=rf"^H-046@R12 requires {field}="):
+            midzone.run_midzone(source, detection, config=config)
+
+
+def test_run_accepts_doubled_costs_with_rollover() -> None:
+    source = bid_candles([REST] * 2, "short")
+    detection = midzone.detect_midzone(source)
+    costs = CostModel(np.full(2, 0.30), 0.15, 0.75, -1, -2, np.array([True, False]))
+    config = card_sim_config(stressed_costs(costs))
+    run = midzone.run_midzone(source, detection, config=config)
+    assert run.sim.config is config
+
+
+def test_run_uses_default_card_preset() -> None:
+    source = bid_candles([REST], "short")
+    run = midzone.run_midzone(source, midzone.detect_midzone(source))
+    assert run.sim.config == card_sim_config(CostModel(0.30, 0.15, 0, 0, 0, None))
 
 
 def test_empty_run_and_source_identity() -> None:
