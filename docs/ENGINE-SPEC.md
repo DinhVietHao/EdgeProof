@@ -669,6 +669,47 @@ comparisons. Let A(i) be finite positive Wilder ATR(14) at observed row i.
   at f. Evaluate primary vetoes in order of leg history and size, c2 ATR
   and range, width, follow-through, then trend.
 
+### H-054 zone-strength recognition and grades (D-135)
+
+H-054 uses chronological raw bid OHLC, the shared input validation in §5
+and exact binary64 comparisons. Let A(i) be finite positive Wilder ATR(14)
+at row i. Rows are zero-based. Reflect OHLC to (−O, −L, −H, −C) to exchange
+support and resistance.
+
+- At every d ≥ 2, retain a base candidate when C[d] breaks the two-row
+  high–low envelope strictly. Test suffixes of length 2 through min(10, d),
+  each ending at d−1. Select the longest width ≤ A(d−1), then require C[d]
+  strictly above its top for support or below its bottom for resistance.
+  The selected envelope fixes the zone edges at f = d. Keep all tested
+  suffixes, widths and first extrema rows, the decision close and ATR.
+  Recognition vetoes in order are `base_atr_unavailable`,
+  `base_no_valid_width` and `base_no_departure`.
+- At f = v+5, a V support candidate has L[v] strictly below each other
+  low in v−5 through v+5. Require both the greatest high in v−3 through
+  v−1 minus L[v] and the greatest high in v+1 through v+3 minus L[v] to
+  be finite and ≥ A(v). Mirror for resistance. The zone is the full range
+  of v. Keep the isolation window, both move witnesses, and A(v).
+  Recognition vetoes in order are `v_atr_unavailable`, `v_into_failed`
+  and `v_out_failed`. Only full windows produce V candidates.
+- Time grade uses 1, 2–5 or 6–10 zone rows, with a pooled 1–5 split.
+  For g = d−1 or v, classify departure at g+3. Strong requires a signed
+  close-to-close move from g to g+3 ≥ 1.5 × A(g) and at least two bodies
+  in g+1 through g+3 with positive high–low range and absolute body ≥
+  0.6 × range. Body direction is unrestricted. Missing or nonfinite
+  required facts leave the grade unknown.
+- A raw revisit is a consecutive run of hit rows after f, with support
+  low ≤ top or resistance high ≥ bottom. Count episodes in start-row
+  order for the first, second and third-or-later splits. Observe through
+  f+100 or the horizon, including rows after the order has ended.
+  For a return row t, keep the favourable extreme and its first witness
+  row in g+1 through t−1. Divide signed excursion from the proximal edge,
+  floored at zero, by A(f). Grades are < 2, [2, 4] and > 4. Calculate
+  these witnesses at each raw revisit start and the first executable
+  return. A missing or nonfinite ratio leaves the distance grade unknown.
+- H-054B uses the same origins with [H-001](#h-001-three-bar-swing)
+  rejection witnesses for absorption. Its order and cancellation rules
+  belong to the H-054B implementation.
+
 ### H-041 failed congestion breakout
 
 An inside bar closes within the previous bar's range, including both edges.
@@ -884,6 +925,46 @@ empty results.
   ATRs with their rows, strength and trend. Lifecycle records carry decision,
   formation, arm and end rows, exact intents and replacement actions, and
   linked simulator events with placement and terminal outcomes.
+
+### H-054A zone-strength run (D-135)
+
+`engine.cards.zone_strength.detect_zone_strength(candles)` returns
+immutable ATR and observations. `run_zone_strength(candles, detection, *,
+hypothesis, config=None)` runs `H-054A@R12` on the same Candles instance.
+It requires two digits, `start_bar=0` and `stop_on_ruin=False`. The default
+uses the XAU card preset with spread and slippage. For full H1 costs,
+supply the [D-089 preset](#execution-costs-and-preset-d-089) with ET session
+dates from `build_h4`. Empty input is valid.
+
+- Form zones separately for each versioned hypothesis via
+  [D-131](#r12-live-zone-overlap-d-131). Sort by (f, physical origin,
+  setup ID), using origin d−k for a selected k-row base and v for a V.
+  The ID is 4 × f + 2 × kind rank + side rank, with base before V and
+  support before resistance. Retain the earliest tested history as well.
+  Retire prior terminals before filtering the whole close batch once.
+  Submit surviving arms to simulator T1. Overlap vetoes stand even when
+  T1 ends an admitted zone on the same close.
+- At f, place a buy limit at the raw support top, stop at bottom −
+  0.05 × A(f), target at 2R and risk at 1%. Mirror resistance with a sell
+  limit at the bottom and stop at top + 0.05 × A(f). Require finite,
+  ordered raw levels and a next observed row. Otherwise record the arm
+  veto and keep an otherwise viable final-row arm as `no_next_bar`.
+- Apply [R12 execution](#r12-card-entries-d-117-d-120) from f+1 through
+  f+100, including the touch opportunity before expiry on the last row.
+  An executable return consumes the order on a fill, busy skip, touch
+  conflict or rejection. The order survives a far-edge close on a
+  non-executable raw hit. Fill at most once per zone. Grade evidence
+  has no effect on orders. Gaps add no rows.
+- Each candidate has a lifecycle record with recognition, overlap and
+  order dispositions, exact intent, logical end, and linked placement,
+  outcomes and simulator ledger. Horizon expiry is recorded with the
+  logical end unset. Use executable return distance D and actual rounded
+  fill-to-stop distance S in A(f) units for Control A inputs. Retain the
+  raw return variant and intended stop distance alongside them.
+- Reconcile D-135 counts per side from initial candidates through first
+  veto, placement, exclusive order outcome and closed or open fill.
+  Separate submission conflicts from resting touches and ordinary expiry
+  from horizon expiry.
 
 ### Execution costs and preset (D-089)
 
