@@ -706,9 +706,21 @@ support and resistance.
   floored at zero, by A(f). Grades are < 2, [2, 4] and > 4. Calculate
   these witnesses at each raw revisit start and the first executable
   return. A missing or nonfinite ratio leaves the distance grade unknown.
-- H-054B uses the same origins with [H-001](#h-001-three-bar-swing)
-  rejection witnesses for absorption. Its order and cancellation rules
-  belong to the H-054B implementation.
+### H-054B absorbed-retest recognition (D-135)
+
+- Use the same base and V origins. During the observed life after formation,
+  an idle resistance zone starts a touch on raw high ≥ bottom. Before
+  arming, raw close > top breaks the zone before touch or pivot processing.
+- Use the next confirmed [H-001](#h-001-three-bar-swing) pivot low with
+  extreme row p at or after the touch and confirming row q strictly after
+  it. The confirming row cannot start another touch. The rejection R is
+  bottom − low[p], a signed raw price distance. Keep the touch, extreme,
+  confirmation and pivot-leg lookback witnesses.
+- Only the first three completed rejections can qualify. Require strictly
+  R1 > R2 > R3. If this fails, the zone still blocks same-side overlap until
+  break or the end of its original 100-row life. For support, mirror the
+  touch (low ≤ top), break (close < bottom), pivot high and distance
+  high[p] − top.
 
 ### H-041 failed congestion breakout
 
@@ -930,7 +942,8 @@ empty results.
 
 `engine.cards.zone_strength.detect_zone_strength(candles)` returns
 immutable ATR and observations. `run_zone_strength(candles, detection, *,
-hypothesis, config=None)` runs `H-054A@R12` on the same Candles instance.
+hypothesis, config=None)` selects `H-054A@R12` or `H-054B@R12` on the same
+Candles instance. Each run has independent formation, orders and positions.
 The run requires the [D-089 preset](#execution-costs-and-preset-d-089) for
 every non-cost field, including `gap_fill="at_open"`, `max_hold_bars=None`,
 `start_bar=0`, `stop_on_ruin=False` and `digits=2`. The default charges
@@ -971,6 +984,35 @@ dates from `build_h4` and ×2 cost stress. A differing non-cost field raises
   veto, placement, exclusive order outcome and closed or open fill.
   Separate submission conflicts from resting touches and ordinary expiry
   from horizon expiry.
+
+### H-054B absorbed-retest run (D-135)
+
+- On the third qualifying confirmation a, use Wilder ATR(14) at a. Submit
+  a resistance buy stop at top + 0.05 × A(a), SL at bottom − 0.05 × A(a),
+  2R from the executable fill and rounded SL, and risk at 1%. Mirror for
+  support with a sell stop at bottom − 0.05 × A(a) and SL at top +
+  0.05 × A(a). Require finite ordered levels, positive ATR and a < e,
+  where e = f+100. The order acts on a+1 through e, including gap fills
+  at the worse executable open per [R12 execution](#r12-card-entries-d-117-d-120).
+  A viable final-row arm has no placement (`no_next_bar`).
+- Use the line y2 + (y3 − y2) × ((t − p2) / (p3 − p2)), with x at the
+  second and third extreme rows and y at their prices. Invalid anchors or
+  a nonfinite arm projection veto placement (`invalid_rejection_line`).
+  A raw close strictly below the buy line or above the sell line at a
+  vetoes placement (`line_broken_at_arm`). From a+1 the same test cancels
+  a surviving order, effective on the next row. Equality survives.
+  Executable touches and ordinary expiry precede the close check.
+  Nonfinite live projections raise with the row and zone ID.
+- Resolve older zones' terminals, pre-arm breaks, invalid arm decisions,
+  line cancels and life ends before the shared [D-131](#r12-live-zone-overlap-d-131)
+  formation pass. Submit the viable arms to T1 and retain the pass's
+  overlap vetoes. One arm per zone. Horizon labels do not end nominal life.
+- The B record adds the completed rejections and any open touch, the
+  first-three ruling, arm ATR, line anchors, arm and cancel comparisons,
+  and the raw cancel action. Its order events and position use the shared
+  ledger. Reconcile the D-135 funnel independently for B long (resistance)
+  and B short (support), including `line_broken_at_arm` among the exclusive
+  formed-without-placement reasons.
 
 ### Execution costs and preset (D-089)
 

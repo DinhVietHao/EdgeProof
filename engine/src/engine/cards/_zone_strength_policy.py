@@ -1,15 +1,17 @@
-"""Form H-054 zones and link A's first-return evidence to the R12 ledger."""
+"""Form H-054 zones and link each version's decisions to the R12 ledger."""
 
 from collections import defaultdict
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from math import isfinite
 
 from engine.cards._run import _RISK_FRACTION, _TARGET_MULTIPLE
+from engine.cards._zone_strength_absorption import _Absorption, _pivots_by_close
 from engine.cards.inputs import available_atr
 from engine.cards.live_zones import ZoneCandidate, filter_live_zones
 from engine.cards.zone_strength import (
-    _HYPOTHESIS,
+    _ABSORPTION_HYPOTHESIS,
+    ZoneStrengthAbsorptionRecord,
     ZoneStrengthDetection,
     ZoneStrengthEvidence,
     ZoneStrengthObservation,
@@ -20,7 +22,15 @@ from engine.cards.zone_strength import (
     _time_grade,
 )
 from engine.indicators import FloatArray
-from engine.sim import CardIntent, OrderEvent, SimConfig, round_order_level, run_policy
+from engine.sim import (
+    CancelOrder,
+    CardIntent,
+    OrderEvent,
+    SimConfig,
+    SimResult,
+    round_order_level,
+    run_policy,
+)
 from engine.sim.simulator import OpenPosition, TradeRecord
 
 _LIFE_ROWS = 100
@@ -84,6 +94,10 @@ class _Setup:
     blocking_ids: tuple[int, ...] = ()
     formed: bool = False
     events: list[OrderEvent] = field(default_factory=list)
+    absorption: _Absorption | None = None
+    end_reason: str | None = None
+    broker_id: int | None = None
+    cancel: CancelOrder | None = None
 
     @property
     def intent(self) -> CardIntent | None:
@@ -93,18 +107,27 @@ class _Setup:
         if terminal is not None and terminal.reason != "end_of_data":
             return terminal.bar, terminal.reason or terminal.kind
         if self.formed and self.zone is not None and self.zone.end_bar is not None:
-            return self.zone.end_bar, self.reason
+            return self.zone.end_bar, self.end_reason or self.reason
         return None, None
 
+    def end(self, bar: int, reason: str) -> None:
+        assert self.zone is not None
+        self.zone = replace(self.zone, end_bar=bar)
+        self.end_reason = reason
+        if self.reason is None:
+            self.reason = reason
 
-def _prepare_setup(observation: ZoneStrengthObservation, values: FloatArray) -> _Setup:
+
+def _prepare_setup(
+    observation: ZoneStrengthObservation, values: FloatArray, *, absorption: bool
+) -> _Setup:
     if observation.reason is not None:
         return _Setup(observation, None, observation.reason)
 
     span = observation.span
     assert span is not None
     bar = observation.form_bar
-    order = _order(observation, available_atr(values, bar))
+    order = None if absorption else _order(observation, available_atr(values, bar))
     if isinstance(order, str):
         intent, reason = None, order
     else:
@@ -114,13 +137,19 @@ def _prepare_setup(observation: ZoneStrengthObservation, values: FloatArray) -> 
     zone = ZoneCandidate(
         bottom=span.bottom,
         top=span.top,
-        side=observation.direction,
+        side=observation.absorption_direction if absorption else observation.direction,
         form_bar=bar,
         origin_bar=span.first_bar,
         setup_id=observation.setup_id,
         end_bar=bar if reason is not None else None,
     )
-    return _Setup(observation, zone, reason, intent)
+    return _Setup(
+        observation,
+        zone,
+        reason,
+        intent,
+        absorption=_Absorption.for_zone(zone) if absorption else None,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -128,6 +157,7 @@ class _Ledger:
     detection: ZoneStrengthDetection
     positions: dict[int | None, _Position]
     digits: int
+    absorption: bool
 
     def record(self, setup: _Setup) -> ZoneStrengthRecord:
         observation = setup.observation
@@ -158,17 +188,25 @@ class _Ledger:
             if life_end is not None
             else None
         )
-        return ZoneStrengthRecord(
+        state = setup.absorption if setup.formed else None
+        decision = bar
+        arm = setup.intent.bar if setup.intent is not None else None
+        if state is not None:
+            reason, decision = self._absorption_decision(state, reason, end)
+            arm = state.arm_bar
+        fields = (
             observation,
-            observation.direction,
+            observation.absorption_direction
+            if self.absorption
+            else observation.direction,
             reason,
-            bar,
+            decision,
             setup.blocking_ids,
             bar if setup.formed else None,
             life_end,
             end,
             end_reason,
-            setup.intent.bar if setup.intent is not None else None,
+            arm,
             setup.intent,
             placement,
             terminal,
@@ -176,6 +214,23 @@ class _Ledger:
             target,
             evidence,
         )
+        if self.absorption:
+            return ZoneStrengthAbsorptionRecord(
+                *fields, state.evidence() if state is not None else None, setup.cancel
+            )
+        return ZoneStrengthRecord(*fields)
+
+    def _absorption_decision(
+        self,
+        state: _Absorption,
+        reason: str | None,
+        end: int | None,
+    ) -> tuple[str | None, int]:
+        if state.absorbed is not None:
+            return reason, state.rejections[-1].pivot.confirm_index
+        if end is not None:
+            return reason, end
+        return "awaiting_at_horizon", len(self.detection.candles.ts) - 1
 
     def _fill_geometry(
         self, position: _Position | None
@@ -235,34 +290,45 @@ class _Ledger:
 
 
 class _ZoneStrengthPolicy:
-    def __init__(self, detection: ZoneStrengthDetection) -> None:
+    def __init__(self, detection: ZoneStrengthDetection, *, absorption: bool) -> None:
+        self.detection = detection
         self.last_bar = len(detection.candles.ts) - 1
+        self.pivots = _pivots_by_close(detection.candles) if absorption else {}
+        self.absorption = absorption
         self.setups = tuple(
-            _prepare_setup(obs, detection.atr_values) for obs in detection.observations
+            _prepare_setup(obs, detection.atr_values, absorption=absorption)
+            for obs in detection.observations
         )
         self.formations: dict[int, dict[int, _Setup]] = defaultdict(dict)
         for setup in self.setups:
             if setup.zone is not None:
                 self.formations[setup.zone.form_bar][setup.zone.setup_id] = setup
-        self.active: dict[int, ZoneCandidate] = {}
+        self.active: dict[int, _Setup] = {}
         self.submissions: list[_Setup] = []
 
     def _arm(self, setup: _Setup, zone: ZoneCandidate) -> CardIntent | None:
         setup.formed = True
+        if setup.absorption is not None:
+            self.active[zone.setup_id] = setup
+            return None
         intent = setup.intent
         if intent is None:
             return None
         if zone.form_bar == self.last_bar:
             setup.reason = "no_next_bar"
             return None
-        self.active[zone.setup_id] = zone
+        self.active[zone.setup_id] = setup
         self.submissions.append(setup)
         return intent
 
     def _form(self, batch: dict[int, _Setup]) -> list[CardIntent]:
         accepted = filter_live_zones(
             (
-                *self.active.values(),
+                *(
+                    setup.zone
+                    for setup in self.active.values()
+                    if setup.zone is not None
+                ),
                 *(setup.zone for setup in batch.values() if setup.zone is not None),
             )
         )
@@ -279,25 +345,137 @@ class _ZoneStrengthPolicy:
                 orders.append(intent)
         return orders
 
-    def on_bar(self, bar: int, events: Sequence[OrderEvent]) -> Sequence[CardIntent]:
-        """Retire terminal orders before filtering new formations at this close."""
+    def _read_events(self, events: Sequence[OrderEvent]) -> None:
         for event in events:
             if event.kind in _TERMINALS:
                 setup = self.submissions[event.intent_index]
                 self.active.pop(setup.observation.setup_id, None)
+            elif event.kind == "placed" and self.absorption:
+                self.submissions[event.intent_index].broker_id = event.setup_id
+
+    def _stop_order(
+        self, setup: _Setup, state: _Absorption, bar: int, close: float, life_end: int
+    ) -> CardIntent | str:
+        state.arm_check = state.check(bar, close)
+        value = available_atr(self.detection.atr_values, bar)
+        state.arm_atr = value
+        if bar >= life_end:
+            return "no_remaining_life"
+        if value is None:
+            return "atr_unavailable_at_arm"
+        buffer = _STOP_ATR * value
+        sign = 1 if state.long else -1
+        entry, stop = state.far + sign * buffer, state.near - sign * buffer
+        if not (isfinite(entry) and isfinite(stop) and sign * stop < sign * entry):
+            return "invalid_order_geometry"
+        if state.arm_check.price is None:
+            return "invalid_rejection_line"
+        if state.arm_check.broken(long=state.long):
+            return "line_broken_at_arm"
+        return CardIntent(
+            bar,
+            setup.observation.absorption_direction,
+            "stop",
+            entry,
+            stop,
+            _RISK_FRACTION,
+            target_multiple=_TARGET_MULTIPLE,
+            pending_bars=life_end - bar,
+        )
+
+    def _unarmed(
+        self, setup: _Setup, state: _Absorption, bar: int, close: float, reach: float
+    ) -> CardIntent | None:
+        if state.broken(close):
+            setup.end(bar, "broken_before_arm")
+            return None
+        state.observe(bar, reach, self.pivots.get((state.long, bar)))
+        life_end = setup.observation.form_bar + _LIFE_ROWS
+        if state.arm_bar == bar:
+            intent = self._stop_order(setup, state, bar, close, life_end)
+            if isinstance(intent, str):
+                setup.end(bar, intent)
+                return None
+            setup.order = intent
+            if bar == self.last_bar:
+                setup.reason = "no_next_bar"
+                return None
+            self.submissions.append(setup)
+            return intent
+        if state.absorbed is False:
+            setup.reason = "failed_absorption"
+        if bar == life_end:
+            setup.end(
+                bar,
+                "expired"
+                if state.absorbed is False
+                else "expired_before_three_rejections",
+            )
+        return None
+
+    @staticmethod
+    def _cancel(
+        setup: _Setup, state: _Absorption, bar: int, close: float
+    ) -> CancelOrder | None:
+        check = state.check(bar, close)
+        if check.price is None:
+            raise ValueError(
+                f"nonfinite rejection line at row {bar} "
+                f"for zone {setup.observation.setup_id}"
+            )
+        if not check.broken(long=state.long):
+            return None
+        assert setup.broker_id is not None
+        state.cancel_check = check
+        setup.cancel = CancelOrder(bar, setup.broker_id)
+        return setup.cancel
+
+    def _advance_absorption(self, bar: int) -> list[CardIntent | CancelOrder]:
+        candles = self.detection.candles
+        close, high, low = (
+            float(column[bar]) for column in (candles.close, candles.high, candles.low)
+        )
+        decisions: list[CardIntent | CancelOrder] = []
+        for setup_id, setup in tuple(self.active.items()):
+            state = setup.absorption
+            assert state is not None and setup.zone is not None
+            action: CardIntent | CancelOrder | None
+            if setup.broker_id is None:
+                action = self._unarmed(
+                    setup, state, bar, close, high if state.long else low
+                )
+            else:
+                action = self._cancel(setup, state, bar, close)
+            if action is not None:
+                decisions.append(action)
+            if setup.zone.end_bar is not None or isinstance(action, CancelOrder):
+                del self.active[setup_id]
+        return decisions
+
+    def on_bar(
+        self, bar: int, events: Sequence[OrderEvent]
+    ) -> Sequence[CardIntent | CancelOrder]:
+        """Read terminal events and close decisions, then form zones for T1."""
+        self._read_events(events)
+        decisions = self._advance_absorption(bar) if self.absorption else []
         batch = self.formations.get(bar)
-        return [] if batch is None else self._form(batch)
+        if batch is not None:
+            decisions.extend(self._form(batch))
+        return decisions
 
 
 def _run_zone_strength(
-    detection: ZoneStrengthDetection, config: SimConfig
+    detection: ZoneStrengthDetection, config: SimConfig, hypothesis: str
 ) -> ZoneStrengthRun:
-    policy = _ZoneStrengthPolicy(detection)
-    sim = run_policy(detection.candles, policy, detection.atr_values, config)
+    absorption = hypothesis == _ABSORPTION_HYPOTHESIS
+    policy = _ZoneStrengthPolicy(detection, absorption=absorption)
+    sim: SimResult[CardIntent] = run_policy(
+        detection.candles, policy, detection.atr_values, config
+    )
     for event in sim.events:
         policy.submissions[event.intent_index].events.append(event)
     fills: tuple[_Position, ...] = (*sim.trades, *sim.open_at_end)
     positions = {position.setup_id: position for position in fills}
     assert config.digits is not None
-    ledger = _Ledger(detection, positions, config.digits)
-    return ZoneStrengthRun(_HYPOTHESIS, tuple(map(ledger.record, policy.setups)), sim)
+    ledger = _Ledger(detection, positions, config.digits, absorption)
+    return ZoneStrengthRun(hypothesis, tuple(map(ledger.record, policy.setups)), sim)

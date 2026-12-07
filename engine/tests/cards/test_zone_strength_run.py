@@ -1,4 +1,4 @@
-"""H-054A formation and real CardIntent execution with independent ledger checks."""
+"""H-054 formation and real CardIntent execution with independent ledger checks."""
 
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
@@ -8,8 +8,11 @@ from sys import float_info
 
 import numpy as np
 import pytest
+from engine.cards import _zone_strength_policy as zs_policy
 from engine.cards import card_costs, card_sim_config
 from engine.cards import zone_strength as zs
+from engine.cards._swing import Pivot
+from engine.cards._zone_strength_absorption import _pivots_by_close
 from engine.clock import build_h4
 from engine.cost_stress import stressed_costs
 from engine.data import Candles
@@ -19,6 +22,15 @@ from engine.sim.simulator import _price_at_least
 from ._fixtures import Bar, candles
 from .test_engulfing import neighbors
 from .test_zone_strength import bid, injected_atr
+from .test_zone_strength_absorption import (
+    ARM,
+    FLAT,
+    FORM,
+    B,
+    execute,
+    observation,
+    pattern,
+)
 
 F = 6
 E = F + 100
@@ -522,14 +534,15 @@ def test_prefix_keeps_arm_and_realized_returns_but_horizon_is_not_a_logical_end(
             assert prefix.evidence == full.evidence
 
 
-def test_run_rejects_different_source_and_hypothesis() -> None:
+@pytest.mark.parametrize("hypothesis", [A, B])
+def test_run_rejects_different_source_and_hypothesis(hypothesis: str) -> None:
     source = candles([])
     detection = zs.detect_zone_strength(source)
-    assert zs.run_zone_strength(source, detection, hypothesis=A).records == ()
+    assert zs.run_zone_strength(source, detection, hypothesis=hypothesis).records == ()
     with pytest.raises(ValueError, match="different Candles"):
-        zs.run_zone_strength(candles([]), detection, hypothesis=A)
-    with pytest.raises(ValueError, match="unsupported.*H-054B"):
-        zs.run_zone_strength(source, detection, hypothesis="H-054B@R12")
+        zs.run_zone_strength(candles([]), detection, hypothesis=hypothesis)
+    with pytest.raises(ValueError, match="unsupported.*H-054B@R13"):
+        zs.run_zone_strength(source, detection, hypothesis="H-054B@R13")
 
 
 @pytest.mark.parametrize(
@@ -551,10 +564,106 @@ def test_run_rejects_different_source_and_hypothesis() -> None:
         ("digits", replace(ZERO, digits=3)),
     ],
 )
+@pytest.mark.parametrize("hypothesis", [A, B])
 def test_run_rejects_non_cost_overrides_naming_the_field(
-    field: str, config: SimConfig
+    field: str, config: SimConfig, hypothesis: str
 ) -> None:
     source = candles([(101, 102, 100, 101)] * 15)
     detection = zs.detect_zone_strength(source)
-    with pytest.raises(ValueError, match=rf"\b{field}\b"):
-        zs.run_zone_strength(source, detection, hypothesis=A, config=config)
+    with pytest.raises(ValueError, match=rf"{hypothesis} requires {field}="):
+        zs.run_zone_strength(source, detection, hypothesis=hypothesis, config=config)
+
+
+@pytest.mark.parametrize(
+    "reason", ["line_broken_at_arm", "atr_unavailable_at_arm", "cancelled"]
+)
+def test_b_close_end_releases_zone_before_new_formation(reason: str) -> None:
+    rows = [*pattern(), (5, 8, 4, 5), FLAT]
+    bar = ARM + 1 if reason == "cancelled" else ARM
+    values = {ARM: nan} if reason == "atr_unavailable_at_arm" else None
+    if reason == "line_broken_at_arm":
+        rows[ARM] = (8, 10, 5, 5)
+    earlier, newer = execute(
+        candles(rows), (observation(FORM), observation(bar)), values=values
+    ).records
+    assert (earlier.end_bar, earlier.end_reason) == (bar, reason)
+    assert newer.form_bar == bar and newer.blocking_ids == ()
+
+
+def test_b_formations_precede_t1_for_injected_opposing_arms(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A single H-001 stream cannot turn both ways at once. Inject opposing
+    # confirmations to exercise B's shared T1 boundary with the real simulator.
+    pivots = {}
+    rows: list[Bar] = [(10, 14, 7, 10)] * (ARM + 3)
+    for p, q, low, high in ((8, 9, 6, 15), (13, 15, 7, 14), (19, ARM, 8, 13)):
+        rows[p] = (10, high, low, 10)
+        pivots[True, q] = (Pivot(low, p, q), p)
+        pivots[False, q] = (Pivot(high, p, q), p)
+    monkeypatch.setattr(zs_policy, "_pivots_by_close", lambda source: pivots)
+    long = observation(FORM)
+    short = observation(FORM, reflected=True, bounds=(-12, -9))
+    same_close = observation(ARM)
+    next_close = observation(ARM + 1)
+    buy, sell, blocked, admitted = execute(
+        candles(rows), (short, long, same_close, next_close)
+    ).records
+    assert {buy.trade_side, sell.trade_side} == {"long", "short"}
+    assert buy.reason == sell.reason == "both_sides_submission"
+    assert buy.placement is None and sell.placement is None
+    assert buy.end_bar == sell.end_bar == ARM
+    assert blocked.blocking_ids == (long.setup_id,)
+    assert admitted.form_bar == ARM + 1
+
+
+def test_b_busy_at_open_consumes_stop_even_when_position_exits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Preserve real low pivots for the first order. Inject only the short's
+    # high confirmations to control the second order's placement and touch.
+    def pivots_for(source: Candles) -> dict[tuple[bool, int], tuple[Pivot, int]]:
+        pivots = _pivots_by_close(source)
+        high_pivots = ((22, 23, 16), (24, 25, 15), (26, 27, 14))
+        for p, q, price in high_pivots:
+            pivots[False, q] = (Pivot(price, p, q), p)
+        return pivots
+
+    monkeypatch.setattr(zs_policy, "_pivots_by_close", pivots_for)
+    rows = [*pattern(), (13, 13, 10, 12)]
+    rows += [(12, high, 10, 12) for high in (16, 14, 15, 14, 14, 14)]
+    rows.append((12, 12, 7, 10))
+    short = observation(ARM + 1, reflected=True, bounds=(-15, -8))
+    run = execute(candles(rows), (observation(FORM), short))
+    long_record, short_record = run.records
+    assert long_record.outcome == OrderEvent("filled", 0, ARM + 1, 13, setup_id=0)
+    (trade,) = run.sim.trades
+    assert trade.exits[0].bar == 28
+    assert short_record.outcome == OrderEvent("skipped_busy", 1, 28, setup_id=1)
+
+
+@pytest.mark.parametrize("reflected", [False, True])
+@pytest.mark.parametrize("price_index", range(5))
+def test_b_executable_grid_uses_ask_high_or_bid_low(
+    reflected: bool, price_index: int
+) -> None:
+    # Buy stop 12.10 is reached by ask at bid high 11.80. The reflected sell
+    # stop -12.10 is reached by bid low -12.10 at the same positive spread.
+    threshold = 12.10 if reflected else 11.80
+    high = (
+        threshold - 0.01,
+        nextafter(threshold, -inf),
+        threshold,
+        nextafter(threshold, inf),
+        threshold + 0.01,
+    )[price_index]
+    rows = [*pattern(), (10, high, 10, 10)]
+    (entry,) = execute(
+        bid(rows, reflected), (observation(FORM, reflected=reflected),), spread=0.30
+    ).records
+    assert entry.outcome is not None
+    if price_index > 0:
+        assert entry.outcome.kind == "filled"
+        assert entry.outcome.price == (-12.10 if reflected else 12.10)
+    else:
+        assert entry.outcome.reason == "end_of_data" and entry.end_bar is None
