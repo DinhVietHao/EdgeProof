@@ -7,10 +7,12 @@ from typing import Literal
 import numpy as np
 
 from engine.cards._run import card_sim_config
+from engine.cards._zone_strength_absorption import AbsorptionEvidence
 from engine.cards.inputs import available_atr, validate_raw_candles
 from engine.data import Candles
 from engine.indicators import FloatArray, atr
 from engine.sim import (
+    CancelOrder,
     CardIntent,
     CostModel,
     Direction,
@@ -33,6 +35,7 @@ _DEPARTURE_ATR = 1.5
 _BODY_SHARE = 0.6
 _STRONG_BODY_COUNT = 2
 _HYPOTHESIS = "H-054A@R12"
+_ABSORPTION_HYPOTHESIS = "H-054B@R12"
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,6 +113,11 @@ class ZoneStrengthObservation:
     def direction(self) -> Direction:
         """Return the first-retest trade direction for this zone side."""
         return "long" if self.side == "support" else "short"
+
+    @property
+    def absorption_direction(self) -> Direction:
+        """Return the absorbed-retest trade direction for this zone side."""
+        return "long" if self.side == "resistance" else "short"
 
 
 @dataclass(frozen=True, slots=True)
@@ -224,6 +232,14 @@ class ZoneStrengthRecord:
     events: tuple[OrderEvent, ...]
     fill_target: float | None
     evidence: ZoneStrengthEvidence | None
+
+
+@dataclass(frozen=True, slots=True)
+class ZoneStrengthAbsorptionRecord(ZoneStrengthRecord):
+    """H-054B candidate with pivot evidence and its raw simulator action."""
+
+    absorption: AbsorptionEvidence | None
+    cancel: CancelOrder | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -465,7 +481,7 @@ def run_zone_strength(
     hypothesis: str,
     config: SimConfig | None = None,
 ) -> ZoneStrengthRun:
-    """Run H-054A@R12 on the raw bid Candles used to produce detection.
+    """Run H-054A@R12 or H-054B@R12 on the Candles used for detection.
 
     Defaults use the XAU card preset with spread and slippage in price units.
     Supply full ET costs in `config` for a registered H1 evaluation. Raise
@@ -474,7 +490,7 @@ def run_zone_strength(
     """
     from engine.cards._zone_strength_policy import _run_zone_strength
 
-    if hypothesis != _HYPOTHESIS:
+    if hypothesis not in (_HYPOTHESIS, _ABSORPTION_HYPOTHESIS):
         raise ValueError(f"unsupported zone-strength hypothesis {hypothesis!r}")
     if detection.candles is not candles:
         raise ValueError(
@@ -482,7 +498,7 @@ def run_zone_strength(
         )
     preset = card_sim_config(CostModel(0.30, 0.15, 0, 0, 0, None))
     if config is None:
-        return _run_zone_strength(detection, preset)
+        return _run_zone_strength(detection, preset, hypothesis)
     for field in fields(SimConfig):
         if field.name == "costs":
             continue
@@ -490,6 +506,6 @@ def run_zone_strength(
         actual = getattr(config, field.name)
         if actual != expected:
             raise ValueError(
-                f"{_HYPOTHESIS} requires {field.name}={expected!r}, got {actual!r}"
+                f"{hypothesis} requires {field.name}={expected!r}, got {actual!r}"
             )
-    return _run_zone_strength(detection, config)
+    return _run_zone_strength(detection, config, hypothesis)
