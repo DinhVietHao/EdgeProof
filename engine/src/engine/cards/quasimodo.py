@@ -11,7 +11,7 @@ from engine.cards._run import card_sim_config
 from engine.cards._swing import Pivot, SwingSeries, swing_series
 from engine.cards._types import FloatArray
 from engine.cards.engulfing import EngulfingCluster, _EngulfingBars
-from engine.cards.inputs import available_atr
+from engine.cards.inputs import available_atr, validate_raw_candles
 from engine.data import Candles
 from engine.indicators import atr
 from engine.sim import (
@@ -161,26 +161,6 @@ class QuasimodoRun:
     hypothesis: Hypothesis
     records: tuple[QuasimodoRecord, ...]
     sim: SimResult[CardIntent]
-
-
-def _validate_candles(candles: Candles) -> None:
-    bad_prices = ~(
-        np.isfinite(candles.open)
-        & np.isfinite(candles.high)
-        & np.isfinite(candles.low)
-        & np.isfinite(candles.close)
-        & (candles.low <= np.minimum(candles.open, candles.close))
-        & (np.maximum(candles.open, candles.close) <= candles.high)
-    )
-    bad_times = np.isnat(candles.ts)
-    bad_times[1:] |= candles.ts[1:] <= candles.ts[:-1]
-    bad = np.flatnonzero(bad_prices | bad_times)
-    if bad.size:
-        row = int(bad[0])
-        problem = (
-            "invalid OHLC" if bad_prices[row] else "invalid or non-increasing time"
-        )
-        raise ValueError(f"row {row}: {problem}")
 
 
 def _merge_pivots(swing: SwingSeries) -> tuple[tuple[Direction, Pivot], ...]:
@@ -398,7 +378,7 @@ def detect_quasimodo(candles: Candles) -> QuasimodoDetection:
     are zero-based observed rows and prices and ATR are in bid price units.
     Raise ValueError naming the row for invalid OHLC or timestamps.
     """
-    _validate_candles(candles)
+    validate_raw_candles(candles)
     swings = swing_series(candles.high, candles.low, candles.close)
     pivots = _merge_pivots(swings)
     values = atr(candles.high, candles.low, candles.close)
