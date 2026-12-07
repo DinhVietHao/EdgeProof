@@ -846,6 +846,17 @@ evaluates that bar's signals. It uses the signal's bid entry and stop in a
 single full target at 2R. Count each final-bar signal in `no_next_bar` and exclude it
 from lifecycle selection.
 
+### R12 card simulator configuration (D-137)
+
+The Quasimodo base, H-045@R12, Midzone H-046@R12 and H-054A/B@R12 runs
+require the [D-089 preset](#execution-costs-and-preset-d-089) for every
+non-cost field, including `gap_fill="at_open"`, `max_hold_bars=None`,
+`start_bar=0`, `stop_on_ruin=False` and `digits=2`. The default charges
+spread and slippage. Use `card_sim_config` to supply spread, slippage,
+commission, swap and rollover, including full H1 costs built with ET session
+dates from `build_h4` and ×2 cost stress. A differing non-cost field raises
+`ValueError` naming the field.
+
 ### R12 live zone overlap (D-131)
 
 Apply this rule separately to card zones within each versioned hypothesis.
@@ -893,14 +904,10 @@ and weak clusters. Empty input produces empty results.
 `run_quasimodo(candles, detection, *, hypothesis, config)` takes the same
 Candles instance and runs one independent lifecycle. Accept `"base"` for the
 reference population and `"H-045@R12"` for variant C. The base is a reference
-outside the hypothesis family. Other names raise `ValueError`. The default
-config uses the XAU card preset below with flat spread and slippage. Pass
-the configured costs, including session rollover for the registered XAU H1
-run, through `card_sim_config`. The run raises `ValueError` unless the
-config starts at bar zero, uses two price decimal places (`digits == 2`)
-and processes through the last bar even on ruin. It returns one record per
-triple with the hypothesis, formation and end rows, eligibility or suppression reason,
-fakeout and swing history, exact submitted levels and linked simulator events.
+outside the hypothesis family. Other names raise `ValueError`. The run returns
+one record per triple with the hypothesis, formation and end rows, eligibility
+or suppression reason, fakeout and swing history, exact submitted levels and
+linked simulator events.
 The first pivot's extreme row is retained as the zone origin and earliest
 defining row. Use the HH confirmation row as the stable card ID.
 
@@ -948,10 +955,7 @@ defining row. Use the HH confirmation row as the stable card ID.
 
 `engine.cards.midzone.detect_midzone(candles)` returns immutable recognition
 facts. `run_midzone(candles, detection, *, config)` requires the same Candles
-instance, two price digits, `start_bar=0` and `stop_on_ruin=False`. It uses
-the XAU card preset by default, with spread and slippage. Supply the D-089
-cost model with ET session dates for a full-cost run. Empty data produces
-empty results.
+instance. Empty data produces empty results.
 
 - Form strong, aligned zones on f with `origin_bar=c1−10` and `setup_id=c2`
   under [D-131](#r12-live-zone-overlap-d-131). Retire earlier zones on their
@@ -985,13 +989,7 @@ empty results.
 immutable ATR and observations. `run_zone_strength(candles, detection, *,
 hypothesis, config=None)` selects `H-054A@R12` or `H-054B@R12` on the same
 Candles instance. Each run has independent formation, orders and positions.
-The run requires the [D-089 preset](#execution-costs-and-preset-d-089) for
-every non-cost field, including `gap_fill="at_open"`, `max_hold_bars=None`,
-`start_bar=0`, `stop_on_ruin=False` and `digits=2`. The default charges
-spread and slippage. A supplied config may override spread, slippage,
-commission, swap and rollover, including full H1 costs built with ET session
-dates from `build_h4` and ×2 cost stress. A differing non-cost field raises
-`ValueError` naming the field. Empty input is valid.
+Empty input is valid.
 
 - Form zones separately for each versioned hypothesis via
   [D-131](#r12-live-zone-overlap-d-131). Sort by (f, physical origin,

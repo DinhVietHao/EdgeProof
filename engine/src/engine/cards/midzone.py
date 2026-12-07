@@ -6,7 +6,7 @@ from typing import Literal
 import numpy as np
 from numpy.typing import NDArray
 
-from engine.cards._run import card_sim_config
+from engine.cards._run import _resolve_card_sim_config
 from engine.cards._swing import swing_series
 from engine.cards.engulfing import EngulfingCluster, _EngulfingBars
 from engine.cards.inputs import available_atr, has_lookback, validate_raw_candles
@@ -14,7 +14,6 @@ from engine.data import Candles
 from engine.indicators import FloatArray, atr
 from engine.sim import (
     CardIntent,
-    CostModel,
     OrderEvent,
     ReplaceOrder,
     SimConfig,
@@ -25,7 +24,6 @@ type Strength = Literal["strong", "weak", "unknown"]
 
 _LEG_ROWS = 10
 _WIDTH_ATR = 0.5
-_XAU_DIGITS = 2
 
 
 @dataclass(frozen=True, slots=True)
@@ -220,18 +218,10 @@ def run_midzone(
     Return formation and execution records and the simulation. Defaults are
     the XAU card preset, spread 0.30 and slippage 0.15 in price units. Pass
     a card config to supply full costs. Raise ValueError for a different
-    source, a grid other than two digits, or a config that can omit rows.
+    source or any non-cost config field that differs from the preset.
     """
     from engine.cards._midzone_policy import _run_midzone
 
     if detection.candles is not candles:
         raise ValueError("Midzone detection belongs to a different Candles instance")
-    if config is None:
-        config = card_sim_config(CostModel(0.30, 0.15, 0, 0, 0, None))
-    if config.start_bar != 0 or config.stop_on_ruin:
-        raise ValueError("Midzone requires all observed rows")
-    if config.digits != _XAU_DIGITS:
-        raise ValueError(
-            f"Midzone requires the two-digit XAU grid, got {config.digits!r}"
-        )
-    return _run_midzone(detection, config)
+    return _run_midzone(detection, _resolve_card_sim_config(config, "H-046@R12"))

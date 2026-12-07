@@ -9,6 +9,7 @@ from engine.cards import card_costs, card_sim_config, midzone
 from engine.cards._swing import DOWN, UP
 from engine.cards.live_zones import first_touch_end_bar
 from engine.clock import build_h4
+from engine.cost_stress import stressed_costs
 from engine.sim import (
     CardIntent,
     CostModel,
@@ -435,18 +436,72 @@ def test_future_perturbation_preserves_visible_facts_actions_and_events(
 
 
 @pytest.mark.parametrize(
-    "config",
+    ("field", "config"),
     [
-        replace(CONFIG, digits=None),
-        replace(CONFIG, digits=3),
-        replace(CONFIG, start_bar=1),
-        replace(CONFIG, stop_on_ruin=True),
+        pytest.param(
+            "start_balance", replace(CONFIG, start_balance=20_000), id="start_balance"
+        ),
+        pytest.param(
+            "contract_size", replace(CONFIG, contract_size=10), id="contract_size"
+        ),
+        pytest.param("start_bar", replace(CONFIG, start_bar=1), id="start_bar"),
+        pytest.param(
+            "max_hold_bars", replace(CONFIG, max_hold_bars=1), id="max_hold_bars"
+        ),
+        pytest.param(
+            "max_pending_bars",
+            replace(CONFIG, max_pending_bars=2),
+            id="max_pending_bars",
+        ),
+        pytest.param(
+            "breakeven_atr_multiple",
+            replace(CONFIG, breakeven_atr_multiple=1.0),
+            id="breakeven_atr_multiple",
+        ),
+        pytest.param(
+            "market_fill", replace(CONFIG, market_fill="signal_close"), id="market_fill"
+        ),
+        pytest.param("gap_fill", replace(CONFIG, gap_fill="at_level"), id="gap_fill"),
+        pytest.param(
+            "lots", replace(CONFIG, lots=replace(CONFIG.lots, min_lot=0.02)), id="lots"
+        ),
+        pytest.param("max_open", replace(CONFIG, max_open=2), id="max_open"),
+        pytest.param(
+            "end_of_data",
+            replace(CONFIG, end_of_data="close_at_last_close"),
+            id="end_of_data",
+        ),
+        pytest.param(
+            "sizing_balance", replace(CONFIG, sizing_balance=None), id="sizing_balance"
+        ),
+        pytest.param(
+            "stop_on_ruin", replace(CONFIG, stop_on_ruin=True), id="stop_on_ruin"
+        ),
+        pytest.param("digits", replace(CONFIG, digits=3), id="digits"),
+        pytest.param("digits", replace(CONFIG, digits=None), id="digits_none"),
     ],
 )
-def test_run_requires_full_horizon_two_digit_config(config: SimConfig) -> None:
+def test_run_rejects_non_cost_overrides_naming_the_field(
+    field: str, config: SimConfig
+) -> None:
     source = bid_candles([], "short")
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match=rf"\b{field}="):
         midzone.run_midzone(source, midzone.detect_midzone(source), config=config)
+
+
+def test_run_accepts_doubled_costs_with_rollover() -> None:
+    source = bid_candles([REST] * 2, "short")
+    detection = midzone.detect_midzone(source)
+    costs = CostModel(np.full(2, 0.30), 0.15, 0.75, -1, -2, np.array([True, False]))
+    config = card_sim_config(stressed_costs(costs))
+    run = midzone.run_midzone(source, detection, config=config)
+    assert run.sim.config is config
+
+
+def test_run_uses_default_card_preset() -> None:
+    source = bid_candles([REST], "short")
+    run = midzone.run_midzone(source, midzone.detect_midzone(source))
+    assert run.sim.config == card_sim_config(CostModel(0.30, 0.15, 0, 0, 0, None))
 
 
 def test_empty_run_and_source_identity() -> None:

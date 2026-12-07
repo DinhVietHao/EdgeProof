@@ -7,7 +7,7 @@ from typing import Literal, cast
 import numpy as np
 from numpy.typing import NDArray
 
-from engine.cards._run import card_sim_config
+from engine.cards._run import _resolve_card_sim_config
 from engine.cards._swing import Pivot, SwingSeries, swing_series
 from engine.cards._types import FloatArray
 from engine.cards.engulfing import EngulfingCluster, _EngulfingBars
@@ -16,7 +16,6 @@ from engine.data import Candles
 from engine.indicators import atr
 from engine.sim import (
     CardIntent,
-    CostModel,
     Direction,
     OrderEvent,
     SimConfig,
@@ -31,7 +30,6 @@ _WIDTH_ATR = 0.5
 _FTR_UPPER_SHARE = 0.5
 _FAKEOUT_ATR = 0.1
 _ZONE_LIFE = 50
-_XAU_DIGITS = 2
 
 
 @dataclass(frozen=True, slots=True)
@@ -400,7 +398,7 @@ def run_quasimodo(
     With no config use the XAU grid, spread 0.30, slippage 0.15, fixed
     10,000 sizing balance and 1% risk. Pass a card config to supply run costs.
     Raise ValueError for a mismatched source, an unsupported hypothesis or
-    configuration that omits rows or uses a grid other than two digits.
+    any non-cost config field that differs from the preset.
     """
     from engine.cards._quasimodo_policy import _run_quasimodo
 
@@ -408,12 +406,5 @@ def run_quasimodo(
         raise ValueError(f"unsupported Quasimodo hypothesis {hypothesis!r}")
     if detection.candles is not candles:
         raise ValueError("Quasimodo detection belongs to a different Candles instance")
-    if config is None:
-        config = card_sim_config(CostModel(0.30, 0.15, 0, 0, 0, None))
-    if config.start_bar != 0 or config.stop_on_ruin:
-        raise ValueError("Quasimodo requires all observed rows")
-    if config.digits != _XAU_DIGITS:
-        raise ValueError(
-            f"Quasimodo requires the two-digit XAU grid, got {config.digits!r}"
-        )
-    return _run_quasimodo(detection, cast(Hypothesis, hypothesis), config)
+    resolved = _resolve_card_sim_config(config, f"Quasimodo {hypothesis}")
+    return _run_quasimodo(detection, cast(Hypothesis, hypothesis), resolved)
