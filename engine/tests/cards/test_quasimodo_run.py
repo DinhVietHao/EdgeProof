@@ -6,10 +6,11 @@ from math import nan
 import numpy as np
 import pytest
 from engine.cards import quasimodo as qm
+from engine.cards._run import card_sim_config
 from engine.cards._swing import Pivot
 from engine.cards.engulfing import EngulfingCluster
 from engine.cards.live_zones import first_touch_end_bar
-from engine.sim import Direction
+from engine.sim import CostModel, Direction
 
 from ._fixtures import SIDES, Bar
 from .test_engulfing import bid_candles, neighbors
@@ -18,11 +19,172 @@ from .test_quasimodo import (
     QUIET,
     ROWS,
     TRIPLE,
+    PivotRows,
     first_pattern,
     injected_detection,
 )
 
 UNBROKEN: Bar = (100.5, 101, 100, 100.5)
+
+
+@pytest.mark.parametrize("hypothesis", ["base", "H-045@R12"])
+@pytest.mark.parametrize(("side", "veto"), [("short", 59), ("long", 19)])
+def test_structure_ends_clusterless_wait_on_the_violating_close(
+    monkeypatch: pytest.MonkeyPatch, hypothesis: str, side: Direction, veto: int
+) -> None:
+    rows = [*ROWS[:6], *([UNBROKEN] * (veto - 6)), (109, 111, 108, 109)]
+    for horizon in (veto, veto + 1, veto + 2):
+        source, detection = injected_detection(
+            monkeypatch, [*rows, UNBROKEN][:horizon], side, pivots=TRIPLE
+        )
+        (record,) = qm.run_quasimodo(source, detection, hypothesis=hypothesis).records
+        assert record.pattern.completion is None and record.pattern.cluster is None
+        assert (record.reason, record.decision_bar) == (
+            ("awaiting_cluster", None)
+            if horizon == veto
+            else ("structure_broken", veto)
+        )
+        assert not record.eligible and record.events == ()
+
+
+@pytest.mark.parametrize("side", SIDES)
+@pytest.mark.parametrize("horizon", [9, 10, 15])
+def test_structure_veto_does_not_wait_for_cluster_strength(
+    monkeypatch: pytest.MonkeyPatch, side: Direction, horizon: int
+) -> None:
+    rows = [*ROWS[:6], (102, 111, 100.25, 102), *ROWS[6:]]
+    source, detection = injected_detection(
+        monkeypatch, rows[:horizon], side, pivots=TRIPLE
+    )
+    (record,) = qm.run_quasimodo(source, detection, hypothesis="base").records
+    assert record.pattern.cluster is not None
+    assert record.pattern.cluster.pair.c2_bar == 8
+    assert record.pattern.cluster.strength_bar == (9 if horizon > 9 else None)
+    assert (record.reason, record.decision_bar) == ("structure_broken", 8)
+    assert record.form_bar is None
+
+
+@pytest.mark.parametrize("side", SIDES)
+def test_completed_clusterless_pattern_keeps_earlier_structure_veto(
+    monkeypatch: pytest.MonkeyPatch, side: Direction
+) -> None:
+    rows = [*ROWS[:6], UNBROKEN, (109, 111, 108, 109), UNBROKEN, ROWS[9], QUIET]
+    pivots = (*TRIPLE[:2], ("short", 5, 6))
+    source, detection = injected_detection(monkeypatch, rows, side, pivots=pivots)
+    (record,) = qm.run_quasimodo(source, detection, hypothesis="base").records
+    assert record.pattern.cluster is None
+    assert record.pattern.completion is not None and record.pattern.completion.bar == 9
+    assert (record.reason, record.decision_bar) == ("structure_broken", 7)
+
+
+@pytest.mark.parametrize("side", SIDES)
+@pytest.mark.parametrize("horizon", [9, 11])
+def test_primary_break_veto_is_visible_before_follow_through(
+    monkeypatch: pytest.MonkeyPatch, side: Direction, horizon: int
+) -> None:
+    rows = [*ROWS[:7], ROWS[6], (102, 102.125, 99.9, 100), ROWS[8], QUIET]
+    values = np.full(horizon, 2.0)
+    source, detection = injected_detection(
+        monkeypatch, rows[:horizon], side, pivots=TRIPLE, atr_values=values
+    )
+    (record,) = qm.run_quasimodo(source, detection, hypothesis="H-045@R12").records
+    assert record.pattern.completion is not None and record.pattern.completion.bar == 8
+    assert record.pattern.cluster is not None and record.pattern.cluster.width_valid
+    assert (record.reason, record.decision_bar) == ("unclean_break", 8)
+
+
+@pytest.mark.parametrize("side", SIDES)
+@pytest.mark.parametrize("hypothesis", ["base", "H-045@R12"])
+@pytest.mark.parametrize("outcome", ["touch", "expiry", "unknown"])
+def test_run_records_stamped_fakeouts_and_swings_until_return(
+    monkeypatch: pytest.MonkeyPatch, side: Direction, hypothesis: str, outcome: str
+) -> None:
+    rows = [QUIET] * 14 + [
+        *ROWS[:13],
+        (99.2, 99.25, 98.4, 98.8),
+        (99.6, 100.06, 99.5, 99.8),
+        ROWS[12],
+        (99.6, 100.04, 99.5, 99.8),
+        (100, 102.05, 99, 100) if outcome == "touch" else QUIET,
+        (99, 100, 98, 98.5),
+    ]
+    pivots: tuple[PivotRows, ...] = (
+        ("short", 15, 16),
+        ("long", 17, 18),
+        ("short", 19, 22),
+        ("long", 23, 24),
+        ("short", 25, 26),
+        ("long", 27, 28),
+        ("short", 28, 29),
+        ("long", 29, 30),
+        ("short", 30, 31),
+        ("long", 32, 32),
+    )
+    if outcome == "expiry":
+        rows.extend([QUIET] * (76 - len(rows)))
+        rows[72] = rows[74] = rows[30]
+        pivots += (("short", 72, 73), ("long", 73, 74), ("short", 74, 75))
+    values = np.ones(len(rows))
+    if outcome == "unknown":
+        values[25] = nan
+    source, detection = injected_detection(
+        monkeypatch, rows, side, pivots=pivots, atr_values=values
+    )
+    record = qm.run_quasimodo(source, detection, hypothesis=hypothesis).records[0]
+    completion = record.pattern.completion
+    assert completion is not None and completion.bar == 23
+
+    if outcome == "touch":
+        assert record.events[1].kind == "filled" and record.events[1].bar == 31
+        last = 30
+    elif outcome == "expiry":
+        assert (record.events[-1].kind, record.events[-1].bar) == ("expired", 73)
+        last = 73
+    elif hypothesis == "H-045@R12":
+        assert (record.reason, record.decision_bar) == ("atr_unavailable_fakeout", 26)
+        assert record.events == ()
+        last = 26
+    else:
+        assert record.events[-1].reason == "end_of_data"
+        last = 32
+
+    assert record.arm_bar == (23 if hypothesis == "base" else 26)
+    by_confirm = {pivot.confirm_index: pivot for _, pivot in detection.pivots}
+    expected: tuple[qm.QuasimodoFakeout, ...] = (
+        qm.QuasimodoFakeout(by_confirm[26], outcome != "unknown"),
+        qm.QuasimodoFakeout(by_confirm[29], True),
+        qm.QuasimodoFakeout(by_confirm[31], True),
+    )
+    if outcome == "expiry":
+        expected += (qm.QuasimodoFakeout(by_confirm[73], True),)
+    assert record.fakeouts_before_touch == tuple(
+        fakeout for fakeout in expected if fakeout.pivot.confirm_index <= last
+    )
+    assert record.fakeouts_at_arm == (expected[:1] if hypothesis == "H-045@R12" else ())
+    assert record.post_completion_swings == tuple(
+        (kind, pivot)
+        for kind, pivot in detection.pivots
+        if 23 < pivot.confirm_index <= last
+    )
+
+
+@pytest.mark.parametrize("digits", [0, 2, 3])
+def test_quasimodo_enforces_two_digit_grid(digits: int) -> None:
+    source = bid_candles([], "short")
+    detection = qm.detect_quasimodo(source)
+    config = replace(
+        card_sim_config(CostModel(0.30, 0.15, 0, 0, 0, None)), digits=digits
+    )
+    if digits == 2:
+        assert (
+            qm.run_quasimodo(
+                source, detection, hypothesis="base", config=config
+            ).sim.config
+            == config
+        )
+    else:
+        with pytest.raises(ValueError, match="two-digit"):
+            qm.run_quasimodo(source, detection, hypothesis="base", config=config)
 
 
 @pytest.mark.parametrize("side", SIDES)
@@ -48,9 +210,7 @@ def test_orders_submit_exact_geometry_at_arm(
     assert (record.form_bar, record.end_bar) == (8, 14)
     assert record.pattern.earliest_bar == 1
     assert record.pattern.fakeout is not None
-    assert record.fakeouts_at_arm == (
-        (record.pattern.fakeout.pivot,) if arm == 12 else ()
-    )
+    assert record.fakeouts_at_arm == ((record.pattern.fakeout,) if arm == 12 else ())
     assert [(event.kind, event.bar) for event in record.events] == [
         ("placed", arm),
         ("filled", 14),
@@ -476,7 +636,7 @@ def test_base_keeps_weak_and_cluster_free_detections(
 
 
 @pytest.mark.parametrize("side", SIDES)
-def test_future_follow_through_cannot_backdate_rejection_of_unformed_zone(
+def test_structure_veto_is_visible_on_head_confirmation_during_replay(
     monkeypatch: pytest.MonkeyPatch, side: Direction
 ) -> None:
     rows = [*ROWS[:6], (102, 111, 100.25, 102), *ROWS[6:]]
@@ -487,10 +647,10 @@ def test_future_follow_through_cannot_backdate_rejection_of_unformed_zone(
         source, detection = injected_detection(monkeypatch, prices, side, pivots=TRIPLE)
         (record,) = qm.run_quasimodo(source, detection, hypothesis="base").records
         assert record.pattern.structure_break_bar == 6
-        assert record.decision_bar == 9 and record.form_bar is None
+        assert record.decision_bar == 8 and record.form_bar is None
         records.append(record)
     original, perturbed = records
-    assert original.reason == "structure_broken" and perturbed.reason == "weak_cluster"
+    assert original.reason == perturbed.reason == "structure_broken"
     assert _visible(original, 9) == _visible(perturbed, 9)
 
 
@@ -538,6 +698,16 @@ def _visible(record: qm.QuasimodoRecord, cut: int) -> tuple[object, ...]:
         else None,
         form if form is not None and form < cut else None,
         (end, record.end_reason) if end is not None and end < cut else None,
+        tuple(
+            evidence
+            for evidence in record.fakeouts_before_touch
+            if evidence.pivot.confirm_index < cut
+        ),
+        tuple(
+            (side, pivot)
+            for side, pivot in record.post_completion_swings
+            if pivot.confirm_index < cut
+        ),
         tuple(event for event in record.events if event.bar < cut),
     )
 

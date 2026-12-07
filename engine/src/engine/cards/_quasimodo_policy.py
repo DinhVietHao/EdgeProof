@@ -1,10 +1,12 @@
 """Run the Quasimodo zone and order lifecycle using actual simulator events."""
 
+from bisect import bisect_right
 from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from math import isfinite
 
+from engine.cards._swing import Pivot
 from engine.cards.inputs import available_atr
 from engine.cards.live_zones import ZoneCandidate, filter_live_zones
 from engine.cards.quasimodo import (
@@ -12,14 +14,17 @@ from engine.cards.quasimodo import (
     Hypothesis,
     QuasimodoCluster,
     QuasimodoDetection,
+    QuasimodoFakeout,
     QuasimodoPattern,
     QuasimodoRecord,
     QuasimodoRun,
+    _fakeout_at_pivot,
 )
 from engine.sim import (
     CancelOrder,
     CardIntent,
     CardOrderAction,
+    Direction,
     OrderEvent,
     SimConfig,
     run_policy,
@@ -27,14 +32,8 @@ from engine.sim import (
 
 _STOP_ATR = 0.05
 _RISK_FRACTION = 0.01
-_TERMINAL_EVENTS = {
-    "filled",
-    "expired",
-    "cancelled",
-    "both_sides",
-    "skipped_busy",
-    "rejected",
-}
+_TOUCH_EVENTS = {"filled", "both_sides", "skipped_busy", "rejected"}
+_TERMINAL_EVENTS = _TOUCH_EVENTS | {"expired", "cancelled"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,11 +80,11 @@ def _incomplete_end(pattern: QuasimodoPattern, c2: int) -> _Decision | None:
     return None
 
 
-def _primary_rejection(pattern: QuasimodoPattern, form: int) -> _Decision | None:
+def _primary_rejection(pattern: QuasimodoPattern) -> _Decision | None:
     completion = pattern.completion
     if completion is None:
         return None
-    bar = max(form, completion.visible_bar)
+    bar = completion.visible_bar
     if completion.clean is None:
         return _Decision(bar, "atr_unavailable_clean_break")
     if not completion.clean:
@@ -178,8 +177,8 @@ def _formed_plan(
     e = completion.bar + _ZONE_LIFE if completion is not None else 0
     life = incomplete_end or _Decision(max(form, e), "expired_before_arm")
     decisions = _prearm_decisions(pattern, form, arm, life)
-    if hypothesis == "H-045@R12" and (reject := _primary_rejection(pattern, form)):
-        decisions.append(reject)
+    if hypothesis == "H-045@R12" and (reject := _primary_rejection(pattern)):
+        decisions.append(replace(reject, bar=max(form, reject.bar)))
     decision = min(decisions, key=lambda item: item.bar)
     if arm is not None and arm < decision.bar:
         fakeout = pattern.fakeout
@@ -213,8 +212,6 @@ def _plan(
     pair = cluster.pair
     end = _incomplete_end(pattern, pair.c2_bar)
     if end is not None and end.bar <= form:
-        # Report the veto of this specific zone when its strength is visible.
-        # The earlier structural observation stays on the underlying pattern.
         return _Plan(None, _Decision(form, end.reason))
     zone = ZoneCandidate(
         bottom=pair.bottom,
@@ -227,6 +224,70 @@ def _plan(
     return _formed_plan(detection, pattern, zone, hypothesis, end)
 
 
+def _earlier_rejection(
+    pattern: QuasimodoPattern, hypothesis: Hypothesis, before: int
+) -> _Decision | None:
+    # Eligibility can be settled before a cluster or its strength is visible.
+    # Zone scheduling still applies already-known gates on the formation close.
+    structure = pattern.structure_break_bar
+    primary = _primary_rejection(pattern) if hypothesis == "H-045@R12" else None
+    if structure is not None:
+        bar = max(pattern.card_id, structure)
+        if bar < before and (primary is None or bar <= primary.bar):
+            return _Decision(bar, "structure_broken")
+    if primary is not None and primary.bar < before:
+        return primary
+    return None
+
+
+def _post_completion_swings(
+    detection: QuasimodoDetection, pattern: QuasimodoPattern, last: int
+) -> tuple[tuple[Direction, Pivot], ...]:
+    completion = pattern.completion
+    if completion is None or last <= completion.bar:
+        return ()
+    pivots = detection.pivots
+    first = bisect_right(pivots, completion.bar, key=lambda item: item[1].confirm_index)
+    stop = bisect_right(pivots, last, lo=first, key=lambda item: item[1].confirm_index)
+    return pivots[first:stop]
+
+
+def _record_fakeouts(
+    detection: QuasimodoDetection,
+    pattern: QuasimodoPattern,
+    swings: tuple[tuple[Direction, Pivot], ...],
+) -> tuple[QuasimodoFakeout, ...]:
+    completion = pattern.completion
+    if completion is None:
+        return ()
+    sign = 1 if pattern.side == "short" else -1
+    sell_level = sign * pattern.flip_level
+    fakeouts = []
+    for side, pivot in swings:
+        p = pivot.extreme_index
+        if side != pattern.side or p <= completion.bar:
+            continue
+        evidence = _fakeout_at_pivot(
+            pivot,
+            sign * detection.candles.close[p],
+            sell_level,
+            sign,
+            detection.atr_values,
+        )
+        if evidence is not None:
+            fakeouts.append(evidence)
+    return tuple(fakeouts)
+
+
+def _last_history_bar(
+    terminal: OrderEvent | None, decision_bar: int | None, final_bar: int
+) -> int:
+    if terminal is not None:
+        assert terminal.kind in _TERMINAL_EVENTS
+        return terminal.bar - 1 if terminal.kind in _TOUCH_EVENTS else terminal.bar
+    return final_bar if decision_bar is None else decision_bar
+
+
 @dataclass
 class _Setup:
     pattern: QuasimodoPattern
@@ -237,7 +298,10 @@ class _Setup:
     end_reason: str | None = None
 
     def record(
-        self, hypothesis: Hypothesis, events: tuple[OrderEvent, ...]
+        self,
+        detection: QuasimodoDetection,
+        hypothesis: Hypothesis,
+        events: tuple[OrderEvent, ...],
     ) -> QuasimodoRecord:
         plan = self.plan
         decision = plan.decision
@@ -252,13 +316,19 @@ class _Setup:
         placed = bool(events and events[0].kind == "placed")
         if intent is not None and not placed:
             reason = "both_sides"
-        fakeout = self.pattern.fakeout
-        witnessed = (
-            (fakeout.pivot,)
-            if hypothesis == "H-045@R12"
-            and arm is not None
-            and fakeout is not None
-            and fakeout.atr_available
+        n = len(detection.candles.ts)
+        rejection = _earlier_rejection(
+            self.pattern, hypothesis, n if decided_at is None else decided_at
+        )
+        if rejection is not None:
+            assert intent is None
+            reason, decided_at, arm = rejection.reason, rejection.bar, None
+        last = _last_history_bar(events[1] if placed else None, decided_at, n - 1)
+        swings = _post_completion_swings(detection, self.pattern, last)
+        fakeouts = _record_fakeouts(detection, self.pattern, swings)
+        at_arm = (
+            tuple(fakeout for fakeout in fakeouts if fakeout.pivot.confirm_index <= arm)
+            if arm is not None
             else ()
         )
         return QuasimodoRecord(
@@ -271,7 +341,9 @@ class _Setup:
             self.end_bar,
             self.end_reason,
             arm,
-            witnessed,
+            at_arm,
+            fakeouts,
+            swings,
             intent,
             events,
         )
@@ -371,7 +443,9 @@ class _QuasimodoPolicy:
             if event.kind in _TERMINAL_EVENTS and event.reason != "end_of_data":
                 self._end(setup, event.bar, event.reason or event.kind)
         return tuple(
-            setup.record(self.hypothesis, tuple(linked[setup.pattern.card_id]))
+            setup.record(
+                self.detection, self.hypothesis, tuple(linked[setup.pattern.card_id])
+            )
             for setup in self.setups
         )
 

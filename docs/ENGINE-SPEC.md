@@ -777,12 +777,30 @@ reference population and `"H-045@R12"` for variant C. The base is a reference
 outside the hypothesis family. Other names raise `ValueError`. The default
 config uses the XAU card preset below with flat spread and slippage. Pass
 the configured costs, including session rollover for the registered XAU H1
-run, through `card_sim_config`. The run returns one record per triple with
-the hypothesis, formation and end rows, eligibility or suppression reason,
-fakeout evidence at arm, exact submitted levels and linked simulator events.
+run, through `card_sim_config`. The run raises `ValueError` unless the
+config starts at bar zero, uses two price decimal places (`digits == 2`)
+and processes through the last bar even on ruin. It returns one record per
+triple with the hypothesis, formation and end rows, eligibility or suppression reason,
+fakeout and swing history, exact submitted levels and linked simulator events.
 The first pivot's extreme row is retained as the zone origin and earliest
 defining row. Use the HH confirmation row as the stable card ID.
 
+- A waiting reason has no decision row and requires that no terminal veto
+  is visible at the data horizon. A structure break before arming that
+  precedes a decisive cluster or completion verdict is recorded on the
+  violating close, or on the head confirmation if replayed. A decisive C
+  break or FTR veto is visible on the completion close. These decisions
+  preserve the raw completion and cluster observations.
+- In both runs, `fakeouts_at_arm` contains the fakeouts confirmed through
+  the arm row inclusive. `fakeouts_before_touch` contains those fakeouts
+  and later confirmations strictly before the first executable touch. For
+  an untouched order, include confirmations through its terminal row. For
+  a setup without a placed order, include confirmations through its
+  decision row, or through the data horizon while still waiting. Store
+  extreme and confirmation rows in confirmation order and keep candidates
+  with unavailable ATR as unknown. `post_completion_swings` retains both
+  kinds of H-001 swings confirmed strictly after b through the same cutoff.
+  The first fakeout still determines C arming.
 - Apply [D-131 overlap](#r12-live-zone-overlap-d-131) independently to the
   physical zone of each width-valid strong cluster. Form at max(k, f).
   An incomplete QM can end on the first high strictly above HH after j

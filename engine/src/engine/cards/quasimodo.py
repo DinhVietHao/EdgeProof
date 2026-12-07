@@ -31,6 +31,7 @@ _WIDTH_ATR = 0.5
 _FTR_UPPER_SHARE = 0.5
 _FAKEOUT_ATR = 0.1
 _ZONE_LIFE = 50
+_XAU_DIGITS = 2
 
 
 @dataclass(frozen=True, slots=True)
@@ -133,6 +134,8 @@ class QuasimodoRecord:
     The intent holds exact bid-derived levels submitted to the simulator.
     Observations retain their own visibility closes. A decision with no
     decision_bar is still awaiting evidence at the data horizon.
+    Fakeouts and swings are in confirmation order, with touch-row
+    confirmations excluded. A fakeout with unavailable ATR is unknown.
     """
 
     pattern: QuasimodoPattern
@@ -144,7 +147,9 @@ class QuasimodoRecord:
     end_bar: int | None
     end_reason: str | None
     arm_bar: int | None
-    fakeouts_at_arm: tuple[Pivot, ...]
+    fakeouts_at_arm: tuple[QuasimodoFakeout, ...]
+    fakeouts_before_touch: tuple[QuasimodoFakeout, ...]
+    post_completion_swings: tuple[tuple[Direction, Pivot], ...]
     intent: CardIntent | None
     events: tuple[OrderEvent, ...]
 
@@ -203,6 +208,25 @@ def _overlaps_band(pair: EngulfingCluster, shoulder: float, value: float) -> boo
     return (
         bottom <= shoulder + _BAND_ATR * value and shoulder - _BAND_ATR * value <= top
     )
+
+
+def _fakeout_at_pivot(
+    pivot: Pivot,
+    sell_close: float,
+    sell_level: float,
+    sign: int,
+    atr_values: FloatArray,
+) -> QuasimodoFakeout | None:
+    if sell_close >= sell_level:
+        return None
+    value = available_atr(atr_values, pivot.extreme_index)
+    if value is None:
+        return QuasimodoFakeout(pivot, False)
+    high = sign * pivot.price
+    band = _FAKEOUT_ATR * value
+    if sell_level - band <= high <= sell_level + band:
+        return QuasimodoFakeout(pivot, True)
+    return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -294,14 +318,13 @@ class _SideObservations:
         for index in range(first, stop):
             pivot = self.pivots[index]
             p = pivot.extreme_index
-            if p <= completion.bar or self.bars.prices.close[p] >= level:
+            if p <= completion.bar:
                 continue
-            value = available_atr(self.bars.atr_values, p)
-            if value is None:
-                return QuasimodoFakeout(pivot, False)
-            high = self.sign * pivot.price
-            if level - _FAKEOUT_ATR * value <= high <= level + _FAKEOUT_ATR * value:
-                return QuasimodoFakeout(pivot, True)
+            evidence = _fakeout_at_pivot(
+                pivot, self.bars.prices.close[p], level, self.sign, self.bars.atr_values
+            )
+            if evidence is not None:
+                return evidence
         return None
 
     def pattern(self, shoulder: Pivot, trough: Pivot, head: Pivot) -> QuasimodoPattern:
@@ -397,7 +420,7 @@ def run_quasimodo(
     With no config use the XAU grid, spread 0.30, slippage 0.15, fixed
     10,000 sizing balance and 1% risk. Pass a card config to supply run costs.
     Raise ValueError for a mismatched source, an unsupported hypothesis or
-    configuration that omits rows or the price grid.
+    configuration that omits rows or uses a grid other than two digits.
     """
     from engine.cards._quasimodo_policy import _run_quasimodo
 
@@ -407,6 +430,10 @@ def run_quasimodo(
         raise ValueError("Quasimodo detection belongs to a different Candles instance")
     if config is None:
         config = card_sim_config(CostModel(0.30, 0.15, 0, 0, 0, None))
-    if config.start_bar != 0 or config.stop_on_ruin or config.digits is None:
-        raise ValueError("Quasimodo requires all observed rows and a price grid")
+    if config.start_bar != 0 or config.stop_on_ruin:
+        raise ValueError("Quasimodo requires all observed rows")
+    if config.digits != _XAU_DIGITS:
+        raise ValueError(
+            f"Quasimodo requires the two-digit XAU grid, got {config.digits!r}"
+        )
     return _run_quasimodo(detection, cast(Hypothesis, hypothesis), config)
