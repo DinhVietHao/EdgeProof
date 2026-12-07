@@ -14,9 +14,11 @@ from engine.cards.damir_box import (
     DamirBoxDetection,
     DamirBoxProfile,
     detect_damir_boxes,
+    prepare_damir_inputs,
 )
 from engine.data import Candles
 from engine.indicators import FloatArray, atr
+from engine.sim import Direction
 
 from ._fixtures import Bar, candles
 
@@ -105,6 +107,35 @@ def test_real_h001_and_wilder_atr_mirror_prices_and_end_side(
     )
     assert box.end_bar == mirror.end_bar == (23 if profile == "first_break" else 24)
     assert (box.end_side, mirror.end_side) == ("up", "down")
+
+
+@pytest.mark.parametrize("profile", _PROFILES)
+@pytest.mark.parametrize("side", ("long", "short"))
+def test_prepared_inputs_match_direct_detection(
+    profile: DamirBoxProfile, side: Direction
+) -> None:
+    source = candles(_REAL_ROWS, side)
+    prepared = prepare_damir_inputs(source)
+    assert detect_damir_boxes(
+        source, profile=profile, prepared=prepared
+    ) == detect_damir_boxes(source, profile=profile)
+    for values in (
+        prepared.atr_values,
+        prepared.swings.state,
+        prepared.swings.outside_unchanged,
+    ):
+        with pytest.raises(ValueError, match="WRITEABLE"):
+            values.setflags(write=True)
+
+
+def test_prepared_inputs_require_the_same_candles_instance() -> None:
+    source = candles(_REAL_ROWS)
+    with pytest.raises(ValueError, match="different Candles instance"):
+        detect_damir_boxes(
+            candles(_REAL_ROWS),
+            profile="first_break",
+            prepared=prepare_damir_inputs(source),
+        )
 
 
 def test_h001_pivot_ties_keep_first_extreme_and_turn_contributes_to_both_legs() -> None:

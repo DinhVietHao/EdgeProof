@@ -4,6 +4,8 @@ from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from typing import Literal
 
+import numpy as np
+
 from engine.cards._swing import Pivot, SwingSeries, swing_series
 from engine.cards.inputs import available_atr, validate_raw_candles
 from engine.cards.live_zones import ZoneCandidate, is_zone_blocked
@@ -84,6 +86,42 @@ class DamirBoxDetection:
     candidates: tuple[DamirBoxCandidate, ...]
     pivot_high_count: int
     pivot_low_count: int
+
+
+@dataclass(frozen=True, slots=True, repr=False, eq=False)
+class PreparedDamirInputs:
+    """Immutable raw candles, Wilder ATR in bid units, and H-001 swings."""
+
+    candles: Candles
+    atr_values: FloatArray
+    swings: SwingSeries
+
+    def __init__(self, candles: Candles) -> None:
+        """Validate bid OHLC and time, then snapshot one ATR and swing series."""
+        validate_raw_candles(candles)
+        values = atr(candles.high, candles.low, candles.close)
+        swings = swing_series(candles.high, candles.low, candles.close)
+        object.__setattr__(self, "candles", candles)
+        object.__setattr__(
+            self, "atr_values", np.frombuffer(values.tobytes(), dtype=values.dtype)
+        )
+        object.__setattr__(
+            self,
+            "swings",
+            replace(
+                swings,
+                state=np.frombuffer(swings.state.tobytes(), dtype=swings.state.dtype),
+                outside_unchanged=np.frombuffer(
+                    swings.outside_unchanged.tobytes(),
+                    dtype=swings.outside_unchanged.dtype,
+                ),
+            ),
+        )
+
+
+def prepare_damir_inputs(candles: Candles) -> PreparedDamirInputs:
+    """Prepare reusable Damir inputs, raising ValueError for invalid OHLC or time."""
+    return PreparedDamirInputs(candles)
 
 
 def _quartets(swings: SwingSeries) -> Iterator[_Quartet]:
@@ -199,19 +237,25 @@ def _admit(
 
 
 def detect_damir_boxes(
-    candles: Candles, *, profile: DamirBoxProfile
+    candles: Candles,
+    *,
+    profile: DamirBoxProfile,
+    prepared: PreparedDamirInputs | None = None,
 ) -> DamirBoxDetection:
     """Recognize one liveness population on chronological raw bid OHLC rows.
 
     Prices and Wilder ATR(14) use bid price units. Return boxes in formation
     order and all candidates in confirmation order, using zero-based rows.
-    Raise ValueError for an invalid profile, OHLC or timestamp sequence.
+    Raise ValueError for an invalid profile, OHLC, timestamp sequence or
+    prepared inputs from a different Candles instance.
     """
     if profile not in ("first_break", "two_close"):
         raise ValueError(f"invalid Damir box profile {profile!r}")
-    validate_raw_candles(candles)
-    atr_values = atr(candles.high, candles.low, candles.close)
-    swings = swing_series(candles.high, candles.low, candles.close)
+    if prepared is None:
+        prepared = prepare_damir_inputs(candles)
+    if prepared.candles is not candles:
+        raise ValueError("prepared Damir inputs belong to a different Candles instance")
+    atr_values, swings = prepared.atr_values, prepared.swings
 
     candidates = []
     possible_boxes = []
