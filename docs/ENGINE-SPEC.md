@@ -83,7 +83,8 @@ Parity tolerance: PF and mean PF ±0.01, trades exact, worst maxDD ±0.05 percen
   (D-117, D-123). It is unavailable (`None`) if the range is empty,
   extends outside the observed rows, contains an unknown spike status or has
   no non-spike rows. A required unavailable mean yields no setup or no vote,
-  according to the card rule.
+  according to the card rule. `PreparedVolumeSeries` stores validated tick
+  counts and spike statuses once for repeated mean queries.
 - Use production Wilder ATR(14) at the stated bar, first available at
   zero-based row 14. An out-of-range or non-finite ATR is unavailable. Where
   the rule needs positive ATR, zero and negative values are also unavailable.
