@@ -1,7 +1,9 @@
 """Exercise Quasimodo formation and next-row CardIntent execution together."""
 
 from dataclasses import replace
+from fractions import Fraction
 from math import nan
+from typing import cast
 
 import numpy as np
 import pytest
@@ -224,6 +226,33 @@ def test_run_rejects_non_cost_overrides_naming_the_field(
     detection = qm.detect_quasimodo(source)
     with pytest.raises(ValueError, match=rf"\b{field}="):
         qm.run_quasimodo(source, detection, hypothesis=hypothesis, config=config)
+
+
+@pytest.mark.parametrize("hypothesis", ["base", "H-045@R12"])
+def test_run_rejects_equal_fraction_lot_step(hypothesis: str) -> None:
+    source = bid_candles([], "short")
+    detection = qm.detect_quasimodo(source)
+    step = PRESET.lots.lot_step
+    assert step is not None
+    fraction = Fraction.from_float(step)
+    config = replace(PRESET, lots=replace(PRESET.lots, lot_step=cast(float, fraction)))
+    assert config.lots == PRESET.lots
+    with pytest.raises(ValueError, match=rf"^Quasimodo {hypothesis} requires lots="):
+        qm.run_quasimodo(source, detection, hypothesis=hypothesis, config=config)
+
+
+@pytest.mark.parametrize("hypothesis", ["base", "H-045@R12"])
+def test_run_rejects_first_mismatch_in_declaration_order(hypothesis: str) -> None:
+    source = bid_candles([], "short")
+    detection = qm.detect_quasimodo(source)
+    for field, config in (
+        ("start_balance", replace(PRESET, digits=3, start_balance=20_000)),
+        ("contract_size", replace(PRESET, gap_fill="at_level", contract_size=10)),
+    ):
+        with pytest.raises(
+            ValueError, match=rf"^Quasimodo {hypothesis} requires {field}="
+        ):
+            qm.run_quasimodo(source, detection, hypothesis=hypothesis, config=config)
 
 
 @pytest.mark.parametrize("hypothesis", ["base", "H-045@R12"])

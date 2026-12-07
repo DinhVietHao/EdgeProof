@@ -854,8 +854,9 @@ non-cost field, including `gap_fill="at_open"`, `max_hold_bars=None`,
 `start_bar=0`, `stop_on_ruin=False` and `digits=2`. The default charges
 spread and slippage. Use `card_sim_config` to supply spread, slippage,
 commission, swap and rollover, including full H1 costs built with ET session
-dates from `build_h4` and ×2 cost stress. A differing non-cost field raises
-`ValueError` naming the field.
+dates from `build_h4` and ×2 cost stress. Both type and value must match the
+preset, including within nested dataclasses. A mismatch raises `ValueError`
+naming the first mismatched top-level field in `SimConfig` declaration order.
 
 ### R12 live zone overlap (D-131)
 
