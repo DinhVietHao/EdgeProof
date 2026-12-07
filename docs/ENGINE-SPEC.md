@@ -558,7 +558,7 @@ and indicators).
   or the query is `NaT`. Unsupported dtypes raise `TypeError`, and queries
   outside the `int64` minute range raise `ValueError` (D-115).
 
-## §11 Card signals (batch 1)
+## §11 Card signals
 
 D-086 and the R11c research package define the candle-only primaries
 H-041@R11, H-042@R11, H-043@R11, H-044A@R11 and H-044B@R11.
@@ -594,6 +594,55 @@ H-041@R11, H-042@R11, H-043@R11, H-044A@R11 and H-044B@R11.
   DOWN for a short. An undefined state suppresses the signal. If a card
   qualifies in both directions on the same bar, emit both (long before short)
   and count one conflict for that card; candle-only detection does not resolve it.
+
+### H-045 Quasimodo recognition (D-133)
+
+Use chronological raw bid OHLC with finite prices, a low at or below both
+open and close, a high at or above both, and strictly increasing, non-NaT
+timestamps. Invalid data raises `ValueError` with the zero-based row. Ignore
+volume and count observed rows across gaps. For a buy, apply the rules below
+to `(-open, -low, -high, -close)`, swap high and low pivot kinds, and reflect
+the prices back. Detection and order-level arithmetic use exact comparisons
+on binary64 values. Let A(i) be finite positive Wilder ATR(14) at row i
+([§5 R12 card inputs](#r12-card-inputs)).
+
+- Merge confirmed H-001 highs and lows by confirming close. Three consecutive
+  events H, L, HH identify a sell Quasimodo when HH > H. Let h, l and j be
+  their extreme rows and k the HH confirmation. Opposite events can share
+  an extreme row. Repeated kinds or two confirmations at one close are
+  invalid. QML = H and F = L. Completion b is the first row after j with
+  low < L. Replay j+1 through k at the close of k, retaining an earlier b
+  and making completion visible at max(k, b).
+- For an adjacent engulfing pair c1, c2, require c1 > j and c2 <= b when
+  b exists. A bearish Marubozu has close < open, body >= 0.7 × range and
+  range >= A(i). Body is the absolute difference between open and close.
+  The c2 bar must be a bearish Marubozu at A(c2) and close below low(c1).
+  The zone top is max(high(c1), high(c2)). The bottom is low(c1) unless
+  c1's lower wick is strictly longer than its body, in which case use
+  min(open(c1), close(c1)). A wick extends from the adjacent body edge
+  to the bar extreme.
+- Select the first such pair whose closed zone intersects the closed band
+  H ± 0.25 × A(c2). It is visible at max(k, c2). Test its width against
+  0.5 × A(c2), inclusive. Its follow-through is strong if row f = c2+1 is a
+  bearish Marubozu at A(f) and weak if it fails. Strength is visible at
+  max(k, f). A missing f or unavailable required A(f) leaves strength
+  unknown. A wide or weak pair fixes selection and suppresses the setup.
+  An earlier potentially decisive pair with unavailable A(c2) suppresses
+  the setup as well. Type is 1 or 2 when high(c2) > high(c1), for bullish
+  or bearish c1 respectively. The types are 3A or 3B when high(c1) >
+  high(c2), in the same colour order. Leave equal highs or a doji c1
+  unclassified.
+- H-045@R12 (variant C) requires a clean break, an FTR witness and a
+  fakeout. The clean break opens above L and closes below L on b and
+  is a bearish Marubozu at A(b). An FTR witness is a positive-range row
+  i strictly between j and b with high >= H − 0.25 × A(i) and an upper
+  wick at least half its range. Use the first passing witness. A fakeout is
+  a confirmed pivot high whose extreme row p is strictly after b, whose
+  high is inside the closed F ± 0.1 × A(p) band and whose close is below F.
+  Read it on its confirming close. The first fakeout decides arming.
+  If an earlier potentially decisive fakeout needs unavailable ATR,
+  suppress the setup. If required ATR is unavailable and there is no
+  independent passing witness for the predicate, record the reason.
 
 ### H-041 failed congestion breakout
 
@@ -712,6 +761,51 @@ merge in §11 Card signals.
   are nonnegative integers, with `origin_bar <= form_bar` and
   `end_bar >= form_bar` whenever supplied. A zone with `end_bar == form_bar`
   never blocks. Invalid candidates or duplicate setup IDs raise `ValueError`.
+
+### H-045 Quasimodo base and primary (D-133)
+
+`engine.cards.engulfing.detect_engulfing_pair` returns the adjacent pair's
+exact bounds and type for a side, given the raw bid candles, c2 row and ATR.
+`engine.cards.quasimodo.detect_quasimodo(candles)` returns immutable
+recognition facts for both sides with their visibility closes. The
+detector keeps every qualifying triple, including QMs without a cluster
+and weak clusters. Empty input produces empty results.
+
+`run_quasimodo(candles, detection, *, hypothesis, config)` takes the same
+Candles instance and runs one independent lifecycle. Accept `"base"` for the
+reference population and `"H-045@R12"` for variant C. The base is a reference
+outside the hypothesis family. Other names raise `ValueError`. The default
+config uses the XAU card preset below with flat spread and slippage. Pass
+the configured costs, including session rollover for the registered XAU H1
+run, through `card_sim_config`. The run returns one record per triple with
+the hypothesis, formation and end rows, eligibility or suppression reason,
+fakeout evidence at arm, exact submitted levels and linked simulator events.
+The first pivot's extreme row is retained as the zone origin and earliest
+defining row. Use the HH confirmation row as the stable card ID.
+
+- Apply [D-131 overlap](#r12-live-zone-overlap-d-131) independently to the
+  physical zone of each width-valid strong cluster. Form at max(k, f).
+  An incomplete QM can end on the first high strictly above HH after j
+  or at c2+50. Completion while live changes the end of life to e = b+50.
+  The incomplete timeout wins when it and completion are visible together.
+  Incomplete zones that have ended cannot form later. A completed zone
+  ends on the first executable order touch, cancel, definitive pre-arm
+  rejection or life end. Resolve simulator touch and expiry events and
+  existing card ends before formation at the close.
+- Base arms at a = max(k, b, f). C arms on the first fakeout confirmation.
+  Read follow-through first when it coincides with arming. Before submission,
+  veto any high > HH on j < i < a, any high >= zone bottom on f < i <= a,
+  or a close > HH on a. Require a < e and a subsequent observed row.
+  Submit a limit at the zone bottom with SL = HH + 0.05 × A(a) and TP =
+  minimum low on b through a inclusive. Require exact SL > entry > TP.
+  Use 1% risk and fixed levels. Submit raw levels to `CardIntent` for
+  [simulator rounding (D-130)](#r12-card-entries-d-117-d-120).
+- Submit every eligible order in formation-key order for life e − a, from
+  a+1 through e inclusive. A resting order with a close > HH is cancelled
+  from the next row. A touch on the cancel row takes precedence. Use actual
+  simulator outcomes for touch and expiry and let the simulator arbitrate
+  orders. T1 suppression ends those zones on that close without a second
+  formation pass.
 
 ### Execution costs and preset (D-089)
 
