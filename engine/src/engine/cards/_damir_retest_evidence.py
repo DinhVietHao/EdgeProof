@@ -6,7 +6,7 @@ from typing import Literal
 
 from engine.cards._swing import Pivot
 from engine.cards.damir_box import DamirBox, DamirBoxEndSide
-from engine.sim import CardIntent, Direction, OrderEvent
+from engine.sim import CardIntent, Direction, OpenPosition, OrderEvent, TradeRecord
 
 type RetestReason = Literal[
     "live_box",
@@ -78,12 +78,14 @@ class DamirEdgeTouch:
 
 @dataclass(frozen=True, slots=True)
 class DamirControlAnchor:
-    """Source H1 rows for a later control, with raw range and ATR in price units."""
+    """H1 source rows, raw range, ATR and running break extreme in bid units."""
 
     bar: int
     next_bar: int | None
     atr: float | None
     raw_range: float
+    break_extreme: float
+    break_extreme_bar: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -115,7 +117,7 @@ class DamirRetestOrder:
     placement: OrderEvent | None
     outcome: OrderEvent
     logical_end_bar: int | None
-    order_gap_span: bool | None
+    order_gap_span: bool
     fill_date: date | None
     exit: OrderEvent | None
     trade_gap_span: bool | None
@@ -154,3 +156,12 @@ class DamirRetestRecord:
     def size(self) -> float:
         """Return the duration-weighted width in formation ATR units."""
         return self.duration * (self.width / self.box.atr_at_form)
+
+
+@dataclass(frozen=True, slots=True)
+class DamirRetestGapExcluded:
+    """Run evidence filtered by each record's own outage flag."""
+
+    setups: tuple[DamirRetestRecord, ...]
+    orders: tuple[DamirRetestOrder, ...]
+    trades: tuple[TradeRecord[CardIntent] | OpenPosition[CardIntent], ...]

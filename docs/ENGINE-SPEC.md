@@ -1099,9 +1099,16 @@ permits overrides of cost fields only.
   k+1 through w, including before arming and after any terminal. Retain
   the ratio when defined, its band (below 0.5, 0.5 to below 0.8, or 0.8
   and above), its visibility before the touch and whether 200 rows from
-  the touch fit. Keep H1 control anchors and source rows over the same
-  window. Tag fills by ET session date and flag setup, order and trade
-  spans crossing more than 72 elapsed hours between consecutive H1 opens.
+  the touch fit.
+- Each H1 control anchor u retains its source rows, ATR(u), raw range and
+  the unpadded raw bid extreme from k through u inclusive (lowest low for
+  a down break, highest high for an up break), with the earliest row on ties.
+- Flag setup, order and trade records, including skipped and discarded
+  records, when their span from the earliest defining row through the
+  terminal row or observed horizon crosses more than 72 elapsed hours
+  between consecutive H1 opens, and provide a report-only per-run view
+  filtered by each record's own flag.
+- Tag fills by ET session date.
 
 ### Execution costs and preset (D-089)
 

@@ -19,6 +19,7 @@ from engine.cards._damir_retest_evidence import (
     DamirControlAnchor,
     DamirEdgeTouch,
     DamirLegIn,
+    DamirRetestGapExcluded,
     DamirRetestOrder,
     DamirRetestRecord,
     DamirRetestWindow,
@@ -40,9 +41,11 @@ from engine.data import Candles
 from engine.sim import (
     CancelOrder,
     CardIntent,
+    OpenPosition,
     OrderEvent,
     SimConfig,
     SimResult,
+    TradeRecord,
     run_policy,
 )
 from engine.sim._price_grid import round_order_level
@@ -73,6 +76,21 @@ class DamirRetestRun:
     detection: DamirBoxDetection
     records: tuple[DamirRetestRecord, ...]
     sim: SimResult[CardIntent]
+
+    @property
+    def gap_excluded(self) -> DamirRetestGapExcluded:
+        """Return gap-free setups, orders and trades, including open positions."""
+        orders = tuple(r.order for r in self.records if r.order is not None)
+        trade_ids = {o.setup_id for o in orders if o.trade_gap_span is False}
+        trades: tuple[TradeRecord[CardIntent] | OpenPosition[CardIntent], ...] = (
+            *self.sim.trades,
+            *self.sim.open_at_end,
+        )
+        return DamirRetestGapExcluded(
+            tuple(r for r in self.records if not r.gap_span),
+            tuple(o for o in orders if not o.order_gap_span),
+            tuple(trade for trade in trades if trade.setup_id in trade_ids),
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -245,6 +263,34 @@ def _touches(
     return tuple(touches)
 
 
+def _control_anchors(
+    prepared: PreparedDamirInputs, first: DamirBreak, rows: range
+) -> tuple[DamirControlAnchor, ...]:
+    candles = prepared.candles
+    last = len(candles.ts) - 1
+    down = first.side == "down"
+    prices = candles.low if down else candles.high
+    extreme_bar = first.bar
+    extreme = float(prices[extreme_bar])
+    anchors = []
+    for row in rows:
+        price = float(prices[row])
+        # A strict improvement keeps the earliest source row on a tie.
+        if (down and price < extreme) or (not down and price > extreme):
+            extreme, extreme_bar = price, row
+        anchors.append(
+            DamirControlAnchor(
+                row,
+                row + 1 if row < last else None,
+                available_atr(prepared.atr_values, row),
+                float(candles.high[row] - candles.low[row]),
+                extreme,
+                extreme_bar,
+            )
+        )
+    return tuple(anchors)
+
+
 def _window(
     prepared: PreparedDamirInputs,
     box: DamirBox,
@@ -297,15 +343,7 @@ def _window(
         float(candles.high[span].max()) if rows else None,
         float(candles.low[span].min()) if rows else None,
         (),
-        tuple(
-            DamirControlAnchor(
-                row,
-                row + 1 if row < last else None,
-                available_atr(prepared.atr_values, row),
-                float(candles.high[row] - candles.low[row]),
-            )
-            for row in rows
-        ),
+        _control_anchors(prepared, first, rows),
     )
     return replace(window, touches=_touches(candles, first, window, config))
 
@@ -503,12 +541,13 @@ def _join_orders(
                 start, exit_.bar if exit_ else len(time.dates) - 1
             )
         logical_end = None if outcome.reason == "end_of_data" else outcome.bar
+        gap = time.spans_gap(start, outcome.bar)
         order = DamirRetestOrder(
             setup_id,
             placement,
             outcome,
             logical_end,
-            time.spans_gap(start, outcome.bar) if placement else None,
+            gap,
             fill_date,
             exit_,
             trade_gap,
@@ -517,7 +556,7 @@ def _join_orders(
             record,
             order=order,
             gap_end_bar=outcome.bar,
-            gap_span=time.spans_gap(start, outcome.bar),
+            gap_span=gap,
         )
     return tuple(updated)
 

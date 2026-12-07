@@ -71,6 +71,8 @@ class _CaseInputs:
     leg_atr: float = 1
     a_index: int = _A
     continuation: bool = False
+    form_atr: float = 1
+    gap_bar: int | None = None
 
 
 def _case(
@@ -81,6 +83,10 @@ def _case(
     reflected = inputs.reflected
     side: Direction = "short" if reflected else "long"
     source = candles(rows, side)
+    if inputs.gap_bar is not None:
+        timestamps = source.ts.copy()
+        timestamps[inputs.gap_bar :] += np.timedelta64(7, "D")
+        source = replace(source, ts=timestamps)
     first_pivots = (
         Pivot(12, inputs.a_index, 15),
         Pivot(10, 15, 16),
@@ -101,12 +107,13 @@ def _case(
         )
     candidate = DamirBoxCandidate(7, orientation, (a, b, c, d), "admitted")
     box = (
-        DamirBox(candidate, 1, 88, 90, _BREAK, "up")
+        DamirBox(candidate, inputs.form_atr, 88, 90, _BREAK, "up")
         if reflected
-        else DamirBox(candidate, 1, 10, 12, _BREAK, "down")
+        else DamirBox(candidate, inputs.form_atr, 10, 12, _BREAK, "down")
     )
     atr_values = np.ones(len(rows))
     atr_values[inputs.a_index] = inputs.leg_atr
+    atr_values[box.form_bar] = inputs.form_atr
 
     def visible(pivots: tuple[Pivot, ...]) -> tuple[Pivot, ...]:
         return tuple(
@@ -234,6 +241,7 @@ def test_r10_r14_rally_drop_mirror_exact_order_geometry(
                     hypothesis=hypothesis,
                     reflected=reflected,
                     continuation=continuation,
+                    form_atr=2,
                 ),
             )
         )
@@ -262,6 +270,17 @@ def test_r10_depth_inclusive_next_binary64_and_all_three_rows(
     truncated = _only(_case(monkeypatch, rows[: _BREAK + 2]))
     assert truncated.window is not None and truncated.window.initiative_passed is None
     assert truncated.reason == "unresolved"
+
+
+def test_r10_up_break_depth_passes_at_equality(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rows = _rows()
+    rows[_BREAK] = (9.25, 9.5, 9, 9.25)
+    record = _only(_case(monkeypatch, rows, _CaseInputs(reflected=True)))
+    assert record.window is not None
+    assert record.window.initiative_extreme == 91
+    assert record.window.initiative_passed is True
 
 
 def test_r11_latest_same_close_s_and_first_e_with_pre_break_extreme(
@@ -370,6 +389,7 @@ def test_r13_early_touch_precedes_same_close_midpoint_and_r26_keeps_future_touch
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     rows = _rows(249)
+    rows[_BREAK] = (9.25, 10, 8, 9.25)
     rows[_BREAK + 1] = (10, 12, 8, 11.5)
     rows[_ACTIVE] = (9.9, 10, 9, 9.5)
     rows[_END] = (10, 10, 9, 9)
@@ -389,6 +409,26 @@ def test_r13_early_touch_precedes_same_close_midpoint_and_r26_keeps_future_touch
         range(_BREAK + 1, _END + 1)
     )
     assert record.window.control_anchors[-1].next_bar == _END + 1
+
+
+@pytest.mark.parametrize("reflected", (False, True))
+def test_r25_control_anchors_keep_running_raw_extreme_and_earliest_tie(
+    monkeypatch: pytest.MonkeyPatch, reflected: bool
+) -> None:
+    rows = _rows()
+    improvement = 7.123456789
+    rows[_BREAK + 2] = rows[_BREAK]
+    rows[_BREAK + 4] = (9.25, 9.5, improvement, 9.25)
+    rows[_BREAK + 6] = rows[_BREAK + 4]
+    record = _only(_case(monkeypatch, rows, _CaseInputs(reflected=reflected)))
+    assert record.window is not None
+    anchors = record.window.control_anchors
+    assert len(anchors) == _END - _BREAK
+    expected = [
+        (low if not reflected else 100 - low, _BREAK + offset)
+        for low, offset in [(8, 0)] * 3 + [(improvement, 4)] * (len(anchors) - 3)
+    ]
+    assert [(a.break_extreme, a.break_extreme_bar) for a in anchors] == expected
 
 
 @pytest.mark.parametrize("spread,expected", ((0.30, 89.99), (0.31, 90.0), (0.32, None)))
@@ -544,11 +584,51 @@ def test_r23_t1_opposing_new_arms_preserve_simulator_setup_ids(
 ) -> None:
     short = _only(_case(monkeypatch, _rows()))
     long = _only(_case(monkeypatch, _rows(), _CaseInputs(reflected=True)))
-    sim = _exercise_policy((short, long), _rows())
+    records = (short, long)
+    source = candles(_rows())
+    timestamps = source.ts.copy()
+    timestamps[_BREAK:] += np.timedelta64(7, "D")
+    source = replace(source, ts=timestamps)
+    policy = damir_retest._RetestPolicy(records)
+    sim = run_policy(source, policy, np.ones(len(source.ts)), _config())
     assert [(event.kind, event.setup_id, event.bar) for event in sim.events] == [
         ("both_sides", 0, _ARM),
         ("both_sides", 1, _ARM),
     ]
+    joined = damir_retest._join_orders(
+        records, policy, sim, damir_retest._timeline(source)
+    )
+    for record in joined:
+        assert record.order is not None and record.order.placement is None
+        assert record.order.order_gap_span is True
+        assert record.order.trade_gap_span is None
+
+
+@pytest.mark.parametrize(
+    "gap_bar,keep_order,keep_trade",
+    ((None, True, True), (_BREAK, False, False), (_ACTIVE + 1, True, False)),
+)
+@pytest.mark.parametrize("closed", (False, True))
+def test_r27_gap_excluded_view_filters_setup_order_and_trade_lifetimes(
+    monkeypatch: pytest.MonkeyPatch,
+    gap_bar: int | None,
+    keep_order: bool,
+    keep_trade: bool,
+    closed: bool,
+) -> None:
+    rows = _rows()
+    rows[_ACTIVE] = (9.5, 10, 9, 9.5)
+    if closed:
+        rows[_ACTIVE + 1] = (10, 13, 9, 10)
+    run = _case(monkeypatch, rows, _CaseInputs(gap_bar=gap_bar))
+    record = _only(run)
+    assert record.order is not None
+    trades = (*run.sim.trades, *run.sim.open_at_end)
+    assert len(trades) == 1
+    view = run.gap_excluded
+    assert view.setups == ((record,) if keep_order else ())
+    assert view.orders == ((record.order,) if keep_order else ())
+    assert view.trades == (trades if keep_trade else ())
 
 
 def test_r23_busy_is_frozen_before_same_row_exit(
