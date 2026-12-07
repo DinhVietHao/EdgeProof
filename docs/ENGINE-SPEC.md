@@ -644,6 +644,31 @@ on binary64 values. Let A(i) be finite positive Wilder ATR(14) at row i
   suppress the setup. If required ATR is unavailable and there is no
   independent passing witness for the predicate, record the reason.
 
+### H-046 mid-zone recognition (D-134)
+
+H-046@R12 recognizes H1 drop-base-drop supply and mirrored rally-base-rally
+demand. Use the H-045 raw bid OHLC and time validation and exact binary64
+comparisons. Let A(i) be finite positive Wilder ATR(14) at observed row i.
+
+- Scan every adjacent pair c1 = c2−1 and c2. Use c2's direction, with
+  bearish for sell and bullish for buy. Scan pairs that share rows. Apply
+  the [H-045 Marubozu, strict close break, bounds and type rules](#h-045-quasimodo-recognition-d-133)
+  to the adjacent pair. The width must be at most 0.5 × A(c2). A doji c1
+  is allowed. Keep every directional body and strict break as a witness
+  even when it fails a later gate.
+- Require ten observed rows ending at c1−1. For sell, the maximum high on
+  those rows minus close(c1−1) must be at least A(c1−1). For buy, require
+  close(c1−1) minus the minimum low to be at least A(c1−1). Missing history
+  or ATR suppresses the setup.
+- At f = c2+1, require a Marubozu in the same direction at A(f). Keep a
+  determinate failure as weak. Keep an absent f or unavailable required
+  ATR as unknown. Weak and unknown witnesses do not form primary zones.
+- Freeze the H-001 state after processing f. Sell requires DOWN and buy
+  requires UP. Retain opposite and undefined states separately. The leg-in
+  witnesses are linked at c2, and the follow and trend witnesses are visible
+  at f. Evaluate primary vetoes in order of leg history and size, c2 ATR
+  and range, width, follow-through, then trend.
+
 ### H-041 failed congestion breakout
 
 An inside bar closes within the previous bar's range, including both edges.
@@ -824,6 +849,41 @@ defining row. Use the HH confirmation row as the stable card ID.
   simulator outcomes for touch and expiry and let the simulator arbitrate
   orders. T1 suppression ends those zones on that close without a second
   formation pass.
+
+### H-046 mid-zone run (D-134)
+
+`engine.cards.midzone.detect_midzone(candles)` returns immutable recognition
+facts. `run_midzone(candles, detection, *, config)` requires the same Candles
+instance, two price digits, `start_bar=0` and `stop_on_ruin=False`. It uses
+the XAU card preset by default, with spread and slippage. Supply the D-089
+cost model with ET session dates for a full-cost run. Empty data produces
+empty results.
+
+- Form strong, aligned zones on f with `origin_bar=c1−10` and `setup_id=c2`
+  under [D-131](#r12-live-zone-overlap-d-131). Retire earlier zones on their
+  terminal touch, rejection or expiry before filtering new zones at that
+  close. A same-close submission veto ends the admitted zone on f. Apply
+  simulator T1 without a second formation pass. A horizon cut before expiry
+  keeps the logical end unset and retains the simulator's expiry event.
+- At f close, submit a 1% risk sell limit at the zone bottom, stop at
+  top + 0.05 × A(f), and target at the minimum low on c2 through f. Mirror
+  for buy using the top, bottom − 0.05 × A(f), and maximum high. Require a
+  subsequent row, finite levels, positive stop distance and positive reward.
+  Send exact levels for [D-130 rounding](#r12-card-entries-d-117-d-120).
+- The first eligible touch is on f+1. Sell uses bid high and buy uses ask
+  low against the rounded entry. An executable return consumes the order,
+  including busy skips, conflicts and rejections. An untouched order
+  expires after the touch opportunity on e = f+50. Gaps do not use up rows.
+- At a surviving order's close t, a strictly lower raw low for sell or a
+  strictly higher raw high for buy replaces the raw target if there is a
+  subsequent eligible row. Pass the original raw entry and stop, the new
+  target and `pending_bars=e−t` to `ReplaceOrder`. Keep the setup ID and reset
+  time priority to t. A fill on j uses the extreme through j−1 and fixes
+  the target at the fill. There is no primary close-through cancellation.
+- The result retains both leg-in and leg-out extremes, witness closes,
+  ATRs with their rows, strength and trend. Lifecycle records carry decision,
+  formation, arm and end rows, exact intents and replacement actions, and
+  linked simulator events with placement and terminal outcomes.
 
 ### Execution costs and preset (D-089)
 

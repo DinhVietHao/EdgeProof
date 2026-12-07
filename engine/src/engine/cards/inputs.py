@@ -5,6 +5,7 @@ from math import isfinite
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
+from engine.data import Candles
 from engine.indicators import FloatArray, sma
 
 _VOLUME_WINDOW = 20
@@ -13,6 +14,31 @@ _MAX_FLOAT_TICK_COUNT = 2**53
 UNKNOWN = -1
 NON_SPIKE = 0
 SPIKE = 1
+
+
+def validate_raw_candles(candles: Candles) -> None:
+    """Check raw bid OHLC prices and strictly increasing minute timestamps.
+
+    Ignore volume and accept empty input. Raise ValueError at the first
+    zero-based row with invalid OHLC or time.
+    """
+    bad_prices = ~(
+        np.isfinite(candles.open)
+        & np.isfinite(candles.high)
+        & np.isfinite(candles.low)
+        & np.isfinite(candles.close)
+        & (candles.low <= np.minimum(candles.open, candles.close))
+        & (np.maximum(candles.open, candles.close) <= candles.high)
+    )
+    bad_times = np.isnat(candles.ts)
+    bad_times[1:] |= candles.ts[1:] <= candles.ts[:-1]
+    bad = np.flatnonzero(bad_prices | bad_times)
+    if bad.size:
+        row = int(bad[0])
+        problem = (
+            "invalid OHLC" if bad_prices[row] else "invalid or non-increasing time"
+        )
+        raise ValueError(f"row {row}: {problem}")
 
 
 def _tick_count(value: object, row: int) -> int:
