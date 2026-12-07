@@ -94,6 +94,8 @@ def test_volume_inputs_reject_invalid_counts_at_their_row(
         inputs.spike_excluded_mean(volume, mask, 0, 1)
     with pytest.raises(ValueError, match=message):
         inputs.volume_ma20(volume)
+    with pytest.raises(ValueError, match=message):
+        inputs.PreparedVolumeSeries(volume)
 
 
 def test_volume_inputs_accept_float64_at_the_limit() -> None:
@@ -102,6 +104,7 @@ def test_volume_inputs_accept_float64_at_the_limit() -> None:
 
     assert mask[-1] == 0
     assert inputs.spike_excluded_mean(volume, mask, 19, 19) == 2**53
+    assert inputs.PreparedVolumeSeries(volume).spike_excluded_mean(19, 19) == 2**53
     assert inputs.volume_ma20(volume)[-1] == 2**53
 
 
@@ -122,15 +125,17 @@ def test_spike_excluded_mean_reports_unavailable_ranges(
 ) -> None:
     volume = np.array(_VOLUME)
 
-    assert inputs.spike_excluded_mean(
-        volume, inputs.spike_mask(volume), first, last
-    ) == (expected)
+    mask = inputs.spike_mask(volume)
+    series = inputs.PreparedVolumeSeries(volume)
+    assert inputs.spike_excluded_mean(volume, mask, first, last) == expected
+    assert series.spike_excluded_mean(first, last) == expected
 
 
 def test_spike_excluded_mean_can_return_a_valid_zero() -> None:
     volume = np.zeros(20, dtype=np.float64)
 
     assert inputs.spike_excluded_mean(volume, inputs.spike_mask(volume), 19, 19) == 0.0
+    assert inputs.PreparedVolumeSeries(volume).spike_excluded_mean(19, 19) == 0.0
 
 
 @pytest.mark.parametrize(
@@ -146,6 +151,23 @@ def test_spike_excluded_mean_rounds_the_exact_sum(dtype: DTypeLike) -> None:
         inputs.spike_excluded_mean(volume, inputs.spike_mask(volume), 19, 21)
         == 3_002_399_751_580_331.5
     )
+    assert (
+        inputs.PreparedVolumeSeries(volume).spike_excluded_mean(19, 21)
+        == 3_002_399_751_580_331.5
+    )
+
+
+def _fraction_spike_excluded_mean(
+    volume: list[int], first: int, last: int
+) -> float | None:
+    if not 19 <= first <= last < len(volume):
+        return None
+    retained = [
+        volume[row]
+        for row in range(first, last + 1)
+        if volume[row] <= 3 * Fraction(sum(volume[row - 19 : row + 1]), 20)
+    ]
+    return float(Fraction(sum(retained), len(retained))) if retained else None
 
 
 def test_spike_excluded_mean_matches_fraction_on_seeded_series() -> None:
@@ -157,17 +179,88 @@ def test_spike_excluded_mean_matches_fraction_on_seeded_series() -> None:
         volume = [rng.getrandbits(rng.randint(0, bit_width)) for _ in range(size)]
         first = rng.randrange(19, len(volume))
         last = rng.randrange(first, len(volume))
-        retained = [
-            volume[row]
-            for row in range(first, last + 1)
-            if volume[row] <= 3 * Fraction(sum(volume[row - 19 : row + 1]), 20)
-        ]
-        expected = float(Fraction(sum(retained), len(retained))) if retained else None
+        expected = _fraction_spike_excluded_mean(volume, first, last)
 
         assert (
             inputs.spike_excluded_mean(volume, inputs.spike_mask(volume), first, last)
             == expected
         )
+
+
+def test_prepared_volume_series_reuses_counts_across_seeded_fraction_queries() -> None:
+    rng = Random(75)
+    for size in range(1, 81):
+        volume = [rng.getrandbits(rng.randint(0, 80)) for _ in range(size)]
+        series = inputs.PreparedVolumeSeries(volume)
+        mask = inputs.spike_mask(volume)
+        ranges = [(-1, 0), (0, size - 1), (size - 1, size), (1, 0)]
+        for _ in range(20):
+            first = rng.randrange(min(19, size - 1), size)
+            ranges.append((first, rng.randrange(first, size)))
+
+        for first, last in ranges:
+            expected = _fraction_spike_excluded_mean(volume, first, last)
+            assert series.spike_excluded_mean(first, last) == expected
+            assert inputs.spike_excluded_mean(volume, mask, first, last) == expected
+
+
+@pytest.mark.parametrize(
+    ("volume", "expected"),
+    [
+        pytest.param([1] * 18 + [5, 4], 4.0, id="margin-minus-one"),
+        pytest.param([1] * 18 + [16, 6], 6.0, id="tie"),
+        pytest.param([1] * 18 + [10, 5], None, id="margin-plus-one"),
+    ],
+)
+def test_prepared_volume_series_uses_exact_spike_boundary(
+    volume: list[int], expected: float | None
+) -> None:
+    assert _fraction_spike_excluded_mean(volume, 19, 19) == expected
+    assert inputs.PreparedVolumeSeries(volume).spike_excluded_mean(19, 19) == expected
+    mask = inputs.spike_mask(volume)
+    assert inputs.spike_excluded_mean(volume, mask, 19, 19) == expected
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [float(2**53 + 2), 0.5, -1.0, np.nan, np.inf, -np.inf],
+    ids=["above-float-limit", "fraction", "negative", "nan", "pos-inf", "neg-inf"],
+)
+def test_prepared_volume_series_reports_the_same_invalid_row_as_the_wrapper(
+    bad: float,
+) -> None:
+    volume = np.ones(24)
+    volume[23] = bad
+    mask = np.zeros(24, dtype=np.int8)
+    message = "nonnegative integer tick volume at row 23"
+    with pytest.raises(ValueError, match=message) as prepared_error:
+        inputs.PreparedVolumeSeries(volume)
+    # The invalid count is outside the query and must still be validated.
+    with pytest.raises(ValueError, match=message) as wrapper_error:
+        inputs.spike_excluded_mean(volume, mask, 19, 19)
+    assert str(prepared_error.value) == str(wrapper_error.value)
+
+
+def test_prepared_volume_series_snapshots_volume_and_supplied_mask() -> None:
+    volume = np.ones(20)
+    derived_series = inputs.PreparedVolumeSeries(volume)
+    mask = inputs.spike_mask(volume)
+    mask[19] = inputs.SPIKE
+    supplied_series = inputs.PreparedVolumeSeries(volume, mask=mask)
+    assert inputs.spike_excluded_mean(volume, mask, 19, 19) is None
+
+    volume[19] = np.nan
+    mask[19] = inputs.NON_SPIKE
+    assert derived_series.spike_excluded_mean(19, 19) == 1.0
+    assert supplied_series.spike_excluded_mean(19, 19) is None
+
+
+def test_spike_excluded_mean_rejects_incompatible_mask_shape_before_query() -> None:
+    mask = np.zeros((1, 20), dtype=np.int8)
+    with pytest.raises(
+        ValueError, match=r"volume shape \(20,\) and mask shape \(1, 20\)"
+    ):
+        inputs.spike_excluded_mean([1] * 20, mask, 20, 20)
 
 
 def test_available_atr_starts_at_row_14_with_production_wilder_seed() -> None:

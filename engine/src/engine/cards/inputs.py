@@ -1,5 +1,7 @@
 """Shared causal inputs for R12 cards."""
 
+from collections.abc import Sequence
+from dataclasses import dataclass
 from math import isfinite
 
 import numpy as np
@@ -88,19 +90,67 @@ def spike_mask(volume: ArrayLike) -> NDArray[np.int8]:
     otherwise. Raise ValueError unless the series is one-dimensional and each
     count is a nonnegative integer or an integral float up to 2**53.
     """
+    return np.array(_spike_statuses(_tick_counts(volume)), dtype=np.int8)
+
+
+def _spike_statuses(ticks: Sequence[int]) -> list[int]:
     # Python integers keep both sides exact even when the products exceed int64.
-    ticks = _tick_counts(volume)
-    mask = np.full(len(ticks), UNKNOWN, dtype=np.int8)
+    statuses = [UNKNOWN] * len(ticks)
     prior_rows = _VOLUME_WINDOW - 1
     total = sum(ticks[:prior_rows])
     for row in range(prior_rows, len(ticks)):
         current = ticks[row]
         total += current
-        mask[row] = (
+        statuses[row] = (
             SPIKE if _VOLUME_WINDOW * current > _SPIKE_MULTIPLE * total else NON_SPIKE
         )
         total -= ticks[row - prior_rows]
-    return mask
+    return statuses
+
+
+@dataclass(frozen=True, slots=True, repr=False, eq=False)
+class PreparedVolumeSeries:
+    """Keep an immutable snapshot of tick counts and statuses for repeated queries."""
+
+    _ticks: tuple[int, ...]
+    _statuses: tuple[int, ...]
+
+    def __init__(
+        self, volume: ArrayLike, *, mask: NDArray[np.int8] | None = None
+    ) -> None:
+        """Snapshot a series in ticks and compute statuses unless a mask is supplied.
+
+        A supplied mask must classify the same counts. Raise ValueError for
+        invalid tick counts or incompatible volume and mask shapes.
+        """
+        ticks = _tick_counts(volume)
+        if mask is not None and mask.shape != (len(ticks),):
+            raise ValueError(
+                f"volume shape {(len(ticks),)} and mask shape {mask.shape} "
+                "must match as one-dimensional arrays"
+            )
+        statuses = _spike_statuses(ticks) if mask is None else mask.tolist()
+        object.__setattr__(self, "_ticks", tuple(ticks))
+        object.__setattr__(self, "_statuses", tuple(statuses))
+
+    def spike_excluded_mean(self, first: int, last: int) -> float | None:
+        """Return the correctly rounded mean in ticks for inclusive zero-based rows.
+
+        Return None for an empty or out-of-bounds range, unknown spike status
+        in the range, or no retained rows.
+        """
+        if not 0 <= first <= last < len(self._ticks):
+            return None
+        rows = slice(first, last + 1)
+        statuses = self._statuses[rows]
+        if UNKNOWN in statuses:
+            return None
+        retained = [
+            tick
+            for tick, status in zip(self._ticks[rows], statuses, strict=True)
+            if status == NON_SPIKE
+        ]
+        return sum(retained) / len(retained) if retained else None
 
 
 def spike_excluded_mean(
@@ -113,24 +163,7 @@ def spike_excluded_mean(
     the range, or no retained rows. Raise ValueError for invalid counts or
     incompatible volume and mask shapes.
     """
-    ticks = _tick_counts(volume)
-    if mask.shape != (len(ticks),):
-        raise ValueError(
-            f"volume shape {(len(ticks),)} and mask shape {mask.shape} "
-            "must match as one-dimensional arrays"
-        )
-    if not 0 <= first <= last < len(ticks):
-        return None
-    rows = slice(first, last + 1)
-    statuses = mask[rows]
-    if np.any(statuses == UNKNOWN):
-        return None
-    retained = [
-        tick
-        for tick, status in zip(ticks[rows], statuses, strict=True)
-        if status == NON_SPIKE
-    ]
-    return sum(retained) / len(retained) if retained else None
+    return PreparedVolumeSeries(volume, mask=mask).spike_excluded_mean(first, last)
 
 
 def has_lookback(bar: int, rows: int) -> bool:
