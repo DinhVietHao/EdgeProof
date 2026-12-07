@@ -730,6 +730,8 @@ support and resistance.
   rows and production Wilder ATR(14), seeded from true ranges at rows
   1 through 14. Detection uses unrounded binary64 prices and ATR, with
   the expressions evaluated as written and no epsilon or price-grid snap.
+  `detect_damir_boxes` accepts optional `PreparedDamirInputs` built by
+  `prepare_damir_inputs` from the same `Candles` instance.
 - Merge [H-001](#h-001-three-bar-swing) pivots in confirmation order and
   slide across every four consecutive confirmations A, B, C and D. A
   rally is high, low, high, low. A drop is low, high, low, high. Repeated
@@ -1053,6 +1055,53 @@ Empty input is valid.
   ledger. Reconcile the D-135 funnel independently for B long (resistance)
   and B short (support), including `line_broken_at_arm` among the exclusive
   formed-without-placement reasons.
+
+### H-055 and H-055B Damir break-retest runs (D-140)
+
+`engine.cards.damir_retest.run_damir_retest` runs `H-055@R12` or
+`H-055B@R12` independently on H1 with the [D-089 preset](#execution-costs-and-preset-d-089).
+Each run shares one Wilder ATR(14) and one H-001 swing series with its
+`first_break` detector. The preset applies full ET costs by default and
+permits overrides of cost fields only.
+
+- A rally box requires A's high minus the lowest bid low of the ten rows
+  through A's extreme to be at least `2 × ATR(A)` with full history.
+  Mirror the leg test for a drop box. The first break consumes the box.
+  H-055 takes a break against the leg-in direction and H-055B a break in
+  that direction. For a down break at k, require the lowest bid low on
+  k through k+2 to reach `bottom − ATR(k)`. For an up break require the
+  highest bid high to reach `top + ATR(k)`. All three rows must be observed.
+- A down break uses the latest pivot high S confirmed by k and the first
+  pivot low E confirmed after k. Mirror the pivot kinds for an up break.
+  E must confirm by w = k+30, have a later extreme row than S, and lie
+  strictly beyond the broken edge. Divide the signed price move by the
+  difference in extreme rows to get a finite positive break speed. An
+  invalid first E rules out the setup.
+- Compute the ratio by dividing the raw edge-to-E distance by the rows
+  from E's extreme to t and then by the break speed. The first t after
+  k+2, E's confirmation and E's extreme, with t ≤ w and ratio < 0.8,
+  is price-ready at close t−1. A T3 touch of the rounded edge from k+1
+  through t−1 consumes the opportunity. A raw close strictly above the
+  midpoint for a sell, or strictly below for a buy, cancels an unfilled
+  setup from the next row. A simultaneous pre-arm touch takes precedence
+  and both witnesses are recorded.
+- Submit an exact limit at the broken edge with 1% fixed-base risk and
+  a full target at twice the rounded entry-to-stop distance. The sell
+  stop is `top + 0.05 × ATR(k)` and the buy stop is
+  `bottom − 0.05 × ATR(k)`. Use the R12 price grid, executable quote
+  touches, arbitration and stop-first execution. Rest through w inclusive
+  and consume the setup on its first resting touch. A touch or expiry on
+  w precedes the close. A viable arm whose next row lies within w but
+  beyond the data is `no_next_bar`. Preserve unresolved setups and
+  nominal order windows when a data cut precedes their logical end.
+- Retain raw box, leg, break and confirmed pivot facts, and eligibility
+  with only the leg-in size gate waived. Record all T3 edge touches on
+  k+1 through w, including before arming and after any terminal. Retain
+  the ratio when defined, its band (below 0.5, 0.5 to below 0.8, or 0.8
+  and above), its visibility before the touch and whether 200 rows from
+  the touch fit. Keep H1 control anchors and source rows over the same
+  window. Tag fills by ET session date and flag setup, order and trade
+  spans crossing more than 72 elapsed hours between consecutive H1 opens.
 
 ### Execution costs and preset (D-089)
 
