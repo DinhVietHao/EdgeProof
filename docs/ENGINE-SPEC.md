@@ -1110,6 +1110,56 @@ permits overrides of cost fields only.
   filtered by each record's own flag.
 - Tag fills by ET session date.
 
+### H-055C and H-055R Damir break runs (D-140)
+
+Select `H-055C@R12` or `H-055R@R12` in
+`engine.cards.damir_retest.run_damir_retest` to replay one H1 hypothesis.
+Both accept first breaks in either direction relative to the leg into the
+box. They share the full leg-in and initiative tests, pinned S and E,
+positive break speed, and D-089 execution preset above. Write k for the
+break row, w for k+30, e for E's extreme row, and g for its confirmation.
+
+- H-055C trades with the break. Starting at g+1, count consecutive rows
+  with raw closes inside the previous row's inclusive high-low range.
+  Exclude the reference row. At the third inside row c, compute
+  `((max(high[e..c]) − E.price) / (c − e)) / break_speed` for a down
+  break, or use `E.price − min(low[e..c])` as the numerator for an up
+  break. Test the ratio once per run. It must be strictly below 0.5.
+- A qualified C congestion with c < w sends a sell stop at its lowest
+  inside wick minus `0.05 × ATR(c)`, or a buy stop at its highest inside
+  wick plus that pad. Use the far box edge with the protective
+  `0.05 × ATR(k)` pad. Each surviving inside close h before w with an
+  eligible following row replaces the same order using the running wick
+  extreme, `ATR(h)` and remaining life w−h. Replacement resets the time
+  priority even when the rounded entry is unchanged. Missing update ATR
+  cancels the order at the close.
+- An outside-prior-range close ends a C congestion after the resting
+  stop's intrabar chance. An untouched stop cancels at that close, with
+  a separate adverse tag for a strict crossing of the opposite running
+  wick. On w an untouched stop expires. From k+1, a down-break close at
+  or above the bottom or an up-break close at or below the top ends C
+  eligibility, including a gap through the box. An untouched cancellation
+  can be followed by a distinct congestion while the break is eligible.
+  The first executable touch or T1 suppression spends the break.
+- H-055R trades against the break. The first actual close r inside the
+  inclusive box on k+1 through w decides the opportunity. Require r ≥
+  max(g, k+2), r > e, and the ratio of the close's distance back from
+  E, divided by r−e and then break speed, to be at least 0.8. A close
+  through the far edge lies outside the interval. An early or failed
+  first return exhausts the setup. A qualifying close sends a market
+  order for the next executable open, including w+1. Use E minus
+  `0.05 × ATR(r)` for a long stop and E plus that pad for a short stop.
+  Record `no_next_bar` when that open is beyond the data, and let the
+  simulator reject invalid fill geometry as `gap_invalid`.
+- C and R use the same tick rounding, quote touches, arbitration and
+  stop-first exits as the other R12 cards. Both risk 1% on the fixed
+  sizing basis and target twice initial R from the rounded fill and SL.
+  Their evidence includes the shared box, break and H1 control anchors,
+  C's inside spans, threshold result and order updates, and R's first
+  return and decision. Keep simulator setup and exit joins, ET fill
+  dates, unresolved horizons and independently gap-filtered setup,
+  order and trade views.
+
 ### Execution costs and preset (D-089)
 
 `card_costs(candles, session_dates)` builds the ×1 costs using the dates

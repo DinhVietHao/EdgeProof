@@ -20,10 +20,11 @@ from engine.cards.damir_box import (
     DamirBoxOrientation,
 )
 from engine.cards.damir_retest import (
-    DamirRetestHypothesis,
+    DamirEdgeHypothesis,
     DamirRetestRun,
     run_damir_retest,
 )
+from engine.data import Candles
 from engine.sim import (
     CardIntent,
     CostModel,
@@ -37,8 +38,8 @@ from engine.sim.simulator import _Bar
 from ._fixtures import Bar, candles
 from .test_damir_box import _REAL_ROWS
 
-_REVERSAL: DamirRetestHypothesis = "H-055@R12"
-_CONTINUATION: DamirRetestHypothesis = "H-055B@R12"
+_REVERSAL: DamirEdgeHypothesis = "H-055@R12"
+_CONTINUATION: DamirEdgeHypothesis = "H-055B@R12"
 _BREAK = 20
 _END = 50
 _ARM = 23
@@ -63,7 +64,7 @@ def _rows(last: int = _END) -> list[Bar]:
 
 @dataclass(frozen=True, kw_only=True)
 class _CaseInputs:
-    hypothesis: DamirRetestHypothesis = _REVERSAL
+    hypothesis: DamirEdgeHypothesis = _REVERSAL
     reflected: bool = False
     config: SimConfig | None = None
     starts: tuple[Pivot, ...] = (_S,)
@@ -73,13 +74,14 @@ class _CaseInputs:
     continuation: bool = False
     form_atr: float = 1
     gap_bar: int | None = None
+    atr_overrides: tuple[tuple[int, float], ...] = ()
 
 
-def _case(
+def _case_source(
     monkeypatch: pytest.MonkeyPatch,
     rows: Sequence[Bar],
     inputs: _CaseInputs = _CaseInputs(),
-) -> DamirRetestRun:
+) -> Candles:
     reflected = inputs.reflected
     side: Direction = "short" if reflected else "long"
     source = candles(rows, side)
@@ -114,6 +116,8 @@ def _case(
     atr_values = np.ones(len(rows))
     atr_values[inputs.a_index] = inputs.leg_atr
     atr_values[box.form_bar] = inputs.form_atr
+    for row, value in inputs.atr_overrides:
+        atr_values[row] = value
 
     def visible(pivots: tuple[Pivot, ...]) -> tuple[Pivot, ...]:
         return tuple(
@@ -139,6 +143,15 @@ def _case(
             "first_break", (box,), (candidate,), len(highs), len(lows)
         ),
     )
+    return source
+
+
+def _case(
+    monkeypatch: pytest.MonkeyPatch,
+    rows: Sequence[Bar],
+    inputs: _CaseInputs = _CaseInputs(),
+) -> DamirRetestRun:
+    source = _case_source(monkeypatch, rows, inputs)
     return run_damir_retest(
         source, hypothesis=inputs.hypothesis, config=inputs.config or _config()
     )
@@ -153,7 +166,7 @@ def _only(run: DamirRetestRun) -> DamirRetestRecord:
 @pytest.mark.parametrize("side", ("long", "short"))
 def test_r01_r02_r10_real_detection_preserves_first_break_population(
     side: Direction,
-    hypothesis: DamirRetestHypothesis,
+    hypothesis: DamirEdgeHypothesis,
 ) -> None:
     run = run_damir_retest(candles(_REAL_ROWS, side), hypothesis=hypothesis)
     record = _only(run)
