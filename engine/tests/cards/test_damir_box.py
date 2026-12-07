@@ -4,6 +4,7 @@ from collections.abc import Sequence
 from dataclasses import replace
 from math import inf, nan, nextafter
 from typing import Literal
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -224,10 +225,57 @@ def test_wick_spanning_both_edges_does_not_break(
     assert box.end_bar is None and box.end_side is None
 
 
-def _three_intervals(monkeypatch: pytest.MonkeyPatch) -> DamirBoxDetection:
+def _three_intervals(
+    monkeypatch: pytest.MonkeyPatch, profile: DamirBoxProfile = "first_break"
+) -> DamirBoxDetection:
     prices = (*_PRICES, 12, 10, 12, 10, 12, 12, 14, 12, 14)
     _inject_box(monkeypatch, prices)
-    return detect_damir_boxes(_closes([10] * 9, form_close=10), profile="first_break")
+    return detect_damir_boxes(_closes([10] * 9, form_close=10), profile=profile)
+
+
+@pytest.mark.parametrize("profile", _PROFILES)
+def test_liveness_resolves_each_admitted_box_once(
+    monkeypatch: pytest.MonkeyPatch, profile: DamirBoxProfile
+) -> None:
+    first_break = Mock(wraps=damir_box._first_break)
+    two_close = Mock(wraps=damir_box._two_close)
+    monkeypatch.setattr(damir_box, "_first_break", first_break)
+    monkeypatch.setattr(damir_box, "_two_close", two_close)
+
+    detection = _three_intervals(monkeypatch, profile)
+
+    assert detection.candidates[5].status == "overlap_suppressed"
+    assert "tolerance_fail" in {candidate.status for candidate in detection.candidates}
+    selected = first_break if profile == "first_break" else two_close
+    unused = two_close if profile == "first_break" else first_break
+    admitted_ids = [box.candidate.setup_id for box in detection.boxes]
+    assert admitted_ids == [0, 9]
+    assert [
+        call.args[0].candidate.setup_id for call in selected.call_args_list
+    ] == admitted_ids
+    unused.assert_not_called()
+
+
+@pytest.mark.parametrize("profile", _PROFILES)
+def test_confined_range_scans_only_the_admitted_box_lifetime(
+    monkeypatch: pytest.MonkeyPatch, profile: DamirBoxProfile
+) -> None:
+    warmup = [(105, 109, 101, 105)] * 16
+    cycle = [(105, 110, 102, 105)] * 4 + [(105, 108, 100, 105)] * 4
+    row_count = 2048
+    source = candles(warmup + cycle * ((row_count - len(warmup)) // len(cycle)))
+    close_side = Mock(wraps=damir_box._close_side)
+    monkeypatch.setattr(damir_box, "_close_side", close_side)
+
+    detection = detect_damir_boxes(source, profile=profile)
+
+    (box,) = detection.boxes
+    first, *later = detection.candidates
+    assert first == box.candidate and first.status == "admitted"
+    assert later
+    assert {candidate.status for candidate in later} == {"overlap_suppressed"}
+    assert box.end_bar is None
+    assert close_side.call_count == row_count - 1 - box.form_bar
 
 
 def test_edge_touch_overlap_suppresses_across_orientations(

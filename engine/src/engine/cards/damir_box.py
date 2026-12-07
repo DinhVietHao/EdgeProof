@@ -1,6 +1,6 @@
 """Shared raw-bid Damir box recognition for H-055 and H-056."""
 
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from typing import Literal
 
@@ -157,21 +157,46 @@ def _two_close(box: DamirBox, closes: FloatArray) -> _BoxEnd | None:
     return None
 
 
-def _admit(boxes: Iterable[DamirBox]) -> tuple[DamirBox, ...]:
-    by_id = {box.candidate.setup_id: box for box in boxes}
-    admitted = filter_live_zones(
-        ZoneCandidate(
+def _admit(
+    boxes: list[DamirBox],
+    profile: DamirBoxProfile,
+    closes: FloatArray,
+    atr_values: FloatArray,
+) -> tuple[DamirBox, ...]:
+    ordered = sorted(
+        boxes, key=lambda box: (box.form_bar, box.origin_bar, box.candidate.setup_id)
+    )
+    live: list[ZoneCandidate] = []
+    admitted: list[DamirBox] = []
+    for box in ordered:
+        zone = ZoneCandidate(
             bottom=box.bottom,
             top=box.top,
             side=_ADMISSION_SIDE,
             form_bar=box.form_bar,
             origin_bar=box.origin_bar,
-            setup_id=setup_id,
-            end_bar=box.end_bar,
+            setup_id=box.candidate.setup_id,
         )
-        for setup_id, box in by_id.items()
-    )
-    return tuple(by_id[zone.setup_id] for zone in admitted)
+        # The remaining blockers coexist at this close and will all be
+        # re-admitted by D-131. Ended or suppressed boxes cannot block again.
+        live = [
+            prior
+            for prior in live
+            if prior.end_bar is None or zone.form_bar < prior.end_bar
+        ]
+        if filter_live_zones((*live, zone))[-1] is not zone:
+            continue
+        # The projected end matters to admission only from its own close on.
+        end = (
+            _first_break(box, closes, atr_values)
+            if profile == "first_break"
+            else _two_close(box, closes)
+        )
+        live.append(zone if end is None else replace(zone, end_bar=end[0]))
+        admitted.append(
+            box if end is None else replace(box, end_bar=end[0], end_side=end[1])
+        )
+    return tuple(admitted)
 
 
 def detect_damir_boxes(
@@ -194,19 +219,10 @@ def detect_damir_boxes(
     for setup_id, quartet in enumerate(_quartets(swings)):
         candidate, box = _geometry(setup_id, quartet, atr_values)
         candidates.append(candidate)
-        if box is None:
-            continue
-        end = (
-            _first_break(box, candles.close, atr_values)
-            if profile == "first_break"
-            else _two_close(box, candles.close)
-        )
-        possible_boxes.append(
-            box if end is None else replace(box, end_bar=end[0], end_side=end[1])
-        )
+        if box is not None:
+            possible_boxes.append(box)
 
-    # Projected ends only affect admission at their own close or later.
-    boxes = _admit(possible_boxes)
+    boxes = _admit(possible_boxes, profile, candles.close, atr_values)
     admitted_ids = {box.candidate.setup_id for box in boxes}
     funnel = tuple(
         replace(candidate, status="overlap_suppressed")
