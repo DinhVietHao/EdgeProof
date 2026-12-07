@@ -931,19 +931,25 @@ empty results.
 `engine.cards.zone_strength.detect_zone_strength(candles)` returns
 immutable ATR and observations. `run_zone_strength(candles, detection, *,
 hypothesis, config=None)` runs `H-054A@R12` on the same Candles instance.
-It requires two digits, `start_bar=0` and `stop_on_ruin=False`. The default
-uses the XAU card preset with spread and slippage. For full H1 costs,
-supply the [D-089 preset](#execution-costs-and-preset-d-089) with ET session
-dates from `build_h4`. Empty input is valid.
+The run requires the [D-089 preset](#execution-costs-and-preset-d-089) for
+every non-cost field, including `gap_fill="at_open"`, `max_hold_bars=None`,
+`start_bar=0`, `stop_on_ruin=False` and `digits=2`. The default charges
+spread and slippage. A supplied config may override spread, slippage,
+commission, swap and rollover, including full H1 costs built with ET session
+dates from `build_h4` and ×2 cost stress. A differing non-cost field raises
+`ValueError` naming the field. Empty input is valid.
 
 - Form zones separately for each versioned hypothesis via
   [D-131](#r12-live-zone-overlap-d-131). Sort by (f, physical origin,
   setup ID), using origin d−k for a selected k-row base and v for a V.
   The ID is 4 × f + 2 × kind rank + side rank, with base before V and
   support before resistance. Retain the earliest tested history as well.
-  Retire prior terminals before filtering the whole close batch once.
-  Submit surviving arms to simulator T1. Overlap vetoes stand even when
-  T1 ends an admitted zone on the same close.
+  Retire prior terminals and determine raw order viability before filtering
+  the whole close batch once. An arm veto already known at f due to
+  unavailable ATR or invalid geometry sets the zone's logical end to f, so
+  it cannot block a later candidate at that close. Submit surviving arms
+  to simulator T1. Overlap vetoes stand even when T1 ends an admitted zone
+  on the same close.
 - At f, place a buy limit at the raw support top, stop at bottom −
   0.05 × A(f), target at 2R and risk at 1%. Mirror resistance with a sell
   limit at the bottom and stop at top + 0.05 × A(f). Require finite,

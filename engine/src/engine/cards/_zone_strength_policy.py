@@ -19,6 +19,7 @@ from engine.cards.zone_strength import (
     _RevisitWindow,
     _time_grade,
 )
+from engine.indicators import FloatArray
 from engine.sim import CardIntent, OrderEvent, SimConfig, round_order_level, run_policy
 from engine.sim.simulator import OpenPosition, TradeRecord
 
@@ -27,19 +28,6 @@ _STOP_ATR = 0.05
 _TOUCH_EVENTS = {"filled", "both_sides", "skipped_busy", "rejected"}
 _TERMINALS = _TOUCH_EVENTS | {"expired", "cancelled"}
 type _Position = TradeRecord[CardIntent] | OpenPosition[CardIntent]
-
-
-def _zone(observation: ZoneStrengthObservation) -> ZoneCandidate:
-    span = observation.span
-    assert span is not None
-    return ZoneCandidate(
-        bottom=span.bottom,
-        top=span.top,
-        side=observation.direction,
-        form_bar=observation.form_bar,
-        origin_bar=span.first_bar,
-        setup_id=observation.setup_id,
-    )
 
 
 def _order(
@@ -81,6 +69,7 @@ def _blocking_ids(
         for prior in accepted
         if prior.side == zone.side
         and _key(prior) < _key(zone)
+        and (prior.end_bar is None or zone.form_bar < prior.end_bar)
         and zone.bottom <= prior.top
         and prior.bottom <= zone.top
     )
@@ -91,20 +80,47 @@ class _Setup:
     observation: ZoneStrengthObservation
     zone: ZoneCandidate | None
     reason: str | None
+    order: CardIntent | None = None
     blocking_ids: tuple[int, ...] = ()
     formed: bool = False
-    intent: CardIntent | None = None
     events: list[OrderEvent] = field(default_factory=list)
+
+    @property
+    def intent(self) -> CardIntent | None:
+        return self.order if self.formed else None
 
     def logical_end(self, terminal: OrderEvent | None) -> tuple[int | None, str | None]:
         if terminal is not None and terminal.reason != "end_of_data":
             return terminal.bar, terminal.reason or terminal.kind
-        if self.formed and self.reason in {
-            "atr_unavailable_at_arm",
-            "invalid_order_geometry",
-        }:
-            return self.observation.form_bar, self.reason
+        if self.formed and self.zone is not None and self.zone.end_bar is not None:
+            return self.zone.end_bar, self.reason
         return None, None
+
+
+def _prepare_setup(observation: ZoneStrengthObservation, values: FloatArray) -> _Setup:
+    if observation.reason is not None:
+        return _Setup(observation, None, observation.reason)
+
+    span = observation.span
+    assert span is not None
+    bar = observation.form_bar
+    order = _order(observation, available_atr(values, bar))
+    if isinstance(order, str):
+        intent, reason = None, order
+    else:
+        intent, reason = order, None
+    # This end is known from the close. T1 can end a viable zone only after
+    # the formation pass admits it.
+    zone = ZoneCandidate(
+        bottom=span.bottom,
+        top=span.top,
+        side=observation.direction,
+        form_bar=bar,
+        origin_bar=span.first_bar,
+        setup_id=observation.setup_id,
+        end_bar=bar if reason is not None else None,
+    )
+    return _Setup(observation, zone, reason, intent)
 
 
 @dataclass(frozen=True, slots=True)
@@ -220,11 +236,9 @@ class _Ledger:
 
 class _ZoneStrengthPolicy:
     def __init__(self, detection: ZoneStrengthDetection) -> None:
-        self.detection = detection
         self.last_bar = len(detection.candles.ts) - 1
         self.setups = tuple(
-            _Setup(obs, _zone(obs) if obs.reason is None else None, obs.reason)
-            for obs in detection.observations
+            _prepare_setup(obs, detection.atr_values) for obs in detection.observations
         )
         self.formations: dict[int, dict[int, _Setup]] = defaultdict(dict)
         for setup in self.setups:
@@ -235,13 +249,9 @@ class _ZoneStrengthPolicy:
 
     def _arm(self, setup: _Setup, zone: ZoneCandidate) -> CardIntent | None:
         setup.formed = True
-        intent = _order(
-            setup.observation, available_atr(self.detection.atr_values, zone.form_bar)
-        )
-        if isinstance(intent, str):
-            setup.reason = intent
+        intent = setup.intent
+        if intent is None:
             return None
-        setup.intent = intent
         if zone.form_bar == self.last_bar:
             setup.reason = "no_next_bar"
             return None

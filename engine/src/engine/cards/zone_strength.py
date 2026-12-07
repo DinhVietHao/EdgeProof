@@ -1,6 +1,6 @@
 """Recognize H-054 base and V zones from exact bid OHLC."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from math import isfinite
 from typing import Literal
 
@@ -32,7 +32,6 @@ _DEPARTURE_ROWS = 3
 _DEPARTURE_ATR = 1.5
 _BODY_SHARE = 0.6
 _STRONG_BODY_COUNT = 2
-_XAU_DIGITS = 2
 _HYPOTHESIS = "H-054A@R12"
 
 
@@ -468,9 +467,10 @@ def run_zone_strength(
 ) -> ZoneStrengthRun:
     """Run H-054A@R12 on the raw bid Candles used to produce detection.
 
-    Defaults use the XAU card grid, spread and slippage. Supply full ET costs
-    in `config` for a registered H1 evaluation. Raise ValueError for a source
-    mismatch, unsupported hypothesis, wrong grid or config that can omit rows.
+    Defaults use the XAU card preset with spread and slippage in price units.
+    Supply full ET costs in `config` for a registered H1 evaluation. Raise
+    ValueError for a source mismatch, unsupported hypothesis or any non-cost
+    config field that differs from the preset.
     """
     from engine.cards._zone_strength_policy import _run_zone_strength
 
@@ -480,12 +480,16 @@ def run_zone_strength(
         raise ValueError(
             "zone-strength detection belongs to a different Candles instance"
         )
+    preset = card_sim_config(CostModel(0.30, 0.15, 0, 0, 0, None))
     if config is None:
-        config = card_sim_config(CostModel(0.30, 0.15, 0, 0, 0, None))
-    if config.start_bar != 0 or config.stop_on_ruin:
-        raise ValueError("zone strength requires all observed rows")
-    if config.digits != _XAU_DIGITS:
-        raise ValueError(
-            f"zone strength requires the two-digit XAU grid, got {config.digits!r}"
-        )
+        return _run_zone_strength(detection, preset)
+    for field in fields(SimConfig):
+        if field.name == "costs":
+            continue
+        expected = getattr(preset, field.name)
+        actual = getattr(config, field.name)
+        if actual != expected:
+            raise ValueError(
+                f"{_HYPOTHESIS} requires {field.name}={expected!r}, got {actual!r}"
+            )
     return _run_zone_strength(detection, config)

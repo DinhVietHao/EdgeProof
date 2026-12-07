@@ -3,13 +3,15 @@
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from fractions import Fraction
-from math import inf, nan, nextafter
+from math import inf, nan, nextafter, ulp
+from sys import float_info
 
 import numpy as np
 import pytest
 from engine.cards import card_costs, card_sim_config
 from engine.cards import zone_strength as zs
 from engine.clock import build_h4
+from engine.cost_stress import stressed_costs
 from engine.data import Candles
 from engine.sim import CardIntent, CostModel, OrderEvent, SimConfig
 from engine.sim.simulator import _price_at_least
@@ -155,8 +157,27 @@ def test_real_wilder_orders_through_default_and_full_registered_style_costs() ->
             99.90,
         )
         assert record.evidence is not None and record.evidence.departure.strong is None
+        assert record.evidence.formation_atr == 2.0
+        assert record.evidence.actual_risk == 102 - 99.90
+        assert record.evidence.control_s == (102 - 99.90) / 2.0
         assert trade.exits[0].price == trade.initial_stop
         assert trade.exits[0].reason == "sl"
+
+
+def test_run_accepts_doubled_costs_and_rollover() -> None:
+    rows: list[Bar] = [(101, 102, 100, 101)] * 15
+    rows.extend([(102, 103, 102, 103), (102, 103, 101, 102), (98, 99, 97, 98)])
+    source = candles(rows)
+    detection = zs.detect_zone_strength(source)
+    rollover = np.arange(len(rows)) == 16
+    costs = CostModel(np.full(len(rows), 0.30), 0.15, 0.75, -1, -2, rollover)
+    config = replace(ZERO, costs=stressed_costs(costs))
+    result = zs.run_zone_strength(source, detection, hypothesis=A, config=config)
+    assert result.sim.config == config
+    (trade,) = result.sim.trades
+    assert trade.swap_total == -2 * trade.initial_lot
+    (exit_fill,) = trade.exits
+    assert (exit_fill.bar, exit_fill.reason, exit_fill.price) == (17, "sl", 98)
 
 
 @pytest.mark.parametrize("reflected", [False, True])
@@ -316,6 +337,57 @@ def test_closed_overlap_uses_exact_geometry_and_no_cross_side_veto(
     )
 
 
+@pytest.mark.parametrize("reflected", [False, True], ids=["long", "short"])
+def test_same_close_invalid_v_does_not_block_real_atr_base(reflected: bool) -> None:
+    # In adjacent-float units at the binary64 bound, the V stop overflows
+    # while the later-origin base still has a finite stop.
+    limit = -float_info.max
+    step = ulp(limit)
+    offsets = [(60, 120, 10, 60)] * 20 + [
+        (60, 110, 0, 60),
+        (60, 120, 10, 60),
+        (60, 250, 10, 60),
+        (60, 66, 55, 60),
+        (60, 65, 55, 60),
+        (60, 105, 50, 100),
+        (100, 106, 96, 100),
+    ]
+    rows: list[Bar] = [
+        (limit + o * step, limit + hi * step, limit + lo * step, limit + c * step)
+        for o, hi, lo, c in offsets
+    ]
+    source = bid(rows, reflected)
+    detection = zs.detect_zone_strength(source)
+    result = zs.run_zone_strength(source, detection, hypothesis=A)
+    f = 25
+    base, v = (r for r in result.records if r.observation.form_bar == f)
+    assert isinstance(v.observation.origin, zs.VOrigin)
+    assert (v.form_bar, v.reason, v.end_bar, v.end_reason) == (
+        f,
+        "invalid_order_geometry",
+        f,
+        "invalid_order_geometry",
+    )
+    assert v.intent is None and v.events == ()
+    assert isinstance(base.observation.origin, zs.BaseOrigin)
+    assert (base.form_bar, base.reason, base.blocking_ids) == (f, None, ())
+    assert base.placement is not None and base.placement.bar == f
+
+
+def test_overlap_witnesses_exclude_accepted_zones_ending_at_the_close() -> None:
+    cases = (
+        _Case(bottom=101, top=102),
+        _Case(F + 1, 100, 101, length=2),
+        _Case(F + 1, 100, 100, is_v=True),
+    )
+    live, blocked, ended = _run(
+        candles([REST] * (F + 3)), cases, overrides={F + 1: ulp(100.0)}
+    ).records
+    assert ended.reason == "invalid_order_geometry" and ended.end_bar == F + 1
+    assert blocked.reason == "live_overlap"
+    assert blocked.blocking_ids == (live.observation.setup_id,)
+
+
 @pytest.mark.parametrize("base_length", [4, 5, 6])
 def test_overlap_filters_same_close_before_t1_and_uses_physical_origin(
     base_length: int,
@@ -450,7 +522,7 @@ def test_prefix_keeps_arm_and_realized_returns_but_horizon_is_not_a_logical_end(
             assert prefix.evidence == full.evidence
 
 
-def test_run_rejects_different_source_configuration_and_hypothesis() -> None:
+def test_run_rejects_different_source_and_hypothesis() -> None:
     source = candles([])
     detection = zs.detect_zone_strength(source)
     assert zs.run_zone_strength(source, detection, hypothesis=A).records == ()
@@ -458,10 +530,31 @@ def test_run_rejects_different_source_configuration_and_hypothesis() -> None:
         zs.run_zone_strength(candles([]), detection, hypothesis=A)
     with pytest.raises(ValueError, match="unsupported.*H-054B"):
         zs.run_zone_strength(source, detection, hypothesis="H-054B@R12")
-    for config in (
-        replace(ZERO, start_bar=1),
-        replace(ZERO, stop_on_ruin=True),
-        replace(ZERO, digits=3),
-    ):
-        with pytest.raises(ValueError, match="all observed rows|two-digit XAU grid"):
-            zs.run_zone_strength(source, detection, hypothesis=A, config=config)
+
+
+@pytest.mark.parametrize(
+    ("field", "config"),
+    [
+        ("start_balance", replace(ZERO, start_balance=20_000)),
+        ("contract_size", replace(ZERO, contract_size=10)),
+        ("start_bar", replace(ZERO, start_bar=1)),
+        ("max_hold_bars", replace(ZERO, max_hold_bars=1)),
+        ("max_pending_bars", replace(ZERO, max_pending_bars=2)),
+        ("breakeven_atr_multiple", replace(ZERO, breakeven_atr_multiple=1.0)),
+        ("market_fill", replace(ZERO, market_fill="signal_close")),
+        ("gap_fill", replace(ZERO, gap_fill="at_level")),
+        ("lots", replace(ZERO, lots=replace(ZERO.lots, min_lot=0.02))),
+        ("max_open", replace(ZERO, max_open=2)),
+        ("end_of_data", replace(ZERO, end_of_data="close_at_last_close")),
+        ("sizing_balance", replace(ZERO, sizing_balance=None)),
+        ("stop_on_ruin", replace(ZERO, stop_on_ruin=True)),
+        ("digits", replace(ZERO, digits=3)),
+    ],
+)
+def test_run_rejects_non_cost_overrides_naming_the_field(
+    field: str, config: SimConfig
+) -> None:
+    source = candles([(101, 102, 100, 101)] * 15)
+    detection = zs.detect_zone_strength(source)
+    with pytest.raises(ValueError, match=rf"\b{field}\b"):
+        zs.run_zone_strength(source, detection, hypothesis=A, config=config)
