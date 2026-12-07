@@ -723,6 +723,46 @@ support and resistance.
   touch (low ≤ top), break (close < bottom), pivot high and distance
   high[p] − top.
 
+### H-055 and H-056 Damir box recognition (D-140)
+
+- Read chronological raw bid candles with strictly increasing timestamps
+  and finite, ordered OHLC. Empty input gives no candidates. Use observed
+  rows and production Wilder ATR(14), seeded from true ranges at rows
+  1 through 14. Detection uses unrounded binary64 prices and ATR, with
+  the expressions evaluated as written and no epsilon or price-grid snap.
+- Merge [H-001](#h-001-three-bar-swing) pivots in confirmation order and
+  slide across every four consecutive confirmations A, B, C and D. A
+  rally is high, low, high, low. A drop is low, high, low, high. Repeated
+  kinds or simultaneous confirmations invalidate a quartet. Pivots may
+  share an extreme row and consecutive quartets may share pivots. Record
+  the zero-based quartet ordinal as its stable ID and A's extreme row
+  as its origin. The quartet becomes visible at D's confirmation row f.
+- At f require finite positive ATR A(f). Both `abs(A.price − C.price)`
+  and `abs(B.price − D.price)` must be at most `0.5 × A(f)`. Use the
+  greater of the two highs for top and the lesser of the two lows for
+  bottom. Require `A(f) ≤ top − bottom ≤ 6 × A(f)`. The two defining
+  pivots of each kind provide the two edge touches in H-056.
+- Use [live zone admission](#r12-live-zone-overlap-d-131) in ascending
+  order of confirmation row, origin row and ID. Any closed-interval
+  intersection with a live admitted box, including an edge touch,
+  suppresses formation across both orientations. Resolve ends at a close
+  before admitting candidates at that close. A suppressed quartet never
+  blocks another candidate or forms later.
+- The `first_break` profile ends at the first row k after f whose close
+  is strictly below `bottom − 0.1 × A(k)` or strictly above
+  `top + 0.1 × A(k)`. A missing or nonpositive A(k), a close on the
+  threshold or a wick alone leaves the box live. Formation and liveness
+  are independent of trade eligibility.
+- The `two_close` profile ends on two consecutive rows after f with
+  closes strictly beyond the same raw edge. A close inside or on either
+  edge clears the run. A close beyond the opposite edge starts a new run
+  of one. This profile uses only closes after formation. Both profiles
+  record the end row and side when observed and have no expiry.
+- Share one H1 `first_break` population across H-055 hypotheses. Use a
+  separate population for D1 and a separate H1 `two_close` population for
+  H-056 and H-056V. Each detection records the status of every quartet
+  through geometry and admission.
+
 ### H-041 failed congestion breakout
 
 An inside bar closes within the previous bar's range, including both edges.
