@@ -799,7 +799,9 @@ def _visible(record: qm.QuasimodoRecord, cut: int) -> tuple[object, ...]:
     )
 
 
-@pytest.mark.parametrize("hypothesis", ["base", "H-045@R12"])
+@pytest.mark.parametrize(
+    "hypothesis", ["base", "H-045@R12", "H-045D@R12", "H-045E@R12"]
+)
 def test_empty_run_and_input_binding(hypothesis: str) -> None:
     source = bid_candles([], "short")
     detection = qm.detect_quasimodo(source)
@@ -809,7 +811,7 @@ def test_empty_run_and_input_binding(hypothesis: str) -> None:
         qm.run_quasimodo(replace(source), detection, hypothesis=hypothesis)
 
 
-@pytest.mark.parametrize("hypothesis", ["H-045D@R12", "H-045E@R12", "C"])
+@pytest.mark.parametrize("hypothesis", ["H-045D", "H-045E", "C"])
 def test_only_supported_hypotheses_can_run(hypothesis: str) -> None:
     source = bid_candles([], "short")
     with pytest.raises(ValueError, match="unsupported Quasimodo hypothesis"):

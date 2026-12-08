@@ -633,17 +633,37 @@ on binary64 values. Let A(i) be finite positive Wilder ATR(14) at row i
   or bearish c1 respectively. The types are 3A or 3B when high(c1) >
   high(c2), in the same colour order. Leave equal highs or a doji c1
   unclassified.
-- H-045@R12 (variant C) and H-045B@R12 require a clean break. It opens
-  above L and closes below L on b and is a bearish Marubozu at A(b).
-  C also requires an FTR witness and a fakeout. An FTR witness is a positive-range row
+- H-045@R12 (variant C), H-045B@R12 and H-045D@R12 require a clean break.
+  It opens above L and closes below L on b and is a bearish Marubozu at A(b).
+  C and D also require an FTR witness and a fakeout. An FTR witness is a positive-range row
   i strictly between j and b with high >= H − 0.25 × A(i) and an upper
   wick at least half its range. Use the first passing witness. A fakeout is
   a confirmed pivot high whose extreme row p is strictly after b, whose
   high is inside the closed F ± 0.1 × A(p) band and whose close is below F.
-  Read it on its confirming close. The first fakeout decides arming.
+  Read it on its confirming close. The first fakeout decides C and D arming.
   If an earlier potentially decisive fakeout needs unavailable ATR,
   suppress the setup. If required ATR is unavailable and there is no
   independent passing witness for the predicate, record the reason.
+
+#### H-045D prior-high recognition
+
+Use the 50 observed rows from j−50 through j−1. Require the full window.
+At k, consider same-kind pivot events with extremes in this interval and
+confirmations at or before k. Require two distinct events whose extreme
+prices lie in the closed H ± 0.25 × A(k) band. Apply these same tests to H.
+Read A(k) only when there are enough candidates for the band to decide.
+
+#### H-045E fakeout-break recognition
+
+Use the same completed QM, strong MPL and fakeout predicates. E skips the
+clean break and FTR gates. At each eligible close t, use the latest
+qualifying fakeout confirmed strictly before t. A bullish Marubozu at A(t)
+must close strictly above that pivot's high. A newer qualifying fakeout
+supersedes prior anchors. Keep newer unknown-ATR fakeouts as possible
+latest anchors. A direction and body that pass and a close above any
+possible latest anchor require A(t). If its range qualifies but the latest
+anchor is unresolved, the setup ends on t. Unavailable required A(t) also
+ends the setup on t. If every possible anchor fails the close test, wait.
 
 ### H-046 mid-zone recognition (D-134)
 
@@ -850,7 +870,7 @@ from lifecycle selection.
 
 ### R12 card simulator configuration (D-137)
 
-The Quasimodo base, H-045@R12, H-045B@R12, Midzone H-046@R12 and H-054A/B@R12 runs
+The Quasimodo base, H-045@R12, H-045B/D/E@R12, Midzone H-046@R12 and H-054A/B@R12 runs
 require the [D-089 preset](#execution-costs-and-preset-d-089) for every
 non-cost field, including `gap_fill="at_open"`, `max_hold_bars=None`,
 `start_bar=0`, `stop_on_ruin=False` and `digits=2`. The default charges
@@ -906,8 +926,9 @@ and weak clusters. Empty input produces empty results.
 
 `run_quasimodo(candles, detection, *, hypothesis, config)` takes the same
 Candles instance and runs one independent lifecycle. Accept `"base"` for the
-reference population, `"H-045@R12"` for variant C and `"H-045B@R12"` for the
-SR flip. The base is outside the hypothesis family. Other names raise
+reference population, `"H-045@R12"` for variant C, `"H-045B@R12"` for the
+SR flip, `"H-045D@R12"` for the prior-high variant and `"H-045E@R12"` for
+fakeout-break arming. The base is outside the hypothesis family. Other names raise
 `ValueError`. The run returns
 one record per triple with the hypothesis, formation and end rows, eligibility
 or suppression reason, fakeout and swing history, exact submitted levels and
@@ -966,6 +987,9 @@ defining row. Use the HH confirmation row as the stable card ID.
   MPL interval even though B enters at F. Cancel on a close strictly
   above the zone top, both at arm and while resting. Touch and ordinary
   expiry precede resting close cancel.
+- B uses e = b + 50. Require a < e and a subsequent observed row.
+  Submit with `pending_bars=e−a` for observed rows a+1 through e inclusive.
+  Timestamp gaps add no life rows.
 - Submit at raw F with stop = zone top + 0.05 × A(a), fixed through all
   replacements, and target = min(low[b..a]). Use finite raw SL > F > TP.
   Record `no_positive_reward_target` for invalid reward and
@@ -984,6 +1008,39 @@ defining row. Use the HH confirmation row as the stable card ID.
   and the first terminal event following placement. Replacement and
   position-close events do not end a resting order's history. Horizon
   cleanup retains its simulator event and leaves the logical zone end unset.
+
+#### H-045D previous highs
+
+Require the prior-high gate as of k and the primary clean break and FTR.
+The first fakeout decides arming once the strong MPL and completion are
+visible. A decisive unknown first fakeout ends the setup. The variant
+record retains window bounds, candidate and matching pivots and the A(k)
+witness. An examined full window uses min(h, j−50) for gap provenance
+and h for D-131 formation order.
+
+#### H-045E fakeout-break arming
+
+Use the first decisive trigger once the strong MPL and completion are
+visible. Test pre-arm gates through that close and use up the trigger
+whether placement succeeds or is vetoed. A same-close fakeout can appear
+in `fakeouts_at_arm` and becomes anchor evidence for later closes. The
+variant record retains the trigger row, raw close, A(t), preceding known
+anchor and newer unknown anchors, raw freshness veto and first executable
+return. A resting order's first executable return uses up the setup,
+including when arbitration or fill validation prevents a trade.
+
+#### H-045D and H-045E order lifecycle
+
+Use the shared D-131 physical zone and the primary entry, stop, fixed target
+and head-close cancellation. Require high < zone bottom on f < i ≤ a and
+veto a high > HH on j < i < a. Both variants use e = b + 50, require a < e
+and a subsequent observed row, and submit with `pending_bars=e−a` for
+observed rows a+1 through e inclusive. Life wins when a = e. An otherwise
+viable final-row arm records `no_next_bar`. At a, require finite raw SL >
+entry > TP and record `invalid_geometry` if this check fails. The first
+touch or ordinary expiry takes precedence over a resting close cancel.
+Variant records link the first terminal event after placement and use the
+shared history cutoffs. Buy applies the reflected rules above.
 
 ### H-046 mid-zone run (D-134)
 
