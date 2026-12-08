@@ -1,4 +1,4 @@
-"""Immutable H1 evidence returned by the Damir break cards."""
+"""Immutable evidence returned by the Damir break cards."""
 
 from dataclasses import dataclass
 from datetime import date
@@ -22,9 +22,19 @@ type RetestReason = Literal[
     "invalid_order_geometry",
     "unresolved",
     "no_next_bar",
+    "location_failed",
     "armed",
 ]
 type RatioBand = Literal["slow", "middle", "fast"]
+type DamirPivotKind = Literal["high", "low"]
+type DamirLocationReason = Literal[
+    "no_closed_d1",
+    "short_history",
+    "atr_unavailable",
+    "no_pivot",
+    "outside_threshold",
+    "passed",
+]
 type VariantReason = Literal[
     "live_box",
     "leg_history",
@@ -104,7 +114,7 @@ class DamirEdgeTouch:
 
 @dataclass(frozen=True, slots=True)
 class DamirControlAnchor:
-    """H1 source rows, raw range, ATR and running break extreme in bid units."""
+    """Execution rows, raw range, ATR and running break extreme in bid units."""
 
     bar: int
     next_bar: int | None
@@ -152,8 +162,16 @@ class DamirRetestWindow:
 
 
 @dataclass(frozen=True, slots=True)
+class DamirSourceWindow(DamirRetestWindow):
+    """The first execution rows attaining the observed high and low."""
+
+    raw_high_bar: int | None
+    raw_low_bar: int | None
+
+
+@dataclass(frozen=True, slots=True)
 class DamirRetestOrder:
-    """Order and trade lifecycle joined by simulator setup ID and H1 fill date."""
+    """Order and trade lifecycle joined by simulator setup ID and fill session."""
 
     setup_id: int
     placement: OrderEvent | None
@@ -163,6 +181,11 @@ class DamirRetestOrder:
     fill_date: date | None
     exit: OrderEvent | None
     trade_gap_span: bool | None
+
+    @property
+    def fill_year(self) -> int | None:
+        """Return the year of the ET fill session for a filled order."""
+        return self.fill_date.year if self.fill_date is not None else None
 
 
 class _BoxSize:
@@ -176,7 +199,7 @@ class _BoxSize:
 
     @property
     def duration(self) -> int:
-        """Return the inclusive H1 row count from A's extreme to formation."""
+        """Return the inclusive execution row count from A's extreme to formation."""
         return self.box.form_bar - self.box.origin_bar + 1
 
     @property
@@ -203,6 +226,44 @@ class DamirRetestRecord(_BoxSize):
     gap_start_bar: int
     gap_end_bar: int
     gap_span: bool
+
+
+@dataclass(frozen=True, slots=True)
+class DamirLocationWitness:
+    """Nearest D1 pivot and its binary64 distance from the raw H1 box range."""
+
+    pivot_id: int
+    kind: DamirPivotKind
+    pivot: Pivot
+    distance: float
+
+
+@dataclass(frozen=True, slots=True)
+class DamirLocationEvidence:
+    """Closed D1 lookup, full inclusive window if present, and gate result.
+
+    ATR and distance are in bid price units. The ending D1 row is -1 when
+    none has closed. The H1 index includes any earlier witness extreme.
+    """
+
+    last_closed_bar: int
+    start_bar: int | None
+    atr: float | None
+    reason: DamirLocationReason
+    witness: DamirLocationWitness | None = None
+    first_h1_index: int | None = None
+
+    @property
+    def passed(self) -> bool:
+        """Return whether the location gate passed at box confirmation."""
+        return self.reason == "passed"
+
+
+@dataclass(frozen=True, slots=True)
+class DamirLocationRecord(DamirRetestRecord):
+    """H1 retest evidence with the D1 observation shared by all its touches."""
+
+    location: DamirLocationEvidence
 
 
 @dataclass(frozen=True, slots=True)

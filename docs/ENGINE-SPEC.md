@@ -566,7 +566,7 @@ H-041@R11, H-042@R11, H-043@R11, H-044A@R11 and H-044B@R11.
 
 ### H-001 three-bar swing
 
-- Compute state after each bar on H1 and on the ET H4 bars from §10. State
+- Compute state after each bar on H1 and on the ET H4 and D1 bars from §10. State
   starts undefined (0). With at least three previous bars, a high strictly
   above their highest high is an up-break and a low strictly below their
   lowest low is a down-break. One break sets the direction (UP = 1,
@@ -578,9 +578,9 @@ H-041@R11, H-042@R11, H-043@R11, H-044A@R11 and H-044B@R11.
 - A pivot low is the minimum low from the turn to DOWN through the turn to
   UP, inclusive. A pivot high is the maximum high from the turn to UP
   through the turn to DOWN, inclusive. An extreme tied across several
-  bars uses the first index. The opposite turn confirms the pivot. For H4,
-  the confirming block is visible when its scheduled close is at or before
-  the H1 signal bar's close.
+  bars uses the first index. The opposite turn confirms the pivot. For H4
+  and D1, the confirming bar is visible when its scheduled close is at or
+  before the H1 signal bar's close.
 
 ### Common signal rules
 
@@ -1197,6 +1197,56 @@ break row, w for k+30, e for E's extreme row, and g for its confirmation.
   return and decision. Keep simulator setup and exit joins, ET fill
   dates, unresolved horizons and independently gap-filtered setup,
   order and trade views.
+
+### H-055D1 Damir break-retest run (D-140)
+
+Select `H-055D1@R12` in `engine.cards.damir_retest.run_damir_retest` and
+pass raw H1 candles. The run calls [`build_d1_w1`](#10-clock-map-and-d1w1h4-bars)
+once and executes on observed ET sessions whose scheduled 17:00 ET close
+is at or before the final H1 close. Past partial sessions qualify by the
+same rule. D1 candles carry scheduled ET close-minute labels, and each
+row retains its ET session date and inclusive original H1 source span.
+
+- Apply the H-055 opposite-leg retest rules on a separate D1 first-break
+  population using D1 H-001 pivots and Wilder ATR(14) available at the
+  scheduled close. Count depth, life, horizon and prospective race length
+  in represented D1 rows. A 200-row race includes the touch row.
+- Use the next represented D1 row for next-open execution. Default costs
+  charge one rollover when the session key changes, with Wednesday
+  charged three times and zero rollover on the final row. Apply exits
+  before rollover. Tag a fill by its D1 session date, which determines its
+  year even if the source H1 open falls on the previous calendar date.
+  Cost overrides use the D1 execution row count for vector inputs.
+- Use D1 row indices for box extrema, orders, trades and control anchors.
+  Their original H1 coverage comes from the retained source spans. Test
+  gaps between consecutive original H1 opens from the first constituent
+  of the earliest defining D1 row through the last constituent of each
+  terminal or horizon row. A gap strictly greater than 72 elapsed hours
+  flags the record for the independent gap-filtered views.
+
+### H-055L Damir location run (D-140)
+
+Select `H-055L@R12` in `engine.cards.damir_retest.run_damir_retest` for
+H-055 execution on H1 with a D1 location gate. Evaluate location once per
+box after the common H1 first-break admission and retain the common
+population and liveness.
+
+- At the H1 box-confirmation close, let j be the last represented D1 row
+  with scheduled close at or before that close. Require the full
+  inclusive D1 range from j−249 through j and finite positive D1
+  ATR(14) at j. Use both H-001 pivot kinds whose confirmation lies in
+  that range. A pivot's extreme may precede the range.
+- For raw pivot price p, compare `max(bottom − p, 0, p − top)` with
+  `0.5 × ATR(j)` in binary64. The gate passes at equality. Record the
+  nearest pivot, breaking ties by earliest confirmation and then stable
+  pivot ID. Retain the D1 row range, ATR and gate reason, including no
+  closed session, short history, unavailable ATR, no eligible pivot and
+  distance beyond the threshold.
+- A location veto prevents production arming and remains in force for
+  the leg-in-free flag. The record carries the location decision
+  alongside all observed H1 edge touches and their race-fit flags.
+  Include the H1 source start of the location lookback and any earlier
+  witness extreme when tracing a record's gap span.
 
 ### Execution costs and preset (D-089)
 
