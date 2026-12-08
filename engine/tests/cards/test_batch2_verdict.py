@@ -17,6 +17,7 @@ from engine.cards import (
     QualifyingYearsCheck,
     RecentYearsCheck,
     VerdictStatus,
+    _batch2_verdict,
     batch2_verdicts,
     card_sim_config,
 )
@@ -303,25 +304,57 @@ def test_holm_rank_one_exact_baseline_tail(count: int, status: VerdictStatus) ->
 
 
 @pytest.mark.parametrize(
-    "baseline",
+    ("blocked", "inconclusive", "required_replicates"),
     [
-        pytest.param(Batch2BaselineEvidence(0, 1, blocked=True), id="blocked-partial"),
-        pytest.param(
-            Batch2BaselineEvidence(0, REPLAYS, inconclusive=True), id="inconclusive"
-        ),
-        pytest.param(Batch2BaselineEvidence(0, 0), id="empty"),
+        pytest.param(False, False, REPLAYS, id="ordinary"),
+        pytest.param(False, True, 0, id="inconclusive"),
+        pytest.param(True, False, None, id="blocked"),
+        pytest.param(True, True, None, id="blocked-inconclusive"),
     ],
 )
-def test_holm_forces_p_for_unavailable_baseline_with_passing_v2(
-    baseline: Batch2BaselineEvidence,
+@pytest.mark.parametrize(
+    ("replicates", "exceedances"),
+    [
+        pytest.param(0, 0, id="replays-0-count-0"),
+        pytest.param(1, 0, id="replays-1-count-0"),
+        pytest.param(1_999, 0, id="replays-1999-count-0"),
+        pytest.param(1_999, 3, id="replays-1999-count-3"),
+        pytest.param(REPLAYS, 0, id="replays-2000-count-0"),
+        pytest.param(REPLAYS, 3, id="replays-2000-count-3"),
+        pytest.param(2_001, 0, id="replays-2001-count-0"),
+        pytest.param(2_001, 3, id="replays-2001-count-3"),
+    ],
+)
+def test_baseline_evidence_contract(
+    blocked: bool,
+    inconclusive: bool,
+    required_replicates: int | None,
+    replicates: int,
+    exceedances: int,
 ) -> None:
-    """Expose the raw tail and force p used and status for each unavailable baseline."""
+    """Check acceptance, the raw and used p, or the named error with passing V2."""
     source = annual_candles()
+    baseline = Batch2BaselineEvidence(exceedances, replicates, blocked, inconclusive)
     item = replace(supplied(), cost_x1=passing_trades(source), baseline=baseline)
+    if required_replicates is not None and replicates != required_replicates:
+        with pytest.raises(
+            ValueError,
+            match=(
+                rf"^{SUBJECT}: expected {required_replicates} baseline replicates, "
+                rf"got {replicates} for blocked={blocked}, inconclusive={inconclusive}$"
+            ),
+        ):
+            evaluate(source, item)
+        return
+
     verdict = evaluate(source, item)
     assert verdict.sample.status == "pass"
-    assert verdict.holm.raw_p == float(Fraction(1, 1 + baseline.replicates))
-    assert (verdict.holm.p_used, verdict.holm.status) == (1.0, "inconclusive")
+    raw_p = float(Fraction(1 + exceedances, 1 + replicates))
+    assert verdict.holm.raw_p == raw_p
+    if required_replicates == REPLAYS:
+        assert (verdict.holm.p_used, verdict.holm.status) == (raw_p, "pass")
+    else:
+        assert (verdict.holm.p_used, verdict.holm.status) == (1.0, "inconclusive")
 
 
 def test_holm_ordinary_raw_p_one_is_a_failure() -> None:
@@ -343,13 +376,14 @@ def test_holm_ordinary_raw_p_one_is_a_failure() -> None:
 @pytest.mark.parametrize(
     "replicates", [1_999, 2_001], ids=["1999-rejected", "2001-rejected"]
 )
-def test_holm_requires_exactly_2000_replays_for_nonempty_baseline(
+def test_holm_validates_baseline_with_inconclusive_v2(
     replicates: int,
 ) -> None:
     """Enforce k even when V2 would force the p used to one."""
     item = replace(supplied(), baseline=Batch2BaselineEvidence(0, replicates))
     with pytest.raises(
-        ValueError, match=rf"{SUBJECT}.*expected 2000.*got {replicates}"
+        ValueError,
+        match=rf"{SUBJECT}.*got {replicates} for blocked=False, inconclusive=False",
     ):
         evaluate(annual_candles(), item)
 
@@ -358,20 +392,62 @@ def test_holm_requires_exactly_2000_replays_for_nonempty_baseline(
     ("baseline", "message"),
     [
         (Batch2BaselineEvidence(0, -1), "invalid baseline replicate count -1"),
-        (Batch2BaselineEvidence(-1, REPLAYS), "invalid baseline exceedance count -1"),
+        (
+            Batch2BaselineEvidence(-1, REPLAYS),
+            f"invalid baseline exceedance count -1 with {REPLAYS} replicates",
+        ),
         (
             Batch2BaselineEvidence(2001, REPLAYS),
-            "invalid baseline exceedance count 2001",
+            f"invalid baseline exceedance count 2001 with {REPLAYS} replicates",
+        ),
+        (
+            Batch2BaselineEvidence(0, False, blocked=True),
+            "invalid baseline replicate count False",
+        ),
+        (
+            Batch2BaselineEvidence(True, REPLAYS, blocked=True),
+            f"invalid baseline exceedance count True with {REPLAYS} replicates",
+        ),
+        (
+            Batch2BaselineEvidence(3, 0, inconclusive=True),
+            "invalid baseline exceedance count 3 with 0 replicates",
         ),
     ],
-    ids=["negative-replicates", "negative-exceedances", "exceedances-above-replicates"],
+    ids=[
+        "negative-replicates",
+        "negative-exceedances",
+        "exceedances-above-replicates",
+        "boolean-replicates-in-blocked-baseline",
+        "boolean-exceedances-in-blocked-baseline",
+        "exceedances-in-empty-inconclusive-baseline",
+    ],
 )
 def test_holm_rejects_invalid_tail_counts(
     baseline: Batch2BaselineEvidence, message: str
 ) -> None:
     """Counts describe completed replays and exceedances within those replays."""
-    with pytest.raises(ValueError, match=f"{SUBJECT}.*{message}"):
+    flags = f"blocked={baseline.blocked}, inconclusive={baseline.inconclusive}"
+    with pytest.raises(ValueError, match=rf"^{SUBJECT}: {message} for {flags}$"):
         evaluate(annual_candles(), replace(supplied(), baseline=baseline))
+
+
+def test_invalid_baseline_aborts_family_before_holm_or_card_results(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An invalid baseline in the last ID aborts before any result is built."""
+
+    def unexpected_result(*_args: object) -> None:
+        pytest.fail("result building began before all baselines were validated")
+
+    monkeypatch.setattr(_batch2_verdict, "_holm_results", unexpected_result)
+    monkeypatch.setattr(_batch2_verdict, "_card_verdict", unexpected_result)
+    invalid = replace(
+        supplied(H059), baseline=Batch2BaselineEvidence(0, REPLAYS, inconclusive=True)
+    )
+    with pytest.raises(
+        ValueError, match=rf"{H059}.*got {REPLAYS} for blocked=False, inconclusive=True"
+    ):
+        batch2_verdicts(annual_candles(), family_with(invalid))
 
 
 @pytest.mark.parametrize("problem", ["missing", "duplicate", "extra-r11"])

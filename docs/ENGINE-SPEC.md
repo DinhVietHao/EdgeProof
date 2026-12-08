@@ -1467,12 +1467,26 @@ H-056V@R12, H-058@R12, H-058V@R12 and H-059@R12. Missing, duplicate or
 extra IDs raise `ValueError`.
 
 - **V4 baseline and Holm.** Use M = 20, k = 2,000 and α = 0.05.
-  Raise `ValueError` when an unblocked, nonempty baseline has any replicate
-  count other than 2,000. The raw
-  p is the exact fraction (1 + exceedances) / (1 + completed replicates).
-  An empty, blocked or inconclusive baseline forces p used to 1, as does
-  an inconclusive V2. Apply the Holm rule above to all 20 IDs, with
-  declaration order at ties and rejection at adjusted p ≤ 0.05.
+  Validate each ID's baseline evidence before Holm. Completed replicates
+  and exceedances must be nonnegative integers, with exceedances at most
+  the number of completed replicates.
+
+  - A blocked baseline accepts any such replicate count regardless of
+    the inconclusive flag and forces p used to 1. A batch-2 block may
+    occur after replays.
+  - An unblocked, inconclusive baseline requires zero completed replicates
+    and zero exceedances and forces p used to 1. In §13 the baseline is
+    inconclusive when the card has no scored trade, so it skips draws.
+  - An ordinary baseline, with both flags false, requires exactly 2,000
+    completed replicates.
+
+  Invalid baseline evidence raises `ValueError` naming the hypothesis ID,
+  both flags and the replicate count. The whole family evaluation aborts
+  with no partial result. Compute raw p as the exact fraction
+  (1 + exceedances) / (1 + completed replicates), with denominator
+  (1 + 2,000) for an ordinary baseline. Use raw p unless a baseline rule
+  or an inconclusive V2 forces p used to 1. Apply the Holm rule above to all
+  20 IDs, with declaration order at ties and rejection at adjusted p ≤ 0.05.
 - **V5 book claim.** Supply a nonempty ordered tuple of parts with status
   `pass`, `fail`, `inconclusive` or `report_only`, or supply the whole-claim
   status `not_run` or `not_applicable`. Keep all parts and their evidence.

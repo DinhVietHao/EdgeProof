@@ -157,25 +157,26 @@ def _baseline_p(item: Batch2VerdictInput, sample: Batch2SampleRule) -> _HolmPVal
     replicates = baseline.replicates
     count = baseline.count
     hypothesis_id = item.hypothesis_id
+    flags = f"blocked={baseline.blocked}, inconclusive={baseline.inconclusive}"
     if type(replicates) is not int or replicates < 0:
         raise ValueError(
-            f"{hypothesis_id}: invalid baseline replicate count {replicates!r}"
+            f"{hypothesis_id}: invalid baseline replicate count {replicates!r} "
+            f"for {flags}"
         )
     if type(count) is not int or not 0 <= count <= replicates:
         raise ValueError(
-            f"{hypothesis_id}: invalid baseline exceedance count {count!r}"
+            f"{hypothesis_id}: invalid baseline exceedance count {count!r} "
+            f"with {replicates} replicates for {flags}"
         )
-    if replicates not in (0, _BASELINE_REPLICATES) and not baseline.blocked:
+    expected_replicates = 0 if baseline.inconclusive else _BASELINE_REPLICATES
+    if not baseline.blocked and replicates != expected_replicates:
         raise ValueError(
-            f"{hypothesis_id}: expected {_BASELINE_REPLICATES} baseline replicates, "
-            f"got {replicates}"
+            f"{hypothesis_id}: expected {expected_replicates} baseline replicates, "
+            f"got {replicates} for {flags}"
         )
     exact_p = Fraction(1 + count, 1 + replicates)
     forced = (
-        baseline.blocked
-        or baseline.inconclusive
-        or replicates == 0
-        or sample.status == "inconclusive"
+        baseline.blocked or baseline.inconclusive or sample.status == "inconclusive"
     )
     return Fraction(1) if forced else exact_p, float(exact_p), forced, hypothesis_id
 
