@@ -1,4 +1,4 @@
-"""Immutable H1 evidence returned by the Damir edge-retest cards."""
+"""Immutable H1 evidence returned by the Damir break cards."""
 
 from dataclasses import dataclass
 from datetime import date
@@ -25,6 +25,32 @@ type RetestReason = Literal[
     "armed",
 ]
 type RatioBand = Literal["slow", "middle", "fast"]
+type VariantReason = Literal[
+    "live_box",
+    "leg_history",
+    "leg_size",
+    "depth_failed",
+    "invalid_break_leg",
+    "missing_break_leg",
+    "early_return",
+    "ratio_failed",
+    "eligibility",
+    "break_exhausted",
+    "window_end",
+    "atr_unavailable",
+    "too_few_inside",
+    "invalid_order_geometry",
+    "unresolved",
+    "no_next_bar",
+    "armed",
+]
+type CongestionCancel = Literal[
+    "terminal",
+    "adverse_terminal",
+    "eligibility",
+    "atr_unavailable",
+    "invalid_order_geometry",
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,6 +115,22 @@ class DamirControlAnchor:
 
 
 @dataclass(frozen=True, slots=True)
+class DamirBreakWindow:
+    """Shared break gates and H1 control anchors, with raw bid extrema and rows."""
+
+    last_observed_bar: int
+    initiative_extreme: float | None
+    initiative_passed: bool | None
+    break_leg: DamirBreakLeg
+    first_inside_bar: int | None
+    raw_high: float | None
+    raw_low: float | None
+    raw_high_bar: int | None
+    raw_low_bar: int | None
+    control_anchors: tuple[DamirControlAnchor, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class DamirRetestWindow:
     """Price, initiative and evidence over the observed break window."""
 
@@ -123,24 +165,9 @@ class DamirRetestOrder:
     trade_gap_span: bool | None
 
 
-@dataclass(frozen=True, slots=True)
-class DamirRetestRecord:
-    """One card's immutable box, gates, retest evidence and optional order join."""
-
+class _BoxSize:
+    __slots__ = ()
     box: DamirBox
-    leg_in: DamirLegIn
-    first_break: DamirBreak | None
-    window: DamirRetestWindow | None
-    reason: RetestReason
-    decision_bar: int | None
-    leg_in_free_eligible: bool
-    early_touch_bar: int | None
-    midpoint_veto_bar: int | None
-    intent: CardIntent | None
-    order: DamirRetestOrder | None
-    gap_start_bar: int
-    gap_end_bar: int
-    gap_span: bool
 
     @property
     def width(self) -> float:
@@ -159,9 +186,97 @@ class DamirRetestRecord:
 
 
 @dataclass(frozen=True, slots=True)
+class DamirRetestRecord(_BoxSize):
+    """One card's immutable box, gates, retest evidence and optional order join."""
+
+    box: DamirBox
+    leg_in: DamirLegIn
+    first_break: DamirBreak | None
+    window: DamirRetestWindow | None
+    reason: RetestReason
+    decision_bar: int | None
+    leg_in_free_eligible: bool
+    early_touch_bar: int | None
+    midpoint_veto_bar: int | None
+    intent: CardIntent | None
+    order: DamirRetestOrder | None
+    gap_start_bar: int
+    gap_end_bar: int
+    gap_span: bool
+
+
+@dataclass(frozen=True, slots=True)
+class DamirVariantLevel:
+    """An arm or replacement at an H1 close, in exact and executable prices."""
+
+    bar: int
+    entry: float | None
+    stop: float
+    rounded_entry: float | None
+    rounded_stop: float
+    life: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class DamirCongestionRecord:
+    """Inside rows, congestion gate, observed run end, and actual order actions."""
+
+    first_inside_bar: int
+    last_inside_bar: int
+    confirmation_bar: int | None
+    ratio: float | None
+    reason: VariantReason
+    terminal_bar: int | None
+    terminal_reason: Literal["terminal", "adverse_terminal", "eligibility"] | None
+    adverse_crossing: bool
+    levels: tuple[DamirVariantLevel, ...] = ()
+    cancel_reason: CongestionCancel | None = None
+    intent: CardIntent | None = None
+    order: DamirRetestOrder | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class DamirReturnRecord:
+    """First inside-box close, ratio, next-open level and its order lifecycle."""
+
+    bar: int
+    ratio: float | None
+    reason: VariantReason
+    level: DamirVariantLevel | None = None
+    intent: CardIntent | None = None
+    order: DamirRetestOrder | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class DamirVariantRecord(_BoxSize):
+    """Box facts and opportunities for one C or R replay, with H1 gap bounds."""
+
+    box: DamirBox
+    leg_in: DamirLegIn
+    first_break: DamirBreak | None
+    window: DamirBreakWindow | None
+    reason: VariantReason
+    decision_bar: int | None
+    leg_in_free_eligible: bool
+    congestions: tuple[DamirCongestionRecord, ...]
+    eligibility_end_bar: int | None
+    first_return: DamirReturnRecord | None
+    gap_start_bar: int
+    gap_end_bar: int
+    gap_span: bool
+
+    @property
+    def orders(self) -> tuple[DamirRetestOrder, ...]:
+        """Return all order joins, including any earlier untouched congestions."""
+        if self.first_return is not None and self.first_return.order is not None:
+            return (self.first_return.order,)
+        return tuple(run.order for run in self.congestions if run.order is not None)
+
+
+@dataclass(frozen=True, slots=True)
 class DamirRetestGapExcluded:
     """Run evidence filtered by each record's own outage flag."""
 
-    setups: tuple[DamirRetestRecord, ...]
+    setups: tuple[DamirRetestRecord | DamirVariantRecord, ...]
     orders: tuple[DamirRetestOrder, ...]
     trades: tuple[TradeRecord[CardIntent] | OpenPosition[CardIntent], ...]
