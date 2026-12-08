@@ -1,17 +1,12 @@
-"""D-140 H1 break runs for H-055, H-055B, H-055C and H-055R at R12."""
+"""D-140 H1 and D1 break runs for the R12 H-055 family."""
 
 from bisect import bisect_right
 from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
-from datetime import UTC, date, timedelta
-from itertools import accumulate, pairwise
+from datetime import date
 from math import isfinite
 from typing import Literal, overload
-from zoneinfo import ZoneInfo
-
-import numpy as np
-from numpy.typing import NDArray
 
 from engine.cards._damir_break_variants import (
     _DEPTH_DELAY,
@@ -28,6 +23,14 @@ from engine.cards._damir_break_variants import (
     _VariantPolicy,
 )
 from engine.cards._damir_break_variants import _ratio as _ratio
+from engine.cards._damir_daily import (
+    _build_daily,
+    _daily_timeline,
+    _DailyInput,
+    _Timeline,
+)
+from engine.cards._damir_daily import _timeline as _timeline
+from engine.cards._damir_location import _LocationIndex
 from engine.cards._damir_retest_evidence import (
     DamirBreak,
     DamirBreakLeg,
@@ -36,10 +39,13 @@ from engine.cards._damir_retest_evidence import (
     DamirControlAnchor,
     DamirEdgeTouch,
     DamirLegIn,
+    DamirLocationEvidence,
+    DamirLocationRecord,
     DamirRetestGapExcluded,
     DamirRetestOrder,
     DamirRetestRecord,
     DamirRetestWindow,
+    DamirSourceWindow,
     DamirVariantRecord,
     RatioBand,
     RetestReason,
@@ -55,7 +61,7 @@ from engine.cards.damir_box import (
     prepare_damir_inputs,
 )
 from engine.cards.inputs import available_atr, has_lookback
-from engine.clock import _session_day, _validated_et_opens
+from engine.clock import PeriodBar
 from engine.data import Candles
 from engine.sim import (
     CancelOrder,
@@ -70,7 +76,9 @@ from engine.sim import (
 from engine.sim._price_grid import round_order_level
 from engine.sim.simulator import _Bar, _validate_arrays
 
-type DamirEdgeHypothesis = Literal["H-055@R12", "H-055B@R12"]
+type DamirEdgeHypothesis = Literal[
+    "H-055@R12", "H-055B@R12", "H-055D1@R12", "H-055L@R12"
+]
 type DamirVariantHypothesis = Literal["H-055C@R12", "H-055R@R12"]
 type DamirRetestHypothesis = DamirEdgeHypothesis | DamirVariantHypothesis
 
@@ -79,13 +87,11 @@ _LEG_ATR = 2.0
 _DEPTH_ATR = 1.0
 _WINDOW_ROWS = 30
 _RACE_ROWS = 200
-_OUTAGE = timedelta(hours=72)
-_ET = ZoneInfo("America/New_York")
 
 
 @dataclass(frozen=True, slots=True, eq=False)
 class DamirRetestRun:
-    """One H1 card run, its box population, evidence and simulator result."""
+    """One edge-retest run, its box population, evidence and simulator result."""
 
     hypothesis: DamirEdgeHypothesis
     detection: DamirBoxDetection
@@ -97,6 +103,24 @@ class DamirRetestRun:
         """Return gap-free setups, orders and trades, including open positions."""
         orders = tuple(r.order for r in self.records if r.order is not None)
         return _gap_excluded(self.records, orders, self.sim)
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class DamirD1Run(DamirRetestRun):
+    """D1 execution candles and their inclusive original H1 source spans."""
+
+    hypothesis: Literal["H-055D1@R12"]
+    candles: Candles
+    d1_bars: tuple[PeriodBar, ...]
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class DamirLocationRun(DamirRetestRun):
+    """H1 execution with an auditable D1 location decision for each box."""
+
+    hypothesis: Literal["H-055L@R12"]
+    records: tuple[DamirLocationRecord, ...]
+    d1_bars: tuple[PeriodBar, ...]
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -130,26 +154,6 @@ def _gap_excluded(
         tuple(o for o in orders if not o.order_gap_span),
         tuple(trade for trade in trades if trade.setup_id in trade_ids),
     )
-
-
-@dataclass(frozen=True, slots=True)
-class _Timeline:
-    dates: NDArray[np.datetime64]
-    gaps: tuple[int, ...]
-
-    def spans_gap(self, start: int, end: int) -> bool:
-        return self.gaps[end] > self.gaps[start]
-
-
-def _timeline(candles: Candles) -> _Timeline:
-    opens = _validated_et_opens(candles)
-    dates = np.array([_session_day(open_) for open_ in opens], dtype="datetime64[D]")
-    # Convert each original open to UTC so clock changes do not alter elapsed time.
-    utc = (open_.replace(tzinfo=_ET).astimezone(UTC) for open_ in opens)
-    gaps = accumulate(
-        (end - start > _OUTAGE for start, end in pairwise(utc)), initial=0
-    )
-    return _Timeline(dates, tuple(gaps))
 
 
 def _leg_in(prepared: PreparedDamirInputs, box: DamirBox) -> DamirLegIn:
@@ -354,6 +358,8 @@ def _window(
     box: DamirBox,
     first: DamirBreak,
     config: SimConfig,
+    *,
+    include_sources: bool,
 ) -> DamirRetestWindow:
     candles = prepared.candles
     common = _break_window(prepared, box, first)
@@ -382,7 +388,7 @@ def _window(
         (row for row in rows if _midpoint_close(candles.close[row], midpoint, down)),
         None,
     )
-    window = DamirRetestWindow(
+    evidence = (
         common.last_observed_bar,
         common.initiative_extreme,
         common.initiative_passed,
@@ -398,6 +404,11 @@ def _window(
         common.raw_low,
         (),
         common.control_anchors,
+    )
+    window = (
+        DamirSourceWindow(*evidence, common.raw_high_bar, common.raw_low_bar)
+        if include_sources
+        else DamirRetestWindow(*evidence)
     )
     return replace(window, touches=_touches(candles, first, window, config))
 
@@ -476,46 +487,89 @@ def _break_fact(
     )
 
 
+def _edge_decision(
+    leg: DamirLegIn, first: DamirBreak | None, window: DamirRetestWindow | None
+) -> tuple[_Decision, bool]:
+    if first is None:
+        return _Decision("live_box", None), False
+    if window is None:
+        return _Decision("wrong_side", first.bar), False
+    decision = _decide(first, window)
+    if leg.passed is None:
+        return _Decision("leg_history", first.bar), False
+    leg_free = decision.reason == "armed"
+    if not leg.passed:
+        return _Decision("leg_size", first.bar), leg_free
+    return decision, leg_free
+
+
+def _edge_intent(
+    first: DamirBreak | None, window: DamirRetestWindow | None, decision: _Decision
+) -> CardIntent | None:
+    if decision.reason != "armed":
+        return None
+    assert first is not None and window is not None and decision.bar is not None
+    return CardIntent(
+        decision.bar,
+        first.direction,
+        "limit",
+        window.entry_level,
+        window.stop_level,
+        _RISK,
+        target_multiple=_TARGET_MULTIPLE,
+        pending_bars=first.window_end - decision.bar,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _RetestContext:
+    hypothesis: DamirEdgeHypothesis
+    config: SimConfig
+    time: _Timeline
+
+
+@overload
 def _record(
     prepared: PreparedDamirInputs,
     box: DamirBox,
-    config: SimConfig,
-    hypothesis: DamirEdgeHypothesis,
-    time: _Timeline,
+    context: _RetestContext,
+    location: DamirLocationEvidence,
+) -> DamirLocationRecord: ...
+
+
+@overload
+def _record(
+    prepared: PreparedDamirInputs,
+    box: DamirBox,
+    context: _RetestContext,
+    location: None = None,
+) -> DamirRetestRecord: ...
+
+
+def _record(
+    prepared: PreparedDamirInputs,
+    box: DamirBox,
+    context: _RetestContext,
+    location: DamirLocationEvidence | None = None,
 ) -> DamirRetestRecord:
     leg = _leg_in(prepared, box)
-    first = _break_fact(prepared, box, hypothesis)
-    start = leg.start_bar if leg.start_bar is not None else box.origin_bar
+    first = _break_fact(prepared, box, context.hypothesis)
+    include_sources = context.hypothesis in ("H-055D1@R12", "H-055L@R12")
+    window = (
+        _window(prepared, box, first, context.config, include_sources=include_sources)
+        if first is not None and first.side_eligible
+        else None
+    )
+    decision, leg_free = _edge_decision(leg, first, window)
+    if location is not None and not location.passed:
+        decision = replace(decision, reason="location_failed", bar=box.form_bar)
+        leg_free = False
     last = len(prepared.candles.ts) - 1
-    window = None
-    intent = None
-    leg_free = False
-    if first is None:
-        decision = _Decision("live_box", None)
-    elif not first.side_eligible:
-        decision = _Decision("wrong_side", first.bar)
-    else:
-        window = _window(prepared, box, first, config)
-        decision = _decide(first, window)
-        leg_free = leg.passed is not None and decision.reason == "armed"
-        if leg.passed is None:
-            decision = _Decision("leg_history", first.bar)
-        elif not leg.passed:
-            decision = _Decision("leg_size", first.bar)
-        elif decision.reason == "armed":
-            assert decision.bar is not None
-            intent = CardIntent(
-                decision.bar,
-                first.direction,
-                "limit",
-                window.entry_level,
-                window.stop_level,
-                _RISK,
-                target_multiple=_TARGET_MULTIPLE,
-                pending_bars=first.window_end - decision.bar,
-            )
     end = last if decision.bar is None else decision.bar
-    return DamirRetestRecord(
+    start = _span_start(leg, box, window if include_sources else None, end)
+    if location is not None and location.first_h1_index is not None:
+        start = min(start, location.first_h1_index)
+    evidence = (
         box,
         leg,
         first,
@@ -525,11 +579,16 @@ def _record(
         leg_free,
         decision.early_touch,
         decision.midpoint_veto,
-        intent,
+        _edge_intent(first, window, decision),
         None,
         start,
         end,
-        time.spans_gap(start, end),
+        context.time.spans_gap(start, end),
+    )
+    return (
+        DamirRetestRecord(*evidence)
+        if location is None
+        else DamirLocationRecord(*evidence, location)
     )
 
 
@@ -580,12 +639,12 @@ def _order_events(
     return placed, exits
 
 
-def _join_orders(
-    records: tuple[DamirRetestRecord, ...],
+def _join_orders[Record: DamirRetestRecord](
+    records: tuple[Record, ...],
     policy: _RetestPolicy,
     sim: SimResult[CardIntent],
     time: _Timeline,
-) -> tuple[DamirRetestRecord, ...]:
+) -> tuple[Record, ...]:
     placed, exits = _order_events(sim)
     updated = list(records)
     for outcome in sim.setup_outcomes:
@@ -655,8 +714,11 @@ def _variant_window_end(
     return _VariantDecision(reason, first.window_end)
 
 
-def _variant_span_start(
-    leg: DamirLegIn, box: DamirBox, window: DamirBreakWindow | None, end: int
+def _span_start(
+    leg: DamirLegIn,
+    box: DamirBox,
+    window: DamirBreakWindow | DamirRetestWindow | None,
+    end: int,
 ) -> int:
     start = leg.start_bar if leg.start_bar is not None else box.origin_bar
     if window is None:
@@ -678,7 +740,7 @@ def _variant_record(
     first = _break_fact(prepared, box, hypothesis)
     last = len(prepared.candles.ts) - 1
     if first is None:
-        start = _variant_span_start(leg, box, None, last)
+        start = _span_start(leg, box, None, last)
         return DamirVariantRecord(
             box,
             leg,
@@ -739,7 +801,7 @@ def _planned_variant(
         decision = _VariantDecision(reason, first.bar)
         end = first.bar
         plans.clear()
-    start = _variant_span_start(leg, inputs.box, window, end)
+    start = _span_start(leg, inputs.box, window, end)
     return DamirVariantRecord(
         inputs.box,
         leg,
@@ -849,6 +911,51 @@ def _run_variant(
     )
 
 
+def _simulate_retest[Record: DamirRetestRecord](
+    prepared: PreparedDamirInputs,
+    records: tuple[Record, ...],
+    context: _RetestContext,
+) -> tuple[tuple[Record, ...], SimResult[CardIntent]]:
+    policy = _RetestPolicy(records)
+    sim = run_policy(prepared.candles, policy, prepared.atr_values, context.config)
+    return _join_orders(records, policy, sim, context.time), sim
+
+
+def _run_location(
+    prepared: PreparedDamirInputs,
+    detection: DamirBoxDetection,
+    context: _RetestContext,
+    daily: _DailyInput,
+) -> DamirLocationRun:
+    d1 = prepare_damir_inputs(daily.candles)
+    location = _LocationIndex.build(daily, d1.atr_values, d1.swings)
+    records = tuple(
+        _record(prepared, box, context, location.query(box)) for box in detection.boxes
+    )
+    records, sim = _simulate_retest(prepared, records, context)
+    return DamirLocationRun(
+        "H-055L@R12", detection, records, sim, daily.closed_sessions
+    )
+
+
+@overload
+def run_damir_retest(
+    candles: Candles,
+    *,
+    hypothesis: Literal["H-055D1@R12"],
+    config: SimConfig | None = None,
+) -> DamirD1Run: ...
+
+
+@overload
+def run_damir_retest(
+    candles: Candles,
+    *,
+    hypothesis: Literal["H-055L@R12"],
+    config: SimConfig | None = None,
+) -> DamirLocationRun: ...
+
+
 @overload
 def run_damir_retest(
     candles: Candles,
@@ -876,26 +983,48 @@ def run_damir_retest(
     """Replay one H-055 hypothesis on raw H1 bid opens and OHLC prices.
 
     Use D-089 full ET costs by default. A supplied config may vary cost fields
-    only. Return immutable evidence with zero-based H1 rows and the simulation.
+    only, with vectors on the execution timeframe. Return immutable evidence
+    with zero-based execution rows. H-055D1 executes on closed D1 candles.
+    H-055L executes on H1 and includes a closed D1 location decision per box.
     Raise ValueError for invalid input, hypothesis, clock labels or config.
     """
-    if hypothesis not in ("H-055@R12", "H-055B@R12", "H-055C@R12", "H-055R@R12"):
+    if hypothesis not in (
+        "H-055@R12",
+        "H-055B@R12",
+        "H-055C@R12",
+        "H-055R@R12",
+        "H-055D1@R12",
+        "H-055L@R12",
+    ):
         raise ValueError(f"unsupported Damir retest hypothesis {hypothesis!r}")
-    prepared = prepare_damir_inputs(candles)
-    time = _timeline(candles)
+    daily = (
+        _build_daily(candles) if hypothesis in ("H-055D1@R12", "H-055L@R12") else None
+    )
+    execute_d1 = hypothesis == "H-055D1@R12"
+    execution = daily.candles if daily is not None and execute_d1 else candles
+    prepared = prepare_damir_inputs(execution)
+    time = (
+        _timeline(candles)
+        if daily is None
+        else _daily_timeline(candles, daily, execute_d1=execute_d1)
+    )
     if config is None:
-        config = card_sim_config(card_costs(candles, time.dates))
+        config = card_sim_config(card_costs(execution, time.dates))
     config = _resolve_card_sim_config(config, hypothesis)
     # Evidence reads per-row spreads before the simulator starts.
-    _validate_arrays(len(candles.ts), prepared.atr_values, config)
-    detection = detect_damir_boxes(candles, profile="first_break", prepared=prepared)
+    _validate_arrays(len(execution.ts), prepared.atr_values, config)
+    detection = detect_damir_boxes(execution, profile="first_break", prepared=prepared)
     if hypothesis == "H-055C@R12" or hypothesis == "H-055R@R12":
         return _run_variant(prepared, detection, hypothesis, config, time)
-    records = tuple(
-        _record(prepared, box, config, hypothesis, time) for box in detection.boxes
-    )
-    policy = _RetestPolicy(records)
-    sim = run_policy(candles, policy, prepared.atr_values, config)
-    return DamirRetestRun(
-        hypothesis, detection, _join_orders(records, policy, sim, time), sim
-    )
+    context = _RetestContext(hypothesis, config, time)
+    if hypothesis == "H-055L@R12":
+        assert daily is not None
+        return _run_location(prepared, detection, context, daily)
+    records = tuple(_record(prepared, box, context) for box in detection.boxes)
+    records, sim = _simulate_retest(prepared, records, context)
+    if hypothesis == "H-055D1@R12":
+        assert daily is not None
+        return DamirD1Run(
+            hypothesis, detection, records, sim, execution, daily.closed_sessions
+        )
+    return DamirRetestRun(hypothesis, detection, records, sim)
