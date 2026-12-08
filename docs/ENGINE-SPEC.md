@@ -1140,7 +1140,13 @@ break row, w for k+30, e for E's extreme row, and g for its confirmation.
   or above the bottom or an up-break close at or below the top ends C
   eligibility, including a gap through the box. An untouched cancellation
   can be followed by a distinct congestion while the break is eligible.
-  The first executable touch or T1 suppression spends the break.
+  The first executable touch of a resting C order spends the break,
+  including a fill, a busy skip, opposing resting touches or an
+  arbitration loss. T1 suppresses opposing new arms at the close. A
+  suppressed C arm ends its congestion at that close without placing
+  an order or spending the break. A later distinct congestion may
+  arm while the break is eligible. Existing resting orders and their
+  replacements are unaffected by new-arm T1.
 - H-055R trades against the break. The first actual close r inside the
   inclusive box on k+1 through w decides the opportunity. Require r ≥
   max(g, k+2), r > e, and the ratio of the close's distance back from

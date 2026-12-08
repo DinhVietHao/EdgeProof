@@ -11,7 +11,8 @@ from engine.cards import damir_box, damir_retest
 from engine.cards._damir_break_variants import _OrderPlan, _VariantPolicy
 from engine.cards._damir_retest_evidence import DamirVariantLevel, DamirVariantRecord
 from engine.cards._run import card_costs
-from engine.cards._swing import Pivot, swing_series
+from engine.cards._swing import Pivot, SwingSeries, swing_series
+from engine.cards.damir_box import DamirBox, DamirBoxCandidate, DamirBoxDetection
 from engine.cards.damir_retest import DamirVariantHypothesis, DamirVariantRun
 from engine.indicators import FloatArray, atr
 from engine.sim import run_policy
@@ -31,6 +32,7 @@ from .test_damir_retest import (
 
 _C: DamirVariantHypothesis = "H-055C@R12"
 _R: DamirVariantHypothesis = "H-055R@R12"
+_BREAK = _BREAK_FACT.bar
 _C_CONFIRM = 26
 _TERMINAL = _C_CONFIRM + 1
 _DOWN_TERMINAL: Bar = (9.22, 9.24, 9.21, 9.22)
@@ -140,6 +142,49 @@ def test_c_inside_close_is_inclusive(
     assert congestion.intent.direction == ("long" if reflected else "short")
     assert congestion.intent.entry_level == (90.8 if reflected else 9.2)
     assert congestion.intent.stop_level == (87.95 if reflected else 12.05)
+
+
+def test_c_entry_excludes_reference_wick(monkeypatch: pytest.MonkeyPatch) -> None:
+    rows = _rows()
+    rows[23] = (9.25, 9.5, 8.5, 9.25)
+    (congestion,) = _record(_run(monkeypatch, rows, _C)).congestions
+    assert congestion.first_inside_bar == 24
+    assert congestion.levels[0].rounded_entry == 9.2
+
+
+def test_c_ratio_includes_wick_before_confirmation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rows = _rows()
+    rows[22] = (9.25, 10.5, 9.25, 9.25)
+    (congestion,) = _record(_run(monkeypatch, rows, _C)).congestions
+    # The maximum high is on row 22, between E on 21 and confirmation on 23.
+    assert congestion.ratio == pytest.approx((10.5 - 8) / (26 - 21) / (4 / 3))
+
+
+def test_c_depth_failure_prevents_congestion_orders(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    case = _CaseInputs(atr_overrides=((_BREAK, 3),))
+    run = _run(monkeypatch, _rows(), _C, case)
+    record = _record(run)
+    assert record.window is not None and record.window.initiative_passed is False
+    assert record.congestions == ()
+    assert run.sim.events == ()
+
+
+def test_c_protective_stop_keeps_break_atr_on_replacement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    inputs = _CaseInputs(
+        atr_overrides=((_BREAK, 1.25), (_C_CONFIRM, 1.5), (_TERMINAL, 1.75))
+    )
+    (congestion,) = _record(_run(monkeypatch, _rows(), _C, inputs)).congestions
+    arm, replacement = congestion.levels[:2]
+    assert (arm.bar, replacement.bar) == (_C_CONFIRM, _TERMINAL)
+    assert arm.stop == replacement.stop == 12 + 0.05 * 1.25
+    assert arm.entry == 9.25 - 0.05 * 1.5
+    assert replacement.entry == 9.25 - 0.05 * 1.75
 
 
 @pytest.mark.parametrize("reflected", (False, True), ids=("down", "up"))
@@ -349,6 +394,15 @@ def test_r_failed_first_return_exhausts_even_when_later_ratio_would_pass(
     assert run.sim.events == ()
 
 
+def test_r_protective_stop_uses_return_atr(monkeypatch: pytest.MonkeyPatch) -> None:
+    rows = _rows()
+    rows[23] = _RETURN
+    case = _CaseInputs(atr_overrides=((_BREAK, 1.25), (23, 2)))
+    returned = _record(_run(monkeypatch, rows, _R, case)).first_return
+    assert returned is not None and returned.level is not None
+    assert returned.level.stop == 8 - 0.05 * 2
+
+
 @pytest.mark.parametrize(
     "case", ("fills", "no_next_bar", "gap_invalid", "atr_unavailable")
 )
@@ -396,12 +450,67 @@ def test_variants_t1_and_busy(busy: bool) -> None:
     policy.add(
         (1, 1), _BREAK_FACT, _OrderPlan((DamirVariantLevel(28, 9.2, 12, 9.2, 12, 5),))
     )
+    rows[29] = (9.25, 9.5, 9.2, 9.25)
     result = run_policy(candles(rows), policy, _atr(rows), _config())
-    assert policy.submissions == [(0, None), (1, 0)]
+    expected_submissions = [(0, None), (1, 0)]
+    if not busy:
+        expected_submissions.append((1, 1))
+    assert policy.submissions == expected_submissions
     kinds = [event.kind for event in result.setup_outcomes]
     assert kinds == (
-        ["filled", "skipped_busy"] if busy else ["both_sides", "both_sides"]
+        ["filled", "skipped_busy"] if busy else ["both_sides", "both_sides", "filled"]
     )
+
+
+def test_c_t1_suppression_allows_later_distinct_congestion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rows = _rows()
+    rows[5:19] = [(9, 12, 6, 9)] * 14
+    rows[19] = (9.25, 9.5, 9.25, 9.25)
+    rows[21] = (9.25, 9.5, 8, 9.25)
+    rows[22] = (9.25, 10, 9.25, 9.25)
+    rows[23] = (9.1, 9.1, 9, 9.1)
+    rows[28] = (9.55, 9.65, 9.3, 9.6)
+    rows[29] = (9.25, 9.6, 8, 8)
+    rows[33] = (9.25, 9.5, 9.2, 9.25)
+    down = DamirBoxCandidate(
+        7,
+        "rally",
+        (Pivot(12, 14, 15), Pivot(10, 15, 16), Pivot(12, 16, 17), Pivot(10, 17, 18)),
+        "admitted",
+    )
+    up = DamirBoxCandidate(
+        8,
+        "drop",
+        (Pivot(6, 14, 15), Pivot(8, 15, 16), Pivot(6, 16, 17), Pivot(8, 17, 18)),
+        "admitted",
+    )
+    boxes = (DamirBox(down, 1, 10, 12, 20, "down"), DamirBox(up, 1, 6, 8, 19, "up"))
+    swings = SwingSeries(
+        np.zeros(len(rows), dtype=np.int8),
+        np.zeros(len(rows), dtype=np.bool_),
+        (Pivot(6, 16, 18), Pivot(8, 21, 23)),
+        (Pivot(12, 18, 20), Pivot(10, 22, 24)),
+    )
+    monkeypatch.setattr(damir_box, "atr", lambda *_: _atr(rows))
+    monkeypatch.setattr(damir_box, "swing_series", lambda *_: swings)
+    detection = DamirBoxDetection("first_break", boxes, (down, up), 2, 2)
+    monkeypatch.setattr(damir_retest, "detect_damir_boxes", lambda *_, **__: detection)
+    run = damir_retest.run_damir_retest(candles(rows), hypothesis=_C, config=_config())
+    down_record, up_record = run.records
+    suppressed, later = down_record.congestions
+    for congestion in (suppressed, up_record.congestions[-1]):
+        assert congestion.order is not None and congestion.order.placement is None
+        outcome = congestion.order.outcome
+        assert (outcome.kind, outcome.bar) == ("both_sides", 27)
+        assert [level.bar for level in congestion.levels] == [27]
+    assert later.order is not None and later.order.placement is not None
+    assert (later.order.placement.bar, later.levels[0].rounded_entry) == (32, 9.2)
+    outcome = later.order.outcome
+    assert (outcome.kind, outcome.bar, outcome.price) == ("filled", 33, 9.2)
+    assert down_record.gap_end_bar == 33
+    assert up_record.gap_end_bar > 27
 
 
 def test_c_stop_touch_q_epsilon_and_tick(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -462,6 +571,23 @@ def test_variant_gap_view(monkeypatch: pytest.MonkeyPatch) -> None:
     assert _record(earlier).gap_start_bar == 2 and _record(earlier).gap_span
     assert earlier.gap_excluded.setups == ()
     assert earlier.gap_excluded.orders == ()
+
+
+@pytest.mark.parametrize(("hypothesis", "submit"), ((_C, 26), (_R, 23)))
+def test_variant_order_gap_includes_outage_after_submission(
+    monkeypatch: pytest.MonkeyPatch, hypothesis: DamirVariantHypothesis, submit: int
+) -> None:
+    rows = _rows()
+    if hypothesis == _C:
+        rows[27] = (9.25, 9.5, 9.2, 9.25)
+    else:
+        rows[23] = _RETURN
+    run = _run(monkeypatch, rows, hypothesis, _CaseInputs(gap_bar=submit + 1))
+    (order,) = _record(run).orders
+    assert order.placement is not None and order.placement.bar == submit
+    assert (order.outcome.kind, order.outcome.bar) == ("filled", submit + 1)
+    assert order.order_gap_span and order.trade_gap_span
+    assert run.gap_excluded.orders == ()
 
 
 @pytest.mark.parametrize("hypothesis", (_C, _R))

@@ -338,9 +338,9 @@ class _VariantPolicy:
                 self._pending[key] = event.setup_id
             if event.kind not in _TERMINAL_SETUP_KINDS:
                 continue
-            self._pending.pop(key, None)
-            # A simulator touch outcome or T1 uses up this break.
-            if event.kind not in ("cancelled", "expired"):
+            resting_setup = self._pending.pop(key, None)
+            # An opposing new submission has no resting order to touch.
+            if resting_setup is not None and event.kind not in ("cancelled", "expired"):
                 self._exhausted.add(key[0])
 
     def on_bar(

@@ -819,7 +819,7 @@ def _join_variant_order(
     runs[index] = replace(
         runs[index], levels=levels, cancel_reason=cancel, intent=intent, order=order
     )
-    if order.outcome.kind in ("cancelled", "expired"):
+    if order.placement is None or order.outcome.kind in ("cancelled", "expired"):
         return replace(record, congestions=tuple(runs))
     for later in range(index + 1, len(runs)):
         if runs[later].reason in ("armed", "no_next_bar"):
