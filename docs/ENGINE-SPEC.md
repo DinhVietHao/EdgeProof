@@ -1423,6 +1423,88 @@ V2, V3 and V4 decisions use exact rational arithmetic over the supplied net R va
   verdict's severity. Carry the ×2 SL/TP trade count and mean net R as report
   fields. The ×2 fields have no effect on any status.
 
+### @R12 verdict inputs and sample
+
+`engine.cards.batch2_verdicts(candles, inputs)` evaluates the fixed @R12
+family from supplied evidence and returns frozen verdicts in declaration
+order. Supply the full execution H1 candles, ×1 and ×2 closed-trade records,
+baseline tail counts, V5 outcomes, and the H-059 twin-P item. Fill indices
+refer to the execution H1 candles.
+
+- **V1 sample.** Use ×1 SL/TP closes whose entry-fill ET session date is in
+  `[2005-01-01, 2026-01-01)`. Map the fill bar with
+  [§10 Clock map and D1/W1/H4 bars](#10-clock-map-and-d1w1h4-bars).
+  An H1 open at or after 17:00 ET belongs to the following calendar date.
+  Setups and warm-up may use bars before the window. A fill in the window
+  keeps its actual exit, including exits after 2025. Open-at-end positions
+  are discarded. Use this sample for V1, V2, V3 and the H-059 hook.
+- **Trade validation.** Check every supplied ×1 and ×2 trade R before
+  window or exit-kind selection. NaN or either infinity raises
+  `ValueError` naming the hypothesis ID, zero-based fill bar and fill time.
+  A bad trade aborts evaluation of the whole family.
+- **V2 sample rule.** Apply the exact rules above to V1, using the supplied
+  binary64 R values as exact rationals. Every inconclusive V2, including
+  n = 0, carries reason `insufficient_data` and forces p used to 1. A
+  nonempty, nonpositive-mean V2 fails and keeps its ordinary baseline p.
+- **V3 yearly stability.** Check (a) uses complete years intersected with
+  2005–2025. At least eight years must each contain at least ten V1 trades
+  to test the positive-share rule, which passes at exactly 60%. Check (b)
+  pools every V1 trade with a session year in 2023–2025, including partial
+  years and years below the qualifying count. With fewer than ten pool
+  trades it is inconclusive. A pool mean at or below zero fails and a
+  positive mean passes. Each subcheck decides on its own data. Take the
+  worse status, including a failure alongside an inconclusive subcheck.
+  The existing exact arithmetic, year flags and gap rule apply.
+- **×2 cost stress.** Report the count and mean R of ×2 SL/TP fills in the
+  same session window. These fields have no effect on status.
+
+### @R12 family, book claim and verdict
+
+The declaration order is H-045@R12, H-045B@R12, H-045D@R12, H-045E@R12,
+H-046@R12, H-054A@R12, H-054B@R12, H-055@R12, H-055B@R12, H-055C@R12,
+H-055R@R12, H-055L@R12, H-055V@R12, H-055D1@R12, H-056@R12, H-056C@R12,
+H-056V@R12, H-058@R12, H-058V@R12 and H-059@R12. Missing, duplicate or
+extra IDs raise `ValueError`.
+
+- **V4 baseline and Holm.** Use M = 20, k = 2,000 and α = 0.05.
+  Validate each ID's baseline evidence before Holm. Completed replicates
+  and exceedances must be nonnegative integers, with exceedances at most
+  the number of completed replicates.
+
+  - A blocked baseline accepts any such replicate count regardless of
+    the inconclusive flag and forces p used to 1. A batch-2 block may
+    occur after replays.
+  - An unblocked, inconclusive baseline requires zero completed replicates
+    and zero exceedances and forces p used to 1. In §13 the baseline is
+    inconclusive when the card has no scored trade, so it skips draws.
+  - An ordinary baseline, with both flags false, requires exactly 2,000
+    completed replicates.
+
+  Invalid baseline evidence raises `ValueError` naming the hypothesis ID,
+  both flags and the replicate count. The whole family evaluation aborts
+  with no partial result. Compute raw p as the exact fraction
+  (1 + exceedances) / (1 + completed replicates), with denominator
+  (1 + 2,000) for an ordinary baseline. Use raw p unless a baseline rule
+  or an inconclusive V2 forces p used to 1. Apply the Holm rule above to all
+  20 IDs, with declaration order at ties and rejection at adjusted p ≤ 0.05.
+- **V5 book claim.** Supply a nonempty ordered tuple of parts with status
+  `pass`, `fail`, `inconclusive` or `report_only`, or supply the whole-claim
+  status `not_run` or `not_applicable`. Keep all parts and their evidence.
+  Among deciding parts take the worst status. A claim with all
+  `report_only` parts is `report_only`. A `not_run` claim is inconclusive.
+  H-045B@R12, H-055C@R12, H-055R@R12 and H-056C@R12 require
+  `not_applicable`. Every other ID rejects that status with `ValueError`.
+- **H-059 twin-P item.** H-059@R12 supplies the status of “mean net R
+  strictly above twin P” with optional evidence. Accept `pass`, `fail`,
+  `inconclusive` or `not_run`. The item is inconclusive when supplied as
+  `not_run` or when V2 is inconclusive. Supplying it for any other ID
+  raises `ValueError`. The verdict evaluates the supplied status.
+- **V6 card verdict.** Take the worst status of V2–V5 and the H-059 item
+  where applicable, in severity order `fail`, `inconclusive`, `pass`.
+  Exclude `report_only` and `not_applicable` V5 checks. Report every check at
+  the verdict's severity, including ties. A V3 or V5 failure decides the
+  verdict even when V2 is inconclusive.
+
 ## §15 Book-claim checks
 
 `engine.cards.card_book_claim(card, candles, root_seed=...)` evaluates one
@@ -1568,3 +1650,18 @@ The runner uses `card_costs` and `card_sim_config` at ×1 and applies
 directory. The reports contain no wall-clock or timing values, so
 identical inputs produce identical report bytes. Elapsed time appears
 only in the run log.
+
+### @R12 verdict renderers
+
+`engine.cards.render_batch2_json(verdicts)` and
+`engine.cards.render_batch2_markdown(verdicts)` serialize the @R12 verdicts
+in supplied order. Both use UTF-8, LF and a trailing newline. JSON uses
+sorted keys and round-trip floats. Markdown shows R and p with four decimals.
+
+Whenever V2 is inconclusive, its Markdown line uses the exact label
+“inconclusive — insufficient data” and the JSON sample has the reason
+`insufficient_data`. Include that label in the Markdown verdict sentence
+and carry the reason at card level in JSON when V2 is among the deciding
+checks. Ties count. A V3 or V5 failure leaves the V2 label and sample reason
+in place and decides the sentence on the failing checks. A JSON reason is
+`null` where it does not apply.
