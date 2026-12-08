@@ -3,9 +3,10 @@
 from bisect import bisect_right
 from collections import defaultdict
 from collections.abc import Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from math import isfinite
 
+from engine.cards._resting_target import _replace_improved_target
 from engine.cards._swing import Pivot
 from engine.cards.inputs import available_atr
 from engine.cards.live_zones import ZoneCandidate, filter_live_zones
@@ -15,9 +16,13 @@ from engine.cards.quasimodo import (
     QuasimodoCluster,
     QuasimodoDetection,
     QuasimodoFakeout,
+    QuasimodoFlipEvidence,
+    QuasimodoFlipGeometry,
+    QuasimodoFlipReadiness,
     QuasimodoPattern,
     QuasimodoRecord,
     QuasimodoRun,
+    QuasimodoVariantRecord,
     _fakeout_at_pivot,
 )
 from engine.sim import (
@@ -26,6 +31,7 @@ from engine.sim import (
     CardOrderAction,
     Direction,
     OrderEvent,
+    ReplaceOrder,
     SimConfig,
     run_policy,
 )
@@ -41,6 +47,7 @@ class _Decision:
     bar: int
     reason: str | None = None
     intent: CardIntent | None = None
+    geometry: QuasimodoFlipGeometry | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,7 +87,9 @@ def _incomplete_end(pattern: QuasimodoPattern, c2: int) -> _Decision | None:
     return None
 
 
-def _primary_rejection(pattern: QuasimodoPattern) -> _Decision | None:
+def _break_rejection(
+    pattern: QuasimodoPattern, hypothesis: Hypothesis
+) -> _Decision | None:
     completion = pattern.completion
     if completion is None:
         return None
@@ -89,7 +98,7 @@ def _primary_rejection(pattern: QuasimodoPattern) -> _Decision | None:
         return _Decision(bar, "atr_unavailable_clean_break")
     if not completion.clean:
         return _Decision(bar, "unclean_break")
-    if completion.ftr_bar is None:
+    if hypothesis == "H-045@R12" and completion.ftr_bar is None:
         reason = (
             "missing_ftr"
             if completion.ftr_missing_atr_bar is None
@@ -100,9 +109,19 @@ def _primary_rejection(pattern: QuasimodoPattern) -> _Decision | None:
 
 
 def _cancelled(
-    detection: QuasimodoDetection, pattern: QuasimodoPattern, bar: int
+    detection: QuasimodoDetection,
+    pattern: QuasimodoPattern,
+    bar: int,
+    *,
+    flip: bool = False,
 ) -> bool:
     close = detection.candles.close[bar]
+    if flip:
+        assert pattern.cluster is not None
+        pair = pattern.cluster.pair
+        return bool(
+            close > pair.top if pattern.side == "short" else close < pair.bottom
+        )
     if pattern.side == "short":
         return bool(close > pattern.head.price)
     return bool(close < pattern.head.price)
@@ -143,8 +162,98 @@ def _intent_at_arm(
     return _Decision(a, intent=intent)
 
 
+def _flip_readiness(
+    detection: QuasimodoDetection, pattern: QuasimodoPattern
+) -> QuasimodoFlipReadiness:
+    completion, cluster = pattern.completion, pattern.cluster
+    if completion is None or cluster is None or not cluster.width_valid:
+        return QuasimodoFlipReadiness(None, None, None)
+    a = (
+        max(cluster.strength_bar, completion.visible_bar)
+        if cluster.strength == "strong" and cluster.strength_bar is not None
+        else None
+    )
+    if a is None and cluster.strength_bar is not None:
+        return QuasimodoFlipReadiness(None, None, None)
+    b = completion.bar
+    horizon = len(detection.candles.ts) - 1
+    last = min(b + _ZONE_LIFE, horizon if a is None else a)
+    # Before activation, freshness is a raw structural test in bid units.
+    extremum = (
+        detection.candles.high if pattern.side == "short" else detection.candles.low
+    )
+    sign = 1 if pattern.side == "short" else -1
+    entry = sign * pattern.flip_level
+    for row in range(b + 1, last + 1):
+        if sign * extremum[row] >= entry:
+            return QuasimodoFlipReadiness(a, row, max(completion.visible_bar, row))
+    return QuasimodoFlipReadiness(a, None, None)
+
+
+def _flip_geometry(
+    detection: QuasimodoDetection, pattern: QuasimodoPattern, a: int
+) -> QuasimodoFlipGeometry:
+    assert pattern.completion is not None and pattern.cluster is not None
+    short = pattern.side == "short"
+    sign = 1 if short else -1
+    entry = sign * pattern.flip_level
+    _, top = pattern.cluster.pair._sell_bounds()
+    value = available_atr(detection.atr_values, a)
+    stop = None if value is None else top + _STOP_ATR * value
+    b = pattern.completion.bar
+    extremes = detection.candles.low if short else detection.candles.high
+    window = extremes[b : a + 1]
+    target_bar = b + int(window.argmin() if short else window.argmax())
+    target = float(extremes[target_bar])
+    return QuasimodoFlipGeometry(
+        a,
+        value,
+        None if stop is None else sign * stop,
+        target,
+        target_bar,
+        stop is not None and (not isfinite(stop) or not stop > entry),
+        not isfinite(target) or not entry > sign * target,
+    )
+
+
+def _flip_intent_at_arm(
+    detection: QuasimodoDetection, pattern: QuasimodoPattern, a: int, e: int
+) -> _Decision:
+    if _cancelled(detection, pattern, a, flip=True):
+        return _Decision(a, "close_cancel")
+    geometry = _flip_geometry(detection, pattern, a)
+    if geometry.invalid_target:
+        return _Decision(a, "no_positive_reward_target", geometry=geometry)
+    if geometry.stop_price is None:
+        return _Decision(a, "atr_unavailable_stop", geometry=geometry)
+    if geometry.invalid_stop:
+        return _Decision(a, "invalid_geometry", geometry=geometry)
+    if a + 1 == len(detection.candles.ts):
+        return _Decision(a, "no_next_bar", geometry=geometry)
+    intent = CardIntent(
+        a,
+        pattern.side,
+        "limit",
+        pattern.flip_level,
+        geometry.stop_price,
+        _RISK_FRACTION,
+        target_price=geometry.target_price,
+        pending_bars=e - a,
+    )
+    return _Decision(a, intent=intent, geometry=geometry)
+
+
+def _flip_veto(flip: QuasimodoFlipReadiness) -> _Decision | None:
+    bar = flip.raw_return_visible_bar
+    return None if bar is None else _Decision(bar, "stale_flip")
+
+
 def _prearm_decisions(
-    pattern: QuasimodoPattern, form: int, arm: int | None, life: _Decision
+    pattern: QuasimodoPattern,
+    form: int,
+    arm: int | None,
+    life: _Decision,
+    flip: QuasimodoFlipReadiness | None,
 ) -> list[_Decision]:
     # The first invalidating close ends the zone. Life wins a simultaneous
     # timeout. Structure excludes the arming row, whereas freshness includes it.
@@ -152,9 +261,12 @@ def _prearm_decisions(
     structure = pattern.structure_break_bar
     if structure is not None and (arm is None or structure < arm):
         decisions.append(_Decision(max(form, structure), "structure_broken"))
-    fresh = pattern.freshness_break_bar
-    if fresh is not None and (arm is None or fresh <= arm):
-        decisions.append(_Decision(max(form, fresh), "stale_zone"))
+    if flip is None:
+        fresh = pattern.freshness_break_bar
+        if fresh is not None and (arm is None or fresh <= arm):
+            decisions.append(_Decision(max(form, fresh), "stale_zone"))
+    elif veto := _flip_veto(flip):
+        decisions.append(replace(veto, bar=max(form, veto.bar)))
     return decisions
 
 
@@ -176,8 +288,8 @@ def _formed_plan(
 
     e = completion.bar + _ZONE_LIFE if completion is not None else 0
     life = incomplete_end or _Decision(max(form, e), "expired_before_arm")
-    decisions = _prearm_decisions(pattern, form, arm, life)
-    if hypothesis == "H-045@R12" and (reject := _primary_rejection(pattern)):
+    decisions = _prearm_decisions(pattern, form, arm, life, None)
+    if hypothesis == "H-045@R12" and (reject := _break_rejection(pattern, hypothesis)):
         decisions.append(replace(reject, bar=max(form, reject.bar)))
     decision = min(decisions, key=lambda item: item.bar)
     if arm is not None and arm < decision.bar:
@@ -195,8 +307,34 @@ def _formed_plan(
     return _Plan(zone, None, waiting)
 
 
+def _formed_flip_plan(
+    detection: QuasimodoDetection,
+    pattern: QuasimodoPattern,
+    zone: ZoneCandidate,
+    incomplete_end: _Decision | None,
+    flip: QuasimodoFlipReadiness,
+) -> _Plan:
+    form = zone.form_bar
+    completion = pattern.completion
+    e = completion.bar + _ZONE_LIFE if completion is not None else 0
+    arm = flip.bar if incomplete_end is None else None
+    life = incomplete_end or _Decision(max(form, e), "expired_before_arm")
+    decisions = _prearm_decisions(pattern, form, arm, life, flip)
+    if reject := _break_rejection(pattern, "H-045B@R12"):
+        decisions.append(replace(reject, bar=max(form, reject.bar)))
+    decision = min(decisions, key=lambda item: item.bar)
+    if arm is not None and arm < decision.bar:
+        decision = _flip_intent_at_arm(detection, pattern, arm, e)
+    if decision.bar < len(detection.candles.ts):
+        return _Plan(zone, decision, arm_bar=arm if arm == decision.bar else None)
+    return _Plan(zone, None, "awaiting_completion")
+
+
 def _plan(
-    detection: QuasimodoDetection, pattern: QuasimodoPattern, hypothesis: Hypothesis
+    detection: QuasimodoDetection,
+    pattern: QuasimodoPattern,
+    hypothesis: Hypothesis,
+    flip: QuasimodoFlipReadiness | None,
 ) -> _Plan:
     cluster = pattern.cluster
     if cluster is None:
@@ -221,23 +359,40 @@ def _plan(
         origin_bar=pattern.earliest_bar,
         setup_id=pattern.card_id,
     )
-    return _formed_plan(detection, pattern, zone, hypothesis, end)
+    return (
+        _formed_flip_plan(detection, pattern, zone, end, flip)
+        if flip is not None
+        else _formed_plan(detection, pattern, zone, hypothesis, end)
+    )
 
 
 def _earlier_rejection(
-    pattern: QuasimodoPattern, hypothesis: Hypothesis, before: int
+    pattern: QuasimodoPattern,
+    hypothesis: Hypothesis,
+    before: int,
+    flip: QuasimodoFlipReadiness | None,
 ) -> _Decision | None:
     # Eligibility can be settled before a cluster or its strength is visible.
     # Zone scheduling still applies already-known gates on the formation close.
     structure = pattern.structure_break_bar
-    primary = _primary_rejection(pattern) if hypothesis == "H-045@R12" else None
-    if structure is not None:
-        bar = max(pattern.card_id, structure)
-        if bar < before and (primary is None or bar <= primary.bar):
-            return _Decision(bar, "structure_broken")
-    if primary is not None and primary.bar < before:
-        return primary
-    return None
+    broken = (
+        _Decision(max(pattern.card_id, structure), "structure_broken")
+        if structure is not None
+        else None
+    )
+    fresh = None if flip is None else _flip_veto(flip)
+    recognition = (
+        None if hypothesis == "base" else _break_rejection(pattern, hypothesis)
+    )
+    return min(
+        (
+            item
+            for item in (broken, fresh, recognition)
+            if item is not None and item.bar < before
+        ),
+        key=lambda item: item.bar,
+        default=None,
+    )
 
 
 def _post_completion_swings(
@@ -292,10 +447,27 @@ def _last_history_bar(
 class _Setup:
     pattern: QuasimodoPattern
     plan: _Plan
+    flip: QuasimodoFlipReadiness | None
     formed: bool = False
     blocked: bool = False
     end_bar: int | None = None
     end_reason: str | None = None
+    replacements: list[ReplaceOrder] = field(default_factory=list)
+
+    def _flip_evidence(self, intent: CardIntent | None) -> QuasimodoFlipEvidence:
+        assert self.flip is not None
+        decision = self.plan.decision
+        geometry = None if decision is None or self.blocked else decision.geometry
+        target = None
+        row = None
+        if self.replacements:
+            last = self.replacements[-1]
+            target, row = last.target_price, last.bar
+        elif intent is not None and geometry is not None:
+            target, row = intent.target_price, geometry.target_bar
+        return QuasimodoFlipEvidence(
+            self.flip, geometry, tuple(self.replacements), target, row
+        )
 
     def record(
         self,
@@ -318,12 +490,19 @@ class _Setup:
             reason = "both_sides"
         n = len(detection.candles.ts)
         rejection = _earlier_rejection(
-            self.pattern, hypothesis, n if decided_at is None else decided_at
+            self.pattern, hypothesis, n if decided_at is None else decided_at, self.flip
         )
         if rejection is not None:
             assert intent is None
             reason, decided_at, arm = rejection.reason, rejection.bar, None
-        last = _last_history_bar(events[1] if placed else None, decided_at, n - 1)
+        terminal = (
+            next(
+                (event for event in events[1:] if event.kind in _TERMINAL_EVENTS), None
+            )
+            if placed
+            else None
+        )
+        last = _last_history_bar(terminal, decided_at, n - 1)
         swings = _post_completion_swings(detection, self.pattern, last)
         fakeouts = _record_fakeouts(detection, self.pattern, swings)
         at_arm = (
@@ -331,7 +510,7 @@ class _Setup:
             if arm is not None
             else ()
         )
-        return QuasimodoRecord(
+        common = (
             self.pattern,
             hypothesis,
             placed,
@@ -347,6 +526,18 @@ class _Setup:
             intent,
             events,
         )
+        if self.flip is not None:
+            return QuasimodoVariantRecord(
+                *common, self._flip_evidence(intent), terminal
+            )
+        return QuasimodoRecord(*common)
+
+
+def _setup(
+    detection: QuasimodoDetection, pattern: QuasimodoPattern, hypothesis: Hypothesis
+) -> _Setup:
+    flip = _flip_readiness(detection, pattern) if hypothesis == "H-045B@R12" else None
+    return _Setup(pattern, _plan(detection, pattern, hypothesis, flip), flip)
 
 
 class _QuasimodoPolicy:
@@ -354,8 +545,7 @@ class _QuasimodoPolicy:
         self.detection = detection
         self.hypothesis = hypothesis
         self.setups = tuple(
-            _Setup(pattern, _plan(detection, pattern, hypothesis))
-            for pattern in detection.patterns
+            _setup(detection, pattern, hypothesis) for pattern in detection.patterns
         )
         self.formations: dict[int, list[tuple[_Setup, ZoneCandidate]]] = defaultdict(
             list
@@ -387,13 +577,36 @@ class _QuasimodoPolicy:
                 self.resting.pop(event.setup_id, None)
                 self._end(setup, event.bar, event.reason or event.kind)
 
-    def _cancel_resting(self, bar: int) -> list[CardIntent | CardOrderAction]:
+    def _resting_actions(self, bar: int) -> list[CardIntent | CardOrderAction]:
         actions: list[CardIntent | CardOrderAction] = []
         for setup_id, setup in tuple(self.resting.items()):
-            if _cancelled(self.detection, setup.pattern, bar):
+            if _cancelled(
+                self.detection, setup.pattern, bar, flip=setup.flip is not None
+            ):
                 actions.append(CancelOrder(bar, setup_id))
                 self._end(setup, bar, "cancelled")
+            elif (
+                setup.flip is not None
+                and (action := self._replace_target(setup, setup_id, bar)) is not None
+            ):
+                actions.append(action)
         return actions
+
+    def _replace_target(
+        self, setup: _Setup, setup_id: int, bar: int
+    ) -> ReplaceOrder | None:
+        decision = setup.plan.decision
+        assert decision is not None and decision.intent is not None
+        intent = decision.intent
+        previous = setup.replacements[-1] if setup.replacements else intent
+        target = previous.target_price
+        assert target is not None
+        action = _replace_improved_target(
+            self.detection.candles, bar, setup_id, intent, target
+        )
+        if action is not None:
+            setup.replacements.append(action)
+        return action
 
     def _form(self, bar: int) -> None:
         batch = self.formations.get(bar)
@@ -422,7 +635,7 @@ class _QuasimodoPolicy:
         self, bar: int, events: Sequence[OrderEvent]
     ) -> Sequence[CardIntent | CardOrderAction]:
         self._consume(events)
-        orders = self._cancel_resting(bar)
+        orders = self._resting_actions(bar)
         due = self.decisions.get(bar, ())
         self._end_rejections(bar, due)
         self._form(bar)

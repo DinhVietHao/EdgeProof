@@ -18,12 +18,13 @@ from engine.sim import (
     CardIntent,
     Direction,
     OrderEvent,
+    ReplaceOrder,
     SimConfig,
     SimResult,
 )
 
 type Strength = Literal["strong", "weak", "unknown"]
-type Hypothesis = Literal["base", "H-045@R12"]
+type Hypothesis = Literal["base", "H-045@R12", "H-045B@R12"]
 
 _BAND_ATR = 0.25
 _WIDTH_ATR = 0.5
@@ -150,6 +151,51 @@ class QuasimodoRecord:
     post_completion_swings: tuple[tuple[Direction, Pivot], ...]
     intent: CardIntent | None
     events: tuple[OrderEvent, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class QuasimodoFlipReadiness:
+    """B readiness and first raw return, using zero-based observation rows."""
+
+    bar: int | None
+    raw_return_bar: int | None
+    raw_return_visible_bar: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class QuasimodoFlipGeometry:
+    """B arm ATR and initial unrounded levels in bid units.
+
+    Target row is the first row at the initial extreme. Stop and target
+    failures are independent. A missing stop ATR leaves the stop unknown.
+    """
+
+    stop_atr_bar: int
+    stop_atr: float | None
+    stop_price: float | None
+    target_price: float
+    target_bar: int
+    invalid_stop: bool
+    invalid_target: bool
+
+
+@dataclass(frozen=True, slots=True)
+class QuasimodoFlipEvidence:
+    """B-only evidence, with exact actions and the last submitted raw target."""
+
+    readiness: QuasimodoFlipReadiness
+    geometry: QuasimodoFlipGeometry | None
+    replacements: tuple[ReplaceOrder, ...]
+    target_price: float | None
+    target_bar: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class QuasimodoVariantRecord(QuasimodoRecord):
+    """Versioned variant evidence and the first placed-order terminal event."""
+
+    evidence: QuasimodoFlipEvidence
+    terminal: OrderEvent | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -402,7 +448,7 @@ def run_quasimodo(
     """
     from engine.cards._quasimodo_policy import _run_quasimodo
 
-    if hypothesis != "base" and hypothesis != "H-045@R12":
+    if hypothesis not in ("base", "H-045@R12", "H-045B@R12"):
         raise ValueError(f"unsupported Quasimodo hypothesis {hypothesis!r}")
     if detection.candles is not candles:
         raise ValueError("Quasimodo detection belongs to a different Candles instance")

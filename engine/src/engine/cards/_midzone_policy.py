@@ -5,6 +5,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from math import isfinite
 
+from engine.cards._resting_target import _replace_improved_target
 from engine.cards._run import _RISK_FRACTION
 from engine.cards._swing import DOWN, UNDEFINED, UP
 from engine.cards.live_zones import ZoneCandidate, filter_live_zones
@@ -172,39 +173,19 @@ class _MidzonePolicy:
                 self.resting.pop(event.setup_id, None)
                 self.active.pop(setup.observation.pair.c2_bar, None)
 
-    def _improved_target(self, setup: _Setup, bar: int) -> float | None:
-        intent = setup.intent
-        assert intent is not None
-        last = setup.replacements[-1] if setup.replacements else intent
-        target = last.target_price
-        assert target is not None
-        if intent.direction == "short":
-            low = float(self.candles.low[bar])
-            return low if low < target else None
-        high = float(self.candles.high[bar])
-        return high if high > target else None
-
     def _replacements(self, bar: int) -> list[ReplaceOrder]:
-        if bar + 1 >= self.length:
-            return []
         actions = []
         for setup_id, setup in self.resting.items():
             intent = setup.intent
-            assert intent is not None and intent.pending_bars is not None
-            remaining = intent.bar + intent.pending_bars - bar
-            if remaining <= 0:
-                continue
-            target = self._improved_target(setup, bar)
-            if target is None:
-                continue
-            action = ReplaceOrder(
-                bar,
-                setup_id,
-                entry_level=intent.entry_level,
-                stop_level=intent.stop_level,
-                target_price=target,
-                pending_bars=remaining,
+            assert intent is not None
+            last = setup.replacements[-1] if setup.replacements else intent
+            target = last.target_price
+            assert target is not None
+            action = _replace_improved_target(
+                self.candles, bar, setup_id, intent, target
             )
+            if action is None:
+                continue
             actions.append(action)
             setup.replacements.append(action)
         return actions

@@ -633,9 +633,9 @@ on binary64 values. Let A(i) be finite positive Wilder ATR(14) at row i
   or bearish c1 respectively. The types are 3A or 3B when high(c1) >
   high(c2), in the same colour order. Leave equal highs or a doji c1
   unclassified.
-- H-045@R12 (variant C) requires a clean break, an FTR witness and a
-  fakeout. The clean break opens above L and closes below L on b and
-  is a bearish Marubozu at A(b). An FTR witness is a positive-range row
+- H-045@R12 (variant C) and H-045B@R12 require a clean break. It opens
+  above L and closes below L on b and is a bearish Marubozu at A(b).
+  C also requires an FTR witness and a fakeout. An FTR witness is a positive-range row
   i strictly between j and b with high >= H − 0.25 × A(i) and an upper
   wick at least half its range. Use the first passing witness. A fakeout is
   a confirmed pivot high whose extreme row p is strictly after b, whose
@@ -850,7 +850,7 @@ from lifecycle selection.
 
 ### R12 card simulator configuration (D-137)
 
-The Quasimodo base, H-045@R12, Midzone H-046@R12 and H-054A/B@R12 runs
+The Quasimodo base, H-045@R12, H-045B@R12, Midzone H-046@R12 and H-054A/B@R12 runs
 require the [D-089 preset](#execution-costs-and-preset-d-089) for every
 non-cost field, including `gap_fill="at_open"`, `max_hold_bars=None`,
 `start_bar=0`, `stop_on_ruin=False` and `digits=2`. The default charges
@@ -906,8 +906,9 @@ and weak clusters. Empty input produces empty results.
 
 `run_quasimodo(candles, detection, *, hypothesis, config)` takes the same
 Candles instance and runs one independent lifecycle. Accept `"base"` for the
-reference population and `"H-045@R12"` for variant C. The base is a reference
-outside the hypothesis family. Other names raise `ValueError`. The run returns
+reference population, `"H-045@R12"` for variant C and `"H-045B@R12"` for the
+SR flip. The base is outside the hypothesis family. Other names raise
+`ValueError`. The run returns
 one record per triple with the hypothesis, formation and end rows, eligibility
 or suppression reason, fakeout and swing history, exact submitted levels and
 linked simulator events.
@@ -920,7 +921,7 @@ defining row. Use the HH confirmation row as the stable card ID.
   violating close, or on the head confirmation if replayed. A decisive C
   break or FTR veto is visible on the completion close. These decisions
   preserve the raw completion and cluster observations.
-- In both runs, `fakeouts_at_arm` contains the fakeouts confirmed through
+- In each run, `fakeouts_at_arm` contains the fakeouts confirmed through
   the arm row inclusive. `fakeouts_before_touch` contains those fakeouts
   and later confirmations strictly before the first executable touch. For
   an untouched order, include confirmations through its terminal row. For
@@ -948,11 +949,41 @@ defining row. Use the HH confirmation row as the stable card ID.
   Use 1% risk and fixed levels. Submit raw levels to `CardIntent` for
   [simulator rounding (D-130)](#r12-card-entries-d-117-d-120).
 - Submit every eligible order in formation-key order for life e − a, from
-  a+1 through e inclusive. A resting order with a close > HH is cancelled
-  from the next row. A touch on the cancel row takes precedence. Use actual
+  a+1 through e inclusive. Cancel a resting base or C order with a close
+  > HH from the next row. A touch on the cancel row takes precedence. Use actual
   simulator outcomes for touch and expiry and let the simulator arbitrate
   orders. T1 suppression ends those zones on that close without a second
   formation pass.
+
+#### H-045B SR flip (D-146)
+
+- Reuse confirmed QM and strong physical MPL observations, including the
+  completion bar's ATR. Require O[b] > F, C[b] < F and bearish Marubozu at
+  b, where F = L. FTR and fakeouts remain evidence for B.
+- B arms at a = max(k, b, f). Require high < F on b < i ≤ a and preserve
+  the first raw violation with visibility at max(k, b, i). The structure
+  veto remains high > HH on j < i < a. Overlap uses the closed physical
+  MPL interval even though B enters at F. Cancel on a close strictly
+  above the zone top, both at arm and while resting. Touch and ordinary
+  expiry precede resting close cancel.
+- Submit at raw F with stop = zone top + 0.05 × A(a), fixed through all
+  replacements, and target = min(low[b..a]). Use finite raw SL > F > TP.
+  Record `no_positive_reward_target` for invalid reward and
+  `invalid_geometry` for a bad stop, keeping both witnesses when both are
+  invalid. Record `no_next_bar` for an otherwise viable arm at the horizon.
+  Buy mirrors the sell rules with reflected bid prices and the physical
+  zone bottom. Executable price and geometry checks stay in the simulator.
+- At a surviving resting close u, use the same strict raw target improvement
+  and residual-life calculation as H-046. Replace for a new extreme only
+  when u < e and another row is observed. Close cancel takes precedence.
+  Keep the ID, raw entry, raw stop and risk, and reset priority to u even
+  when the rounded target stays on its original tick. The first touch sees
+  the target through the preceding row, and a fill fixes it.
+- Variant records extend the shared record with readiness, the first raw
+  return, arm geometry and ATR row, exact replacements, target provenance
+  and the first terminal event following placement. Replacement and
+  position-close events do not end a resting order's history. Horizon
+  cleanup retains its simulator event and leaves the logical zone end unset.
 
 ### H-046 mid-zone run (D-134)
 
@@ -980,7 +1011,8 @@ instance. Empty data produces empty results.
   subsequent eligible row. Pass the original raw entry and stop, the new
   target and `pending_bars=e−t` to `ReplaceOrder`. Keep the setup ID and reset
   time priority to t. A fill on j uses the extreme through j−1 and fixes
-  the target at the fill. There is no primary close-through cancellation.
+  the target at the fill. H-045B shares the target improvement and
+  residual-life calculation. There is no primary close-through cancellation.
 - The result retains both leg-in and leg-out extremes, witness closes,
   ATRs with their rows, strength and trend. Lifecycle records carry decision,
   formation, arm and end rows, exact intents and replacement actions, and

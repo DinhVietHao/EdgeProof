@@ -809,7 +809,7 @@ def test_empty_run_and_input_binding(hypothesis: str) -> None:
         qm.run_quasimodo(replace(source), detection, hypothesis=hypothesis)
 
 
-@pytest.mark.parametrize("hypothesis", ["H-045B@R12", "H-045D@R12", "H-045E@R12", "C"])
+@pytest.mark.parametrize("hypothesis", ["H-045D@R12", "H-045E@R12", "C"])
 def test_only_supported_hypotheses_can_run(hypothesis: str) -> None:
     source = bid_candles([], "short")
     with pytest.raises(ValueError, match="unsupported Quasimodo hypothesis"):
