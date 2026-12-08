@@ -9,5 +9,5 @@ dependencies = ["engine", "fastapi>=0.165.0", "uvicorn>=0.55.0"]
 engine = { workspace = true }
 
 [build-system]
-requires = ["uv_build>=0.13.10,<0.14"]
+requires = ["uv_build>=0.13.13,<0.14"]
 build-backend = "uv_build"
