@@ -36,6 +36,7 @@ _STATUS_ORDER = ("fail", "inconclusive", "pass")
 type VerdictStatus = Literal["pass", "fail", "inconclusive"]
 type BookClaimStatus = VerdictStatus | Literal["report_only", "not_run"]
 type VerdictCheck = Literal["V2", "V3", "V4", "V5"]
+type _HolmPValue = tuple[Fraction, float, bool, str]
 
 
 @dataclass(frozen=True, slots=True)
@@ -333,13 +334,16 @@ def _holm(
         p_values.append(
             (Fraction(1) if forced else exact_p, raw_p, forced, item.hypothesis_id)
         )
+    return _holm_results(p_values)
 
+
+def _holm_results(p_values: Sequence[_HolmPValue]) -> dict[str, HolmResult]:
     results = {}
     adjusted = Fraction()
     for rank, (p_used, raw_p, forced, hypothesis_id) in enumerate(
         sorted(p_values, key=lambda row: row[0]), start=1
     ):
-        adjusted = max(adjusted, min(Fraction(1), (len(inputs) - rank + 1) * p_used))
+        adjusted = max(adjusted, min(Fraction(1), (len(p_values) - rank + 1) * p_used))
         status: VerdictStatus = "pass" if adjusted <= _HOLM_ALPHA else "fail"
         results[hypothesis_id] = HolmResult(
             raw_p,
