@@ -7,6 +7,10 @@ from engine.cards._baseline import (
     CardBaselineResult,
     card_baseline,
 )
+from engine.cards._batch2_quasimodo import (
+    Batch2QuasimodoFamily,
+    build_batch2_quasimodo_inputs,
+)
 from engine.cards._batch2_report import render_batch2_json, render_batch2_markdown
 from engine.cards._batch2_sample import Batch2SampleRule
 from engine.cards._batch2_verdict import (
@@ -89,6 +93,7 @@ __all__ = [
     "Batch1Signals",
     "Batch2BaselineEvidence",
     "Batch2BookClaimPart",
+    "Batch2QuasimodoFamily",
     "Batch2SampleRule",
     "Batch2TwinPEvidence",
     "Batch2TwinPResult",
@@ -132,6 +137,7 @@ __all__ = [
     "assemble_validation_report",
     "batch1_signals",
     "batch2_verdicts",
+    "build_batch2_quasimodo_inputs",
     "card_baseline",
     "card_book_claim",
     "card_costs",

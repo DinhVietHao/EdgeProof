@@ -5,6 +5,7 @@ from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from math import isfinite
+from typing import Literal
 
 from engine.cards._quasimodo_variants import (
     _first_trigger,
@@ -44,6 +45,7 @@ from engine.sim import (
     OrderEvent,
     ReplaceOrder,
     SimConfig,
+    SimResult,
     run_policy,
 )
 
@@ -75,6 +77,7 @@ class _Branch:
     hypothesis: Hypothesis
     prior_highs: QuasimodoPriorHighs | None = None
     trigger_bars: _EngulfingBars | None = None
+    strength: Literal["strong", "weak"] = "strong"
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,7 +87,9 @@ class _Arm:
     trigger: QuasimodoTrigger | None = None
 
 
-def _cluster_rejection(cluster: QuasimodoCluster) -> _Decision | None:
+def _cluster_rejection(
+    cluster: QuasimodoCluster, strength: Literal["strong", "weak"] = "strong"
+) -> _Decision | None:
     if cluster.width_valid is None:
         return _Decision(cluster.visible_bar, "atr_unavailable_cluster")
     if not cluster.width_valid:
@@ -93,8 +98,8 @@ def _cluster_rejection(cluster: QuasimodoCluster) -> _Decision | None:
         return None
     if cluster.strength == "unknown":
         return _Decision(cluster.strength_bar, "atr_unavailable_follow_through")
-    if cluster.strength == "weak":
-        return _Decision(cluster.strength_bar, "weak_cluster")
+    if cluster.strength != strength:
+        return _Decision(cluster.strength_bar, f"{cluster.strength}_cluster")
     return None
 
 
@@ -152,6 +157,7 @@ def _cancelled(
     bar: int,
     *,
     flip: bool = False,
+    point_flip: bool = False,
 ) -> bool:
     close = detection.candles.close[bar]
     if flip:
@@ -160,9 +166,8 @@ def _cancelled(
         return bool(
             close > pair.top if pattern.side == "short" else close < pair.bottom
         )
-    if pattern.side == "short":
-        return bool(close > pattern.head.price)
-    return bool(close < pattern.head.price)
+    level = pattern.qml if point_flip else pattern.head.price
+    return bool(close > level if pattern.side == "short" else close < level)
 
 
 def _intent_at_arm(
@@ -180,26 +185,43 @@ def _intent_at_arm(
     final_row = a + 1 == len(candle.ts)
     if final_row and not validate_final_arm:
         return _Decision(a, "no_next_bar")
+    sign = 1 if pattern.side == "short" else -1
+    entry, _ = pattern.cluster.pair._sell_bounds()
+    decision = _limit_at_arm(
+        detection, pattern, a, e, (sign * entry, pattern.head.price)
+    )
+    if final_row and decision.intent is not None:
+        return _Decision(a, "no_next_bar")
+    return decision
+
+
+def _limit_at_arm(
+    detection: QuasimodoDetection,
+    pattern: QuasimodoPattern,
+    a: int,
+    e: int,
+    levels: tuple[float, float],
+) -> _Decision:
+    assert pattern.completion is not None
     value = available_atr(detection.atr_values, a)
     if value is None:
         return _Decision(a, "atr_unavailable_stop")
 
+    candle = detection.candles
     sign = 1 if pattern.side == "short" else -1
-    entry, _ = pattern.cluster.pair._sell_bounds()
-    stop = sign * pattern.head.price + _STOP_ATR * value
+    entry, stop_reference = levels
+    stop = sign * stop_reference + _STOP_ATR * value
     window = slice(pattern.completion.bar, a + 1)
     target = float(
         candle.low[window].min() if sign == 1 else -candle.high[window].max()
     )
-    if not isfinite(stop) or not isfinite(target) or not stop > entry > target:
+    if not isfinite(stop) or not isfinite(target) or not stop > sign * entry > target:
         return _Decision(a, "invalid_geometry")
-    if final_row:
-        return _Decision(a, "no_next_bar")
     intent = CardIntent(
         a,
         pattern.side,
         "limit",
-        sign * entry,
+        entry,
         sign * stop,
         _RISK_FRACTION,
         target_price=sign * target,
@@ -446,7 +468,7 @@ def _plan(
         if pattern.completion is not None:
             return _Plan(None, _Decision(pattern.completion.visible_bar, "no_cluster"))
         return _Plan(None, None, "awaiting_cluster")
-    if rejection := _cluster_rejection(cluster):
+    if rejection := _cluster_rejection(cluster, branch.strength):
         return _Plan(None, rejection)
     if cluster.strength_bar is None:
         return _Plan(None, None, "awaiting_follow_through")
@@ -557,6 +579,7 @@ class _Setup:
     end_bar: int | None = None
     end_reason: str | None = None
     replacements: list[ReplaceOrder] = field(default_factory=list)
+    point_flip: bool = False
 
     def _flip_evidence(self, intent: CardIntent | None) -> QuasimodoFlipEvidence:
         assert self.flip is not None
@@ -672,22 +695,16 @@ def _setup(
     return _Setup(pattern, _plan(detection, pattern, branch, flip), flip, branch)
 
 
-def _setups(
+def _branches(
     detection: QuasimodoDetection, hypothesis: Hypothesis
-) -> tuple[_Setup, ...]:
+) -> tuple[_Branch, ...]:
     if hypothesis == "H-045D@R12":
         sides = {
             side: tuple(pivot for kind, pivot in detection.pivots if kind == side)
             for side in ("short", "long")
         }
         return tuple(
-            _setup(
-                detection,
-                pattern,
-                _Branch(
-                    hypothesis, _prior_highs(detection, pattern, sides[pattern.side])
-                ),
-            )
+            _Branch(hypothesis, _prior_highs(detection, pattern, sides[pattern.side]))
             for pattern in detection.patterns
         )
     if hypothesis == "H-045E@R12":
@@ -700,21 +717,34 @@ def _setups(
             ),
         }
         return tuple(
-            _setup(
-                detection,
-                pattern,
-                _Branch(hypothesis, trigger_bars=bullish[pattern.side]),
-            )
+            _Branch(hypothesis, trigger_bars=bullish[pattern.side])
             for pattern in detection.patterns
         )
-    branch = _Branch(hypothesis)
-    return tuple(_setup(detection, pattern, branch) for pattern in detection.patterns)
+    return (_Branch(hypothesis),) * len(detection.patterns)
+
+
+def _setups(
+    detection: QuasimodoDetection, hypothesis: Hypothesis
+) -> tuple[_Setup, ...]:
+    return tuple(
+        _setup(detection, pattern, branch)
+        for pattern, branch in zip(
+            detection.patterns, _branches(detection, hypothesis), strict=True
+        )
+    )
 
 
 class _QuasimodoPolicy:
-    def __init__(self, detection: QuasimodoDetection, hypothesis: Hypothesis) -> None:
+    def __init__(
+        self,
+        detection: QuasimodoDetection,
+        setups: tuple[_Setup, ...],
+        *,
+        point_controls: bool = False,
+    ) -> None:
         self.detection = detection
-        self.setups = _setups(detection, hypothesis)
+        self.setups = setups
+        self.point_controls = point_controls
         self.formations: dict[int, list[tuple[_Setup, ZoneCandidate]]] = defaultdict(
             list
         )
@@ -747,16 +777,25 @@ class _QuasimodoPolicy:
 
     def _resting_actions(self, bar: int) -> list[CardIntent | CardOrderAction]:
         actions: list[CardIntent | CardOrderAction] = []
-        for setup_id, setup in tuple(self.resting.items()):
+        resting = self.resting.items()
+        ordered = (
+            sorted(resting, key=lambda item: _formation_key(item[1]))
+            if self.point_controls and len(resting) > 1
+            else tuple(resting)
+        )
+        for setup_id, setup in ordered:
             if _cancelled(
-                self.detection, setup.pattern, bar, flip=setup.flip is not None
+                self.detection,
+                setup.pattern,
+                bar,
+                flip=setup.flip is not None,
+                point_flip=setup.point_flip,
             ):
                 actions.append(CancelOrder(bar, setup_id))
                 self._end(setup, bar, "cancelled")
-            elif (
-                setup.flip is not None
-                and (action := self._replace_target(setup, setup_id, bar)) is not None
-            ):
+            elif (setup.flip is not None or setup.point_flip) and (
+                action := self._replace_target(setup, setup_id, bar)
+            ) is not None:
                 actions.append(action)
         return actions
 
@@ -849,6 +888,15 @@ def _formation_key(setup: _Setup) -> tuple[int, int, int]:
 def _run_quasimodo(
     detection: QuasimodoDetection, hypothesis: Hypothesis, config: SimConfig
 ) -> QuasimodoRun:
-    policy = _QuasimodoPolicy(detection, hypothesis)
+    policy = _QuasimodoPolicy(detection, _setups(detection, hypothesis))
     sim = run_policy(detection.candles, policy, detection.atr_values, config)
     return QuasimodoRun(hypothesis, policy.records(sim.events), sim)
+
+
+def _run_weak_base(
+    detection: QuasimodoDetection, config: SimConfig
+) -> SimResult[CardIntent]:
+    branch = _Branch("base", strength="weak")
+    setups = tuple(_setup(detection, pattern, branch) for pattern in detection.patterns)
+    policy = _QuasimodoPolicy(detection, setups)
+    return run_policy(detection.candles, policy, detection.atr_values, config)
