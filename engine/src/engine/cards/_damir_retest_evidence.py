@@ -23,6 +23,7 @@ type RetestReason = Literal[
     "unresolved",
     "no_next_bar",
     "location_failed",
+    "volume_static_failed",
     "armed",
 ]
 type RatioBand = Literal["slow", "middle", "fast"]
@@ -264,6 +265,117 @@ class DamirLocationRecord(DamirRetestRecord):
     """H1 retest evidence with the D1 observation shared by all its touches."""
 
     location: DamirLocationEvidence
+
+
+type DamirVolumeGateStatus = Literal[
+    "passed", "comparison_failed", "mean_unavailable", "ma20_unavailable"
+]
+type DamirVolumeEnd = Literal[
+    "early_touch",
+    "midpoint",
+    "window_end",
+    "submission_t1",
+    "resting_both_sides",
+    "filled",
+    "skipped_busy",
+    "gap_invalid",
+    "rejected",
+]
+type DamirVolumeCancel = Literal["midpoint", "volume_suspended"]
+type DamirVolumeEpisodeEnd = DamirVolumeEnd | Literal["volume_suspended", "horizon"]
+
+
+@dataclass(frozen=True, slots=True)
+class DamirVolumeGate:
+    """Volume in ticks over inclusive rows, compared with MA20 at the close row."""
+
+    first_bar: int
+    close_bar: int
+    value: float | None
+    ma20: float | None
+    status: DamirVolumeGateStatus
+
+    @property
+    def passed(self) -> bool:
+        """Return whether the required strict comparison passed."""
+        return self.status == "passed"
+
+
+@dataclass(frozen=True, slots=True)
+class DamirStaticVolume:
+    """A, formation and first-break comparisons, with the earliest source row."""
+
+    leg_in: DamirVolumeGate
+    base: DamirVolumeGate
+    break_bar: DamirVolumeGate | None
+    source_start_bar: int
+
+    @property
+    def failed(self) -> DamirVolumeGate | None:
+        """Return the first failed observation in close order."""
+        return next(
+            (
+                gate
+                for gate in (self.leg_in, self.base, self.break_bar)
+                if gate is not None and not gate.passed
+            ),
+            None,
+        )
+
+    @property
+    def passed(self) -> bool:
+        """Return whether all three static gates were observed and passed."""
+        return self.break_bar is not None and self.failed is None
+
+
+@dataclass(frozen=True, slots=True)
+class DamirVolumeEpisode:
+    """One submission and its terminal order join for a V logical setup.
+
+    A re-arm links the prior suspended simulator setup ID. Pending life on the
+    intent counts eligible row indices from the next row through nominal w.
+    """
+
+    logical_setup_id: int
+    intent: CardIntent
+    order: DamirRetestOrder
+    end_reason: DamirVolumeEpisodeEnd
+    rearmed_after: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class DamirVolumeTerminal:
+    """Definitive end of a V logical setup at a zero-based execution row."""
+
+    bar: int
+    reason: DamirVolumeEnd
+
+
+@dataclass(frozen=True, slots=True)
+class DamirVolumeRecord(DamirRetestRecord):
+    """Shared Edge evidence with volume gates and the V participation history.
+
+    Retest gate observations apply to the next row. Intent and order refer to
+    the first submission, and episodes include every submission and outcome.
+    no_next_bar is the final observed close of a viable arm or re-arm, if any.
+    """
+
+    volume: DamirStaticVolume
+    retest_gates: tuple[DamirVolumeGate, ...]
+    episodes: tuple[DamirVolumeEpisode, ...] = ()
+    ineligible_touches: tuple[DamirEdgeTouch, ...] = ()
+    terminal: DamirVolumeTerminal | None = None
+    no_next_bar: int | None = None
+
+    @property
+    def logical_setup_id(self) -> int:
+        """Return the box ID shared by all its simulator episodes."""
+        return self.box.candidate.setup_id
+
+    @property
+    def orders(self) -> tuple[DamirRetestOrder, ...]:
+        """Return all terminal order joins in submission order."""
+        return tuple(episode.order for episode in self.episodes)
 
 
 @dataclass(frozen=True, slots=True)

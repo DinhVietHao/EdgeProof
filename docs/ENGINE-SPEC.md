@@ -1305,6 +1305,50 @@ population and liveness.
   Include the H1 source start of the location lookback and any earlier
   witness extreme when tracing a record's gap span.
 
+### H-055V Damir volume run (D-140)
+
+Select `H-055V@R12` in `engine.cards.damir_retest.run_damir_retest`.
+H-055V uses the shared H1 first-break and Edge price rules. The run also
+returns `price_twin`, an independent H-055 simulation sharing the H1
+preparation, box population and execution costs.
+
+- Require tick volume with valid counts over the entire input series.
+  Prepare one volume snapshot per run and use the
+  [R12 volume rules](#r12-card-inputs). The result carries the label
+  “tick volume, single MT4 feed, broker unknown”. MA20 includes all
+  twenty counts ending at the stated row. The means below exclude
+  spikes using the exact integer comparison `20 × volume > 3 × sum20`.
+- At A's extreme require the mean on `[A−9,A] > MA20[A]`. At the
+  confirmation row f require the mean on `[A,f] < MA20[f]`. At the
+  first break k require the raw count `volume[k] > MA20[k]`, including
+  when the break bar is a spike. These decisions gate V participation
+  after the shared box admission and break recognition.
+- After price readiness, for each otherwise eligible row t require at
+  least one row in `[e+1,t−1]` and compare its prepared mean strictly
+  below `MA20[t−1]`, where e is E's extreme row. Equality fails every
+  volume gate. Unavailable MA20, unknown spike status or an empty mean
+  fails the corresponding gate.
+- The gate known at close t−1 applies to all of t. Process actual
+  resting touches on t before its close decisions. A failing gate
+  cancels a surviving order before the next observed eligible row.
+  A later pass may re-arm the same logical setup with a new simulator
+  ID and arm time, with pending life from the next row through w.
+  Continuous passes preserve the resting order and its priority.
+- T3 touches before price readiness consume the opportunity. After
+  price readiness, executable touches on volume-ineligible rows are
+  retained as evidence and leave the logical setup live. The strict
+  midpoint close and the end of w still apply during suspension. A
+  resting executable touch consumes the setup even on a skipped or
+  rejected fill. An opposing new submission suppressed by T1 also ends
+  its logical setup and has a distinct terminal reason.
+- At the final observed close, a volume change alone leaves an already
+  resting order to the simulator's horizon handling. Record
+  `no_next_bar` for an otherwise viable first arm or re-arm with a
+  legal next row beyond the data. Keep typed static and retest gates,
+  ineligible touches, episode links and terminal reasons. Gap flags
+  include the earliest defining volume lookback and each episode's own
+  observed span, including suppressed submissions.
+
 ### Execution costs and preset (D-089)
 
 `card_costs(candles, session_dates)` builds the ×1 costs using the dates
