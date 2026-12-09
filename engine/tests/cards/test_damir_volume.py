@@ -1,4 +1,4 @@
-"""R19/R20 volume predicates and episode life through the H1 run entry point."""
+"""Volume predicates, episode life and evidence through the H1 run entry point."""
 
 import pickle
 from dataclasses import dataclass, replace
@@ -17,6 +17,7 @@ from engine.cards._swing import Pivot, SwingSeries
 from engine.cards.damir_box import DamirBox, DamirBoxCandidate, DamirBoxDetection
 from engine.cards.damir_retest import DamirVolumeRun, run_damir_retest
 from engine.cards.inputs import PreparedVolumeSeries
+from engine.cost_stress import stressed_costs
 from engine.data import Candles
 from engine.indicators import FloatArray
 from engine.sim import CardIntent
@@ -43,7 +44,9 @@ _MIDPOINT: Bar = (9.25, 11.01, 9.25, 11.01)
 
 @dataclass(frozen=True, kw_only=True)
 class _Geometry:
-    pair: Literal["opposing_arm", "opposing_touch", "same_side"] | None = None
+    pair: (
+        Literal["opposing_arm", "opposing_touch", "same_side", "later_same_side"] | None
+    ) = None
     a_bar: int = _A
     e: Pivot = Pivot(8, _K + 1, _ARM)
     leg_atr: float = 1
@@ -101,6 +104,9 @@ def _input_boxes(case: _Geometry) -> tuple[DamirBox, ...]:
     first = _box(case.a_bar)
     if case.pair == "same_side":
         return first, _box(case.a_bar, setup_id=_ID + 1, bottom=12.5, top=14.5)
+    if case.pair == "later_same_side":
+        later = _box(case.a_bar, setup_id=_ID + 1, bottom=9)
+        return first, replace(later, end_bar=_T)
     if case.pair is not None:
         return first, _mirror_box(_box(case.a_bar, setup_id=_ID + 1), 18.5)
     return (first,)
@@ -112,6 +118,10 @@ def _pivots(case: _Geometry) -> tuple[tuple[Pivot, ...], tuple[Pivot, ...]]:
     if case.pair in ("opposing_arm", "opposing_touch"):
         up_arm = _ARM if case.pair == "opposing_arm" else _ARM + 1
         return (Pivot(6.5, s_bar, _K), case.e), (high, Pivot(10.5, _K + 1, up_arm))
+    if case.pair == "later_same_side":
+        later_start = Pivot(9.5, _ARM, _T)
+        later_end = Pivot(7.5, _T + 1, _T + 2)
+        return (case.e, later_end), (high, later_start)
     return (case.e,), (high,)
 
 
@@ -447,6 +457,59 @@ def test_r20_continuous_pass_keeps_oldest_same_side_priority(
     assert all(event.kind != "replaced" for event in run.sim.events)
 
 
+def test_r20_rearmed_same_side_order_takes_new_priority(
+    monkeypatch: pytest.MonkeyPatch, reflected: bool
+) -> None:
+    rows, volume = _rows(), _volumes()
+    # The later break and pivot leave the volume burst outside its retest mean.
+    volume[_T : _T + 2] = (47, 35)
+    rows[_T] = (8.75, 9.25, 7.75, 8.25)
+    rows[_T + 1] = (8.25, 8.5, 7.5, 8.25)
+    rows[_T + 2] = rows[_T + 3] = (8.25, 8.5, 8, 8.25)
+    touch_bar = _T + 4
+    # Both resting edges are 0.5 price units from the open.
+    rows[touch_bar] = (9.5, 10, 8.25, 8.25)
+    case = _Geometry(pair="later_same_side")
+    first, later = _run(_source(monkeypatch, reflected, rows, volume, case)).records
+    original, rearmed = first.episodes
+    (competitor,) = later.episodes
+    assert (original.end_reason, original.order.outcome.bar) == ("volume_suspended", _T)
+    assert (original.intent.bar, competitor.intent.bar, rearmed.intent.bar) == (
+        _ARM,
+        _T + 2,
+        _T + 3,
+    )
+    assert rearmed.rearmed_after == original.order.setup_id
+    assert (rearmed.end_reason, competitor.end_reason) == ("skipped_busy", "filled")
+    assert rearmed.order.outcome.bar == competitor.order.outcome.bar == touch_bar
+
+
+def test_r20_price_twin_matches_direct_run_at_stressed_costs(
+    monkeypatch: pytest.MonkeyPatch, reflected: bool
+) -> None:
+    rows, volume = _rows(), _volumes()
+    volume[_T] = 47
+    price_fill = _T + 1
+    rows[price_fill] = rows[price_fill + 1] = (10.45, 10.75, 9.25, 9.25)
+    rows[price_fill + 2] = (12.25, 12.5, 12, 12.25)
+    source = _source(monkeypatch, reflected, rows, volume)
+    base = _config(spread=0.30)
+    config = replace(base, costs=stressed_costs(base.costs))
+
+    run = run_damir_retest(source, hypothesis=_V, config=config)
+    direct = run_damir_retest(source, hypothesis=_PRICE, config=config)
+    twin = run.price_twin
+    (price_trade,) = direct.sim.trades
+    (volume_trade,) = run.sim.trades
+    assert (price_trade.fill_bar, volume_trade.fill_bar) == (price_fill, price_fill + 1)
+    assert twin.sim == direct.sim
+    assert (twin.hypothesis, twin.detection, twin.records) == (
+        direct.hypothesis,
+        direct.detection,
+        direct.records,
+    )
+
+
 def test_r23_resting_gap_invalid_consumes_and_falls_through(
     monkeypatch: pytest.MonkeyPatch, reflected: bool
 ) -> None:
@@ -616,3 +679,50 @@ def test_r24_final_close_failed_volume_is_a_known_veto(
     assert not record.retest_gates[-1].passed
     assert record.reason == "unresolved" and record.no_next_bar is None
     assert not record.episodes
+
+
+def test_r26_touch_evidence_includes_rows_after_fill(
+    monkeypatch: pytest.MonkeyPatch, reflected: bool
+) -> None:
+    rows, volume = _rows(), _volumes()
+    volume[_T] = 47
+    rows[_T + 1] = _OPEN_TOUCH
+    rows[_T + 2] = rows[_T + 4] = rows[_T + 6] = _TOUCH
+    record = _record(_source(monkeypatch, reflected, rows, volume))
+    assert record.terminal is not None
+    assert (record.terminal.reason, record.terminal.bar) == ("filled", _T + 2)
+    assert record.window is not None
+    assert tuple(touch.bar for touch in record.window.touches) == (
+        _T + 1,
+        _T + 2,
+        _T + 4,
+        _T + 6,
+    )
+    assert tuple(touch.bar for touch in record.ineligible_touches) == (_T + 1,)
+
+
+@pytest.mark.parametrize(("gap_hours", "flag"), ((73, True), (72, False)))
+def test_r27_gap_in_earliest_volume_spike_lookback(
+    monkeypatch: pytest.MonkeyPatch, reflected: bool, gap_hours: int, flag: bool
+) -> None:
+    rows = _rows()
+    rows[_T] = _TOUCH
+    source = _source(monkeypatch, reflected, rows, _volumes())
+    # The A−9 spike lookback spans a Friday-to-Monday gap with fixed UTC offsets.
+    start = _A - 28
+    gap_bar = start + 3
+    hour = np.timedelta64(1, "h")
+    times = np.datetime64("2024-12-06T03:00") + np.arange(len(rows)) * hour
+    times[gap_bar:] += (gap_hours - 1) * hour
+
+    run = _run(replace(source, ts=times))
+    (record,) = run.records
+    assert (record.gap_start_bar, record.volume.source_start_bar, record.gap_span) == (
+        start,
+        start,
+        flag,
+    )
+    (episode,) = record.episodes
+    assert episode.order.order_gap_span is flag
+    (price,) = run.price_twin.records
+    assert price.gap_start_bar == _A - 9 and not price.gap_span
