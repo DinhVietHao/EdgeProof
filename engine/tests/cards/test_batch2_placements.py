@@ -238,6 +238,29 @@ def test_b_control_touch_precedes_qml_cancel_and_close_cancel_precedes_replace(
 
 
 @pytest.mark.parametrize("side", SIDES)
+def test_resting_close_actions_follow_formation_order(side: Direction) -> None:
+    improvement: Bar = (99, 99.25, 97, 99)
+    detection = _tape(bid_candles([_QUIET] * 4 + [improvement, _QUIET], side))
+    older = _scheduled(
+        _Scheduled(0, 0, 3, side, shoulder=102, target=98.5, hypothesis=_FLIP)
+    )
+    younger = _scheduled(
+        _Scheduled(1, 1, 2, side, shoulder=101, target=97.5, hypothesis=_FLIP)
+    )
+
+    replay = _replay_controls(detection, (younger, older), PRESET)
+
+    assert [item.origin.card_id for item in replay.placements] == [1, 0]
+    first_events = replay.sim.events[:4]
+    assert [(event.kind, event.bar, event.setup_id) for event in first_events] == [
+        ("placed", 2, 0),
+        ("placed", 3, 1),
+        ("replaced", 4, 1),
+        ("replaced", 4, 0),
+    ]
+
+
+@pytest.mark.parametrize("side", SIDES)
 def test_target_replace_resets_priority_with_the_same_simulator_setup_id(
     side: Direction,
 ) -> None:
@@ -374,6 +397,19 @@ def test_placement_dates_follow_fills_and_original_submissions(
     )
     if case.exit is not None:
         assert sim.trades[0].exits[-1].bar == case.exit
+
+
+@pytest.mark.parametrize("side", SIDES)
+def test_placement_join_includes_the_first_scoring_date(side: Direction) -> None:
+    detection = _tape(bid_candles([_QUIET, _TOUCH, _QUIET], side))
+    plan = _scheduled(_Scheduled(11, 0, 0, side))
+    replay = _replay_controls(detection, (plan,), PRESET)
+    (placement,) = replay.placements
+    assert (placement.submission_bar, placement.fill_bar) == (0, 1)
+
+    dates = np.array(["2004-12-31", "2005-01-01", "2005-01-01"], dtype="datetime64[D]")
+    credited = _credited_ids(replay.placements, _PlacementWindow.from_dates(dates))
+    assert credited[SIDES.index(side)] == frozenset({11})
 
 
 def test_placement_join_rejects_actual_positions_without_a_fill_event() -> None:

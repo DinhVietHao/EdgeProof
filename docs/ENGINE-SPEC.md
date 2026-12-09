@@ -1547,11 +1547,12 @@ median, root seed and k.
 
 ### H-045 @R12 Baseline B
 
-Build each side's pool from armable full-tape control plans before joint
-execution. Include a plan when the observed rows from its arm through the
-earlier of its life end or the data horizon intersect the ET scoring window.
-Order each side by (arm, shoulder extreme row, head confirmation row).
-Distinct triples can have the same arm.
+Use the arm row as the signal in each primary run and its controls. Apply
+no trend filter or lag matching. Build each side's pool from armable
+full-tape control plans before joint execution. Include a plan when the
+observed rows from its arm through the earlier of its life end or the data
+horizon intersect the ET scoring window. Order each side by (arm, shoulder
+extreme row, head confirmation row). Distinct triples can have the same arm.
 
 Draw the ×1 primary's eligible placed count on each side. Start
 `SeedSequence(root_seed).spawn(2000)` independently for each ID with the
@@ -1567,9 +1568,13 @@ blocks the ID and preserves its completed child prefix and shortage evidence.
 Use V1 windowed closed trades for the primary and replay means. Compare
 supplied binary64 returns as exact rationals and count ties in the upper
 tail. An adequate replay with an empty sample uses positive infinity
-for the comparison. Resolve empty primary V1 first as unblocked and
-inconclusive with zero replicates. A shortage with nonempty primary V1 is
-blocked with the actual completed replicate and upper-tail counts.
+for the comparison.
+
+For empty primary V1, skip draws and return zero upper-tail and replicate
+counts with `blocked=false` and `inconclusive=true`. Raise a ledger error
+if a scored primary V1 trade has no eligible placement. For a shortage
+with nonempty primary V1, return the actual completed replicate and
+upper-tail counts with `blocked=true` and `inconclusive=false`.
 
 ## §14 Card verdicts
 
@@ -1829,16 +1834,19 @@ open snapshots. Measure a symmetric target on the D-130 grid from the
 rounded fill and original executable stop. Scan 200 observed rows starting
 on the fill row, and use the executable bid for long exits and ask for
 short exits. Include later years where the tape supplies the rows. Exclude
-an incomplete window before testing touches. At the first touch, assign
-a simultaneous stop and target to S5 and to the adverse outcome. A window
-with neither touch is a case with no success.
+an incomplete window before testing touches. At the first touch, assign a
+simultaneous stop and target to S5 and to the adverse outcome. A window
+with neither touch is a case with no success. Record the horizon exclusion
+count and case denominator for each side of every population.
 
 For C, D and E the deciding parts are strong versus weak and strong versus
 cluster-free base, in that order. Pool the two sides and require at least
 30 cases in each group of a comparison. Compare shares by integer
 cross-products with strict greater-than. Equality fails. C appends C
 versus the strong base and D appends D versus C as `report_only` parts
-using the same race and floor with their actual ×1 populations.
+using the same race and floor with their actual ×1 populations. Carry
+the per-side sizes of both groups and the descriptive comparison status
+(`pass`, `fail` or `inconclusive`) alongside each part's populations.
 
 B's V5 is `not_applicable`. Its companion raw hold comparison uses the
 same strong MPL and QM prerequisites for both cohorts. The single-break
@@ -1846,12 +1854,20 @@ group requires the clean completion close. The multi-bar group requires
 an initial through-F wick b with open above F and close at or above F,
 followed by the first later close s below F within the original life.
 Set s = b for the single break. At readiness r = max(k, f, s), require
-r < b + 50, valid pre-arm structure, no raw F return on s < i ≤ r and
-no close beyond the physical far edge. Take the first raw return to F on
+r < b + 50, valid pre-arm structure and no raw F return on s < i ≤ r.
+Cancel on a close beyond the physical far edge at readiness and on every
+waiting close before the return. Take the first raw return to F on
 r < u ≤ b + 50, with touch before a same-row close cancel. Use u's ET
 date and require the full three observed rows u…u+2. A close strictly
-below F on any of these rows is a sell hold. Mirror buys, pool both
-sides, and use the same case floor and strict comparison.
+below F on any of these rows is a sell hold. Count one independent raw
+case per qualifying triple. Mirror buys, pool both sides, and use the
+same case floor and strict comparison.
+
+Keep Baseline A, the gap-excluded view and timeframe sensitivities
+report-only and outside the binding Baseline B and V5 checks. Use the full
+data horizon for the primary and control runs. Derive the gap-excluded
+view from the same run and show both denominators. Flag gaps longer than
+72 elapsed hours from the earliest row used by the setup through its exit.
 
 ## §16 Validation report
 

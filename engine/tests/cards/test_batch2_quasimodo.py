@@ -60,6 +60,27 @@ from .test_quasimodo_variants import (
 
 C, B, D, E = family._HYPOTHESES
 
+_C_PAD: Bar = (100.9, 101.25, 100.75, 100.9)
+_C_ATR_WARMUP = (_C_PAD,) * 14
+_C_SETUP_ROWS: tuple[Bar, ...] = (
+    _C_PAD,
+    ROWS[1],
+    _C_PAD,
+    ROWS[3],
+    _C_PAD,
+    *ROWS[5:7],
+    (102, 102.125, 101, 101.95),
+    (102.1, 102.125, 100.15, 100.15),
+    (100.4, 100.5, 97.5, 97.5),
+    # Give H-001 three post-break bars before the fakeout high.
+    QUIET,
+    QUIET,
+    QUIET,
+    ROWS[11],
+    ROWS[12],
+    QUIET,
+)
+
 
 def _sign(side: Direction) -> int:
     return 1 if side == "short" else -1
@@ -238,6 +259,24 @@ def test_c_control_uses_clean_ftr_and_first_known_fakeout(
 
 
 @pytest.mark.parametrize("side", SIDES)
+def test_control_pool_orders_actual_plans_by_arm_and_triple(side: Direction) -> None:
+    source = bid_candles(_C_ATR_WARMUP + _C_SETUP_ROWS * 3, side)
+    prepared = family._prepare_family(source)
+    detection = replace(prepared.detection, patterns=prepared.detection.patterns[::-1])
+
+    pool = family._draw_pool(_control_plans(detection, C), prepared.window)
+    plans = pool.long if side == "long" else pool.short
+
+    assert [
+        (plan.intent.bar, plan.zone.origin_bar, plan.zone.setup_id) for plan in plans
+    ] == [
+        (28, 15, 22),
+        (44, 31, 38),
+        (60, 47, 54),
+    ]
+
+
+@pytest.mark.parametrize("side", SIDES)
 def test_b_control_targets_f_and_replaces_before_the_first_touch(
     monkeypatch: pytest.MonkeyPatch, side: Direction
 ) -> None:
@@ -368,6 +407,15 @@ def _pool() -> family._SidePlans:
     )
 
 
+def test_child_draw_schedules_selected_indices_in_pool_order() -> None:
+    (child,) = np.random.SeedSequence(2026).spawn(1)
+    # The child draws indices (3, 0, 1) for longs and (2, 4, 1, 3) for shorts.
+    draw = family._draw(np.random.default_rng(child), _pool(), (3, 4))
+
+    assert tuple(plan.zone.setup_id for plan in draw.long) == (10, 11, 13)
+    assert tuple(plan.zone.setup_id for plan in draw.short) == (21, 22, 23, 24)
+
+
 def test_seeded_replicates_draw_sides_in_order_and_replenish_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -480,6 +528,30 @@ def test_baseline_routes_empty_short_and_scored_samples_and_compares_exactly(
     )
     assert ordinary == Batch2BaselineEvidence(2, 3)
     assert len(diagnostics.completed) == 3 and diagnostics.shortage is None
+
+
+@pytest.mark.parametrize("side", SIDES)
+def test_primary_draw_request_counts_eligible_never_filled_placements(
+    side: Direction,
+) -> None:
+    touch: Bar = (100, 104, 96, 97)
+    rows = (
+        _C_ATR_WARMUP
+        + _C_SETUP_ROWS[:-1]
+        + (touch,)
+        + (QUIET,) * 30
+        + _C_SETUP_ROWS
+        + (QUIET,) * 50
+    )
+    prepared = family._prepare_family(bid_candles(rows, side))
+    primary = family._primary_runs(prepared, C)
+    placements = _primary_placements(primary.x1)
+    placement_rows = [(item.submission_bar, item.fill_bar) for item in placements]
+    assert placement_rows == [(28, 29), (74, None)]
+
+    sample = family._primary_sample(prepared, primary, placements)
+    assert sample.score is not None
+    assert sample.requested == ((2, 0) if side == "long" else (0, 2))
 
 
 @pytest.mark.parametrize("cost_x2", [False, True])
@@ -710,7 +782,10 @@ def test_c_and_d_report_only_parts_follow_the_two_deciding_parts() -> None:
 
 
 @pytest.mark.parametrize("side", SIDES)
-@pytest.mark.parametrize("kind", ["single", "multi", "weak_single", "gap"])
+@pytest.mark.parametrize(
+    "kind",
+    ["single", "multi", "weak_single", "gap", "multi_gap_open", "multi_equal_open"],
+)
 def test_b_hold_uses_clean_and_multibar_breaks_with_the_raw_return_clock(
     monkeypatch: pytest.MonkeyPatch, side: Direction, kind: str
 ) -> None:
@@ -720,6 +795,8 @@ def test_b_hold_uses_clean_and_multibar_breaks_with_the_raw_return_clock(
         "multi": (100.4, 100.5, 98.9, 100),
         "weak_single": (100.4, 101, 98.9, 99.9),
         "gap": (99.8, 100.1, 98.9, 99.9),
+        "multi_gap_open": (99.8, 100.5, 98.9, 100),
+        "multi_equal_open": (100, 100.5, 98.9, 100),
     }[kind]
     rows[10] = (99.75, 99.9, 98.7, 99.75)
     rows[11] = (99.8, 100.0, 99.5, 99.8)
