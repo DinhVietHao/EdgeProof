@@ -1042,6 +1042,38 @@ touch or ordinary expiry takes precedence over a resting close cancel.
 Variant records link the first terminal event after placement and use the
 shared history cutoffs. Buy applies the reflected rules above.
 
+#### H-045 @R12 cluster-free controls
+
+Use every consecutive strict QM triple detected from raw bid candles. Keep
+the head confirmation as the setup ID and the shoulder as the formation
+origin. A completed QM is visible at v = max(k, b). The control branches use
+their clean break, FTR, prior highs and fakeout rules with the QML substituted
+for the physical zone. C and D arm at the later of v and the first eligible
+fakeout confirmation. E uses its first decisive trigger at or after v, with a prior
+confirmation for its anchor. B requires the clean break and arms at v.
+The cluster-free base claim cohort also arms at v and uses the base rules.
+Engulfing-pair evidence and follow-through do not enter the control gates.
+
+Require finite positive ATR and positive raw range on the arm row a. Veto
+structure breaks on j < i < a and raw QML touches on b < i ≤ a.
+B also vetoes raw F returns on b < i ≤ a. Require a < b + 50 and a following
+observed row. For a sell, submit a QML limit, stop at HH + 0.05 × ATR(a),
+and target at the lowest low on b…a. Cancel on a close above HH.
+For B, submit at F with a stop at QML + 0.05 × ATR(a) and cancel on a close
+above QML. B improves the raw target on surviving closes, replacing within
+the remaining life and preserving the simulator setup ID. A touch uses the
+target in force before that row. Require finite strict sell geometry
+SL > entry > target and mirror prices and inequalities for buys.
+
+Each selected armable control forms a D-131 point [QML, QML] at v in
+its own replay. Exact same-side equality overlaps even while the older
+point is waiting to arm. Use formation order (v, h, k). Retire old points
+at their first executable touch, expiry or cancellation before admitting
+new points. Queue arms and actions in formation order within their close
+phase. T1 suppression consumes the point, with no second admission on
+that close. Keep the card simulator's quote, grid, fill, sizing, cost and
+position rules. Touch and expiry precede a surviving order's close cancel.
+
 ### H-046 mid-zone run (D-134)
 
 `engine.cards.midzone.detect_midzone(candles)` returns immutable recognition
@@ -1513,6 +1545,32 @@ signal counts by side, blocked and inconclusive flags, replicate scores
 and closed, placed and busy-skipped counts, exceedance count, p,
 median, root seed and k.
 
+### H-045 @R12 Baseline B
+
+Build each side's pool from armable full-tape control plans before joint
+execution. Include a plan when the observed rows from its arm through the
+earlier of its life end or the data horizon intersect the ET scoring window.
+Order each side by (arm, shoulder extreme row, head confirmation row).
+Distinct triples can have the same arm.
+
+Draw the ×1 primary's eligible placed count on each side. Start
+`SeedSequence(root_seed).spawn(2000)` independently for each ID with the
+explicit root. The reproducibility root is 2026. For each child use one
+`default_rng`, draw long first and short second without replacement, and
+sort each side's selected indices before scheduling. Replay the bundle at
+×1 and join actual placements and fills by simulator setup ID. If a side
+is short, keep credited selections and draw from unused candidates on the
+short sides with the same generator. Replay that whole bundle once. An
+undersized pool, exhausted replenishment capacity or a second shortage
+blocks the ID and preserves its completed child prefix and shortage evidence.
+
+Use V1 windowed closed trades for the primary and replay means. Compare
+supplied binary64 returns as exact rationals and count ties in the upper
+tail. An adequate replay with an empty sample uses positive infinity
+for the comparison. Resolve empty primary V1 first as unblocked and
+inconclusive with zero replicates. A shortage with nonempty primary V1 is
+blocked with the actual completed replicate and upper-tail counts.
+
 ## §14 Card verdicts
 
 `engine.cards.card_verdicts(candles, family, inputs)` evaluates one ordered
@@ -1589,6 +1647,14 @@ refer to the execution H1 candles.
   Setups and warm-up may use bars before the window. A fill in the window
   keeps its actual exit, including exits after 2025. Open-at-end positions
   are discarded. Use this sample for V1, V2, V3 and the H-059 hook.
+- **H-045 placed count (D-152).** Join real placements and fills by stable
+  simulator setup ID. A fill uses its own ET session date, including a
+  position still open at the data horizon. A never-filled order uses its
+  original submission bar's ET session date. Apply the V1 window to that
+  date. An expiry, close cancel, rejected touch, resting conflict or busy
+  touch can therefore credit an originally placed order. An order
+  suppressed at submission has no placement. Replacements preserve one
+  placement and the original submission date.
 - **Trade validation.** Check every supplied ×1 and ×2 trade R before
   window or exit-kind selection. NaN or either infinity raises
   `ValueError` naming the hypothesis ID, zero-based fill bar and fill time.
@@ -1748,6 +1814,44 @@ hit is a failure.
 ### H-044B Growing pullbacks
 
 Return `report_only` without evaluating candles.
+
+### H-045 @R12 Quasimodo
+
+Run the physical base twice at ×1 on the full tape for the common strong
+and weak MPL cohorts. Each uses the selected first pair with valid width,
+its actual follow-through close and the base geometry, readiness and
+lifecycle. Unknown width or follow-through supplies no case.
+Run the full cluster-free base at QML independently, with the base head
+stop, fixed target and D-131 point lifecycle.
+
+Use actual fills with entry dates in the V1 window, including eligible
+open snapshots. Measure a symmetric target on the D-130 grid from the
+rounded fill and original executable stop. Scan 200 observed rows starting
+on the fill row, and use the executable bid for long exits and ask for
+short exits. Include later years where the tape supplies the rows. Exclude
+an incomplete window before testing touches. At the first touch, assign
+a simultaneous stop and target to S5 and to the adverse outcome. A window
+with neither touch is a case with no success.
+
+For C, D and E the deciding parts are strong versus weak and strong versus
+cluster-free base, in that order. Pool the two sides and require at least
+30 cases in each group of a comparison. Compare shares by integer
+cross-products with strict greater-than. Equality fails. C appends C
+versus the strong base and D appends D versus C as `report_only` parts
+using the same race and floor with their actual ×1 populations.
+
+B's V5 is `not_applicable`. Its companion raw hold comparison uses the
+same strong MPL and QM prerequisites for both cohorts. The single-break
+group requires the clean completion close. The multi-bar group requires
+an initial through-F wick b with open above F and close at or above F,
+followed by the first later close s below F within the original life.
+Set s = b for the single break. At readiness r = max(k, f, s), require
+r < b + 50, valid pre-arm structure, no raw F return on s < i ≤ r and
+no close beyond the physical far edge. Take the first raw return to F on
+r < u ≤ b + 50, with touch before a same-row close cancel. Use u's ET
+date and require the full three observed rows u…u+2. A close strictly
+below F on any of these rows is a sell hold. Mirror buys, pool both
+sides, and use the same case floor and strict comparison.
 
 ## §16 Validation report
 
