@@ -47,9 +47,18 @@ from engine.cards._damir_retest_evidence import (
     DamirRetestWindow,
     DamirSourceWindow,
     DamirVariantRecord,
+    DamirVolumeEpisode,
+    DamirVolumeRecord,
+    DamirVolumeTerminal,
     RatioBand,
     RetestReason,
     VariantReason,
+)
+from engine.cards._damir_volume import (
+    _VOLUME_LABEL,
+    _VolumeInputs,
+    _VolumePolicy,
+    _VolumeSetup,
 )
 from engine.cards._run import _resolve_card_sim_config, card_costs, card_sim_config
 from engine.cards._swing import Pivot, SwingSeries
@@ -80,7 +89,9 @@ type DamirEdgeHypothesis = Literal[
     "H-055@R12", "H-055B@R12", "H-055D1@R12", "H-055L@R12"
 ]
 type DamirVariantHypothesis = Literal["H-055C@R12", "H-055R@R12"]
-type DamirRetestHypothesis = DamirEdgeHypothesis | DamirVariantHypothesis
+type DamirRetestHypothesis = (
+    DamirEdgeHypothesis | DamirVariantHypothesis | Literal["H-055V@R12"]
+)
 
 _LEG_ROWS = 10
 _LEG_ATR = 2.0
@@ -121,6 +132,24 @@ class DamirLocationRun(DamirRetestRun):
     hypothesis: Literal["H-055L@R12"]
     records: tuple[DamirLocationRecord, ...]
     d1_bars: tuple[PeriodBar, ...]
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class DamirVolumeRun:
+    """H1 volume-gated Edge run and its independent H-055 price twin."""
+
+    hypothesis: Literal["H-055V@R12"]
+    detection: DamirBoxDetection
+    records: tuple[DamirVolumeRecord, ...]
+    sim: SimResult[CardIntent]
+    price_twin: DamirRetestRun
+    volume_label: str = _VOLUME_LABEL
+
+    @property
+    def gap_excluded(self) -> DamirRetestGapExcluded:
+        """Return gap-free V setups, episodes and trades, including open positions."""
+        orders = tuple(order for record in self.records for order in record.orders)
+        return _gap_excluded(self.records, orders, self.sim)
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -523,7 +552,7 @@ def _edge_intent(
 
 @dataclass(frozen=True, slots=True)
 class _RetestContext:
-    hypothesis: DamirEdgeHypothesis
+    hypothesis: DamirEdgeHypothesis | Literal["H-055V@R12"]
     config: SimConfig
     time: _Timeline
 
@@ -554,7 +583,7 @@ def _record(
 ) -> DamirRetestRecord:
     leg = _leg_in(prepared, box)
     first = _break_fact(prepared, box, context.hypothesis)
-    include_sources = context.hypothesis in ("H-055D1@R12", "H-055L@R12")
+    include_sources = context.hypothesis in ("H-055D1@R12", "H-055L@R12", "H-055V@R12")
     window = (
         _window(prepared, box, first, context.config, include_sources=include_sources)
         if first is not None and first.side_eligible
@@ -938,6 +967,187 @@ def _run_location(
     )
 
 
+def _volume_record(
+    price: DamirRetestRecord, inputs: _VolumeInputs
+) -> DamirVolumeRecord:
+    volume = inputs.static(price)
+    gates = inputs.retests(price) if volume.passed else ()
+    failed = volume.failed
+    reason = "volume_static_failed" if failed is not None else price.reason
+    bar = failed.close_bar if failed is not None else price.decision_bar
+    gap_end = (
+        price.gap_end_bar
+        if failed is None
+        else max(price.box.form_bar, failed.close_bar)
+    )
+    window = price.window
+    leg_free = (
+        price.leg_in_free_eligible
+        and window is not None
+        and any(
+            gate.passed
+            and gate.close_bar < window.last_observed_bar
+            and (
+                window.first_midpoint_bar is None
+                or gate.close_bar < window.first_midpoint_bar
+            )
+            for gate in gates
+        )
+    )
+    return DamirVolumeRecord(
+        price.box,
+        price.leg_in,
+        price.first_break,
+        window,
+        reason,
+        bar,
+        leg_free,
+        price.early_touch_bar,
+        price.midpoint_veto_bar,
+        price.intent,
+        None,
+        min(price.gap_start_bar, volume.source_start_bar),
+        gap_end,
+        price.gap_span,
+        volume,
+        gates,
+    )
+
+
+def _volume_decision(
+    setup: _VolumeSetup, first: DamirVolumeEpisode | None
+) -> _Decision:
+    if first is not None:
+        return _Decision("armed", first.intent.bar)
+    if setup.no_next_bar is not None:
+        return _Decision("no_next_bar", setup.no_next_bar)
+    terminal = setup.terminal
+    if terminal is not None and terminal.reason == "midpoint":
+        return _Decision("midpoint", terminal.bar, midpoint_veto=terminal.bar)
+    if terminal is not None and terminal.reason == "window_end":
+        return _Decision("window_end", terminal.bar)
+    record = setup.record
+    if record.reason in ("armed", "no_next_bar"):
+        return _Decision("unresolved", None)
+    return _Decision(
+        record.reason,
+        record.decision_bar,
+        record.early_touch_bar,
+        record.midpoint_veto_bar,
+    )
+
+
+def _volume_ineligible_touches(
+    record: DamirVolumeRecord, end: int
+) -> tuple[DamirEdgeTouch, ...]:
+    window = record.window
+    if window is None or record.reason not in ("armed", "no_next_bar"):
+        return ()
+    failed = {gate.close_bar + 1 for gate in record.retest_gates if not gate.passed}
+    return tuple(
+        touch for touch in window.touches if touch.bar <= end and touch.bar in failed
+    )
+
+
+def _finish_volume(
+    setup: _VolumeSetup, episodes: tuple[DamirVolumeEpisode, ...], time: _Timeline
+) -> DamirVolumeRecord:
+    record = setup.record
+    first = episodes[0] if episodes else None
+    decision = _volume_decision(setup, first)
+    terminal = setup.terminal
+    if decision.reason in ("early_touch", "midpoint", "window_end"):
+        assert decision.bar is not None
+        terminal = DamirVolumeTerminal(decision.bar, decision.reason)
+    end = record.gap_end_bar
+    if terminal is not None:
+        end = terminal.bar
+    elif record.reason in ("armed", "no_next_bar"):
+        end = len(time.dates) - 1
+    midpoint = (
+        terminal.bar
+        if terminal is not None and terminal.reason == "midpoint"
+        else decision.midpoint_veto
+    )
+    return replace(
+        record,
+        reason=decision.reason,
+        decision_bar=decision.bar,
+        midpoint_veto_bar=midpoint,
+        intent=first.intent if first else None,
+        order=first.order if first else None,
+        gap_end_bar=end,
+        gap_span=time.spans_gap(record.gap_start_bar, end),
+        episodes=episodes,
+        ineligible_touches=_volume_ineligible_touches(record, end),
+        terminal=terminal,
+        no_next_bar=setup.no_next_bar,
+    )
+
+
+def _join_volume(
+    policy: _VolumePolicy, sim: SimResult[CardIntent], time: _Timeline
+) -> tuple[DamirVolumeRecord, ...]:
+    placed, exits = _order_events(sim)
+    ledgers: dict[int, list[DamirVolumeEpisode]] = defaultdict(list)
+    for outcome in sim.setup_outcomes:
+        index = outcome.intent_index
+        submission = policy.submissions[index]
+        record = submission.setup.record
+        logical_id = record.logical_setup_id
+        ledger = ledgers[logical_id]
+        previous = ledger[-1] if ledger else None
+        placement = placed.get(index)
+        order = _order_join(
+            record.gap_start_bar, outcome, placement, exits.get(index), time
+        )
+        assert previous is None or previous.end_reason == "volume_suspended"
+        ledger.append(
+            DamirVolumeEpisode(
+                logical_id,
+                submission.intent,
+                order,
+                submission.end_reason(outcome, placement),
+                previous.order.setup_id if previous is not None else None,
+            )
+        )
+    return tuple(
+        _finish_volume(setup, tuple(ledgers[setup.record.logical_setup_id]), time)
+        for setup in policy.setups
+    )
+
+
+def _run_volume(
+    prepared: PreparedDamirInputs, detection: DamirBoxDetection, context: _RetestContext
+) -> DamirVolumeRun:
+    volume = _VolumeInputs(prepared.candles)
+    records = tuple(
+        _volume_record(_record(prepared, box, context), volume)
+        for box in detection.boxes
+    )
+    policy = _VolumePolicy(records)
+    sim = run_policy(prepared.candles, policy, prepared.atr_values, context.config)
+    price = replace(context, hypothesis="H-055@R12")
+    twin_records = tuple(_record(prepared, box, price) for box in detection.boxes)
+    twin_records, twin_sim = _simulate_retest(prepared, twin_records, price)
+    return DamirVolumeRun(
+        "H-055V@R12",
+        detection,
+        _join_volume(policy, sim, context.time),
+        sim,
+        DamirRetestRun("H-055@R12", detection, twin_records, twin_sim),
+    )
+
+
+@overload
+def run_damir_retest(
+    candles: Candles,
+    *,
+    hypothesis: Literal["H-055V@R12"],
+    config: SimConfig | None = None,
+) -> DamirVolumeRun: ...
+
+
 @overload
 def run_damir_retest(
     candles: Candles,
@@ -979,13 +1189,14 @@ def run_damir_retest(
     *,
     hypothesis: DamirRetestHypothesis,
     config: SimConfig | None = None,
-) -> DamirRetestRun | DamirVariantRun:
+) -> DamirRetestRun | DamirVariantRun | DamirVolumeRun:
     """Replay one H-055 hypothesis on raw H1 bid opens and OHLC prices.
 
     Use D-089 full ET costs by default. A supplied config may vary cost fields
     only, with vectors on the execution timeframe. Return immutable evidence
     with zero-based execution rows. H-055D1 executes on closed D1 candles.
     H-055L executes on H1 and includes a closed D1 location decision per box.
+    H-055V requires valid tick counts on H1 and includes an independent H-055 twin.
     Raise ValueError for invalid input, hypothesis, clock labels or config.
     """
     if hypothesis not in (
@@ -995,6 +1206,7 @@ def run_damir_retest(
         "H-055R@R12",
         "H-055D1@R12",
         "H-055L@R12",
+        "H-055V@R12",
     ):
         raise ValueError(f"unsupported Damir retest hypothesis {hypothesis!r}")
     daily = (
@@ -1017,6 +1229,8 @@ def run_damir_retest(
     if hypothesis == "H-055C@R12" or hypothesis == "H-055R@R12":
         return _run_variant(prepared, detection, hypothesis, config, time)
     context = _RetestContext(hypothesis, config, time)
+    if hypothesis == "H-055V@R12":
+        return _run_volume(prepared, detection, context)
     if hypothesis == "H-055L@R12":
         assert daily is not None
         return _run_location(prepared, detection, context, daily)
