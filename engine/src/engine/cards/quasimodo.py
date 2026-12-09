@@ -24,7 +24,7 @@ from engine.sim import (
 )
 
 type Strength = Literal["strong", "weak", "unknown"]
-type Hypothesis = Literal["base", "H-045@R12", "H-045B@R12"]
+type Hypothesis = Literal["base", "H-045@R12", "H-045B@R12", "H-045D@R12", "H-045E@R12"]
 
 _BAND_ATR = 0.25
 _WIDTH_ATR = 0.5
@@ -191,11 +191,73 @@ class QuasimodoFlipEvidence:
 
 
 @dataclass(frozen=True, slots=True)
-class QuasimodoVariantRecord(QuasimodoRecord):
+class _VariantRecord[Evidence](QuasimodoRecord):
     """Versioned variant evidence and the first placed-order terminal event."""
 
-    evidence: QuasimodoFlipEvidence
+    evidence: Evidence
     terminal: OrderEvent | None
+
+
+@dataclass(frozen=True, slots=True)
+class QuasimodoVariantRecord(_VariantRecord[QuasimodoFlipEvidence]):
+    """H-045B readiness, target changes and first terminal event."""
+
+
+@dataclass(frozen=True, slots=True)
+class QuasimodoPriorHighs:
+    """D lookback bounds and same-kind pivot witnesses in raw bid units.
+
+    Rows are zero-based. A full window extends gap provenance to its start
+    when it precedes the shoulder. Matches are unknown when no band was tested.
+    """
+
+    window_start: int
+    window_end: int
+    full_window: bool
+    atr_bar: int
+    atr_value: float | None
+    candidates: tuple[Pivot, ...]
+    matches: tuple[Pivot, ...] | None
+    gap_start_bar: int
+
+
+@dataclass(frozen=True, slots=True)
+class QuasimodoPriorHighRecord(_VariantRecord[QuasimodoPriorHighs]):
+    """H-045D lookback evidence and first placed-order terminal event."""
+
+
+@dataclass(frozen=True, slots=True)
+class QuasimodoTrigger:
+    """E's first potentially decisive close and preceding fakeout evidence.
+
+    The row and anchors use zero-based indices. Close and ATR are in bid price
+    units. Unknown anchors are the candidates newer than the latest known one.
+    """
+
+    bar: int
+    close: float
+    atr_value: float | None
+    latest_known: QuasimodoFakeout | None
+    unknown_anchors: tuple[QuasimodoFakeout, ...]
+
+    @property
+    def anchor(self) -> QuasimodoFakeout | None:
+        """Return a uniquely known latest preceding fakeout, if available."""
+        return None if self.unknown_anchors else self.latest_known
+
+
+@dataclass(frozen=True, slots=True)
+class QuasimodoFakeoutBreakEvidence:
+    """E trigger, raw freshness veto row and the executable first return."""
+
+    trigger: QuasimodoTrigger | None
+    freshness_veto_bar: int | None
+    use_up: OrderEvent | None
+
+
+@dataclass(frozen=True, slots=True)
+class QuasimodoFakeoutBreakRecord(_VariantRecord[QuasimodoFakeoutBreakEvidence]):
+    """H-045E trigger evidence and first placed-order terminal event."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -448,7 +510,13 @@ def run_quasimodo(
     """
     from engine.cards._quasimodo_policy import _run_quasimodo
 
-    if hypothesis not in ("base", "H-045@R12", "H-045B@R12"):
+    if hypothesis not in (
+        "base",
+        "H-045@R12",
+        "H-045B@R12",
+        "H-045D@R12",
+        "H-045E@R12",
+    ):
         raise ValueError(f"unsupported Quasimodo hypothesis {hypothesis!r}")
     if detection.candles is not candles:
         raise ValueError("Quasimodo detection belongs to a different Candles instance")

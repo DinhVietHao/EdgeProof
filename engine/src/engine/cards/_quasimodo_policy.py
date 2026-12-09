@@ -6,8 +6,14 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from math import isfinite
 
+from engine.cards._quasimodo_variants import (
+    _first_trigger,
+    _prior_high_rejection,
+    _prior_highs,
+)
 from engine.cards._resting_target import _replace_improved_target
 from engine.cards._swing import Pivot
+from engine.cards.engulfing import _EngulfingBars
 from engine.cards.inputs import available_atr
 from engine.cards.live_zones import ZoneCandidate, filter_live_zones
 from engine.cards.quasimodo import (
@@ -16,12 +22,17 @@ from engine.cards.quasimodo import (
     QuasimodoCluster,
     QuasimodoDetection,
     QuasimodoFakeout,
+    QuasimodoFakeoutBreakEvidence,
+    QuasimodoFakeoutBreakRecord,
     QuasimodoFlipEvidence,
     QuasimodoFlipGeometry,
     QuasimodoFlipReadiness,
     QuasimodoPattern,
+    QuasimodoPriorHighRecord,
+    QuasimodoPriorHighs,
     QuasimodoRecord,
     QuasimodoRun,
+    QuasimodoTrigger,
     QuasimodoVariantRecord,
     _fakeout_at_pivot,
 )
@@ -56,6 +67,21 @@ class _Plan:
     decision: _Decision | None
     waiting_for: str | None = None
     arm_bar: int | None = None
+    trigger: QuasimodoTrigger | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _Branch:
+    hypothesis: Hypothesis
+    prior_highs: QuasimodoPriorHighs | None = None
+    trigger_bars: _EngulfingBars | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _Arm:
+    bar: int
+    reason: str | None = None
+    trigger: QuasimodoTrigger | None = None
 
 
 def _cluster_rejection(cluster: QuasimodoCluster) -> _Decision | None:
@@ -98,7 +124,7 @@ def _break_rejection(
         return _Decision(bar, "atr_unavailable_clean_break")
     if not completion.clean:
         return _Decision(bar, "unclean_break")
-    if hypothesis == "H-045@R12" and completion.ftr_bar is None:
+    if hypothesis in ("H-045@R12", "H-045D@R12") and completion.ftr_bar is None:
         reason = (
             "missing_ftr"
             if completion.ftr_missing_atr_bar is None
@@ -106,6 +132,18 @@ def _break_rejection(
         )
         return _Decision(bar, reason)
     return None
+
+
+def _recognition_rejection(
+    pattern: QuasimodoPattern, branch: _Branch
+) -> _Decision | None:
+    if branch.hypothesis in ("base", "H-045E@R12"):
+        return None
+    if branch.prior_highs is not None and (
+        reason := _prior_high_rejection(branch.prior_highs)
+    ):
+        return _Decision(pattern.card_id, reason)
+    return _break_rejection(pattern, branch.hypothesis)
 
 
 def _cancelled(
@@ -128,13 +166,19 @@ def _cancelled(
 
 
 def _intent_at_arm(
-    detection: QuasimodoDetection, pattern: QuasimodoPattern, a: int, e: int
+    detection: QuasimodoDetection,
+    pattern: QuasimodoPattern,
+    a: int,
+    e: int,
+    *,
+    validate_final_arm: bool = False,
 ) -> _Decision:
     assert pattern.completion is not None and pattern.cluster is not None
     candle = detection.candles
     if _cancelled(detection, pattern, a):
         return _Decision(a, "close_cancel")
-    if a + 1 == len(candle.ts):
+    final_row = a + 1 == len(candle.ts)
+    if final_row and not validate_final_arm:
         return _Decision(a, "no_next_bar")
     value = available_atr(detection.atr_values, a)
     if value is None:
@@ -147,8 +191,10 @@ def _intent_at_arm(
     target = float(
         candle.low[window].min() if sign == 1 else -candle.high[window].max()
     )
-    if not isfinite(stop) or not stop > entry > target:
+    if not isfinite(stop) or not isfinite(target) or not stop > entry > target:
         return _Decision(a, "invalid_geometry")
+    if final_row:
+        return _Decision(a, "no_next_bar")
     intent = CardIntent(
         a,
         pattern.side,
@@ -270,40 +316,99 @@ def _prearm_decisions(
     return decisions
 
 
+def _trigger_at_arm(
+    detection: QuasimodoDetection,
+    pattern: QuasimodoPattern,
+    form: int,
+    bars: _EngulfingBars,
+) -> _Arm | None:
+    completion = pattern.completion
+    assert completion is not None
+    first = max(form, completion.visible_bar)
+    last = min(completion.bar + _ZONE_LIFE, len(detection.candles.ts) - 1)
+    # Include a veto's close so simultaneous trigger evidence survives.
+    for veto in (pattern.structure_break_bar, pattern.freshness_break_bar):
+        if veto is not None:
+            last = min(last, max(form, veto))
+    if first > last:
+        return None
+    swings = _post_completion_swings(detection, pattern, last)
+    fakeouts = _record_fakeouts(detection, pattern, swings)
+    trigger = _first_trigger(bars, first, last, fakeouts)
+    if trigger is None:
+        return None
+    reason = None
+    if trigger.atr_value is None:
+        reason = "atr_unavailable_trigger"
+    elif trigger.unknown_anchors:
+        reason = "atr_unavailable_anchor"
+    return _Arm(trigger.bar, reason, trigger)
+
+
+def _primary_arm(
+    detection: QuasimodoDetection, pattern: QuasimodoPattern, form: int, branch: _Branch
+) -> _Arm | None:
+    completion = pattern.completion
+    if completion is None:
+        return None
+    if branch.hypothesis == "base":
+        return _Arm(max(form, completion.visible_bar))
+    if branch.trigger_bars is not None:
+        return _trigger_at_arm(detection, pattern, form, branch.trigger_bars)
+    fakeout = pattern.fakeout
+    if fakeout is None:
+        return None
+    reason = None if fakeout.atr_available else "atr_unavailable_fakeout"
+    return _Arm(max(form, fakeout.pivot.confirm_index), reason)
+
+
 def _formed_plan(
     detection: QuasimodoDetection,
     pattern: QuasimodoPattern,
     zone: ZoneCandidate,
-    hypothesis: Hypothesis,
+    branch: _Branch,
     incomplete_end: _Decision | None,
 ) -> _Plan:
     completion = pattern.completion
     form = zone.form_bar
-    arm = None
-    if incomplete_end is None and completion is not None:
-        if hypothesis == "base":
-            arm = max(form, completion.visible_bar)
-        elif pattern.fakeout is not None:
-            arm = max(form, pattern.fakeout.pivot.confirm_index)
+    candidate = (
+        _primary_arm(detection, pattern, form, branch)
+        if incomplete_end is None
+        else None
+    )
+    arm = None if candidate is None else candidate.bar
+    trigger = None if candidate is None else candidate.trigger
 
     e = completion.bar + _ZONE_LIFE if completion is not None else 0
     life = incomplete_end or _Decision(max(form, e), "expired_before_arm")
     decisions = _prearm_decisions(pattern, form, arm, life, None)
-    if hypothesis == "H-045@R12" and (reject := _break_rejection(pattern, hypothesis)):
+    if reject := _recognition_rejection(pattern, branch):
         decisions.append(replace(reject, bar=max(form, reject.bar)))
     decision = min(decisions, key=lambda item: item.bar)
-    if arm is not None and arm < decision.bar:
-        fakeout = pattern.fakeout
-        if (
-            hypothesis == "H-045@R12"
-            and fakeout is not None
-            and not fakeout.atr_available
-        ):
-            return _Plan(zone, _Decision(arm, "atr_unavailable_fakeout"), arm_bar=arm)
-        return _Plan(zone, _intent_at_arm(detection, pattern, arm, e), arm_bar=arm)
+    if candidate is not None and candidate.bar < decision.bar:
+        decision = (
+            _Decision(candidate.bar, candidate.reason)
+            if candidate.reason is not None
+            else _intent_at_arm(
+                detection,
+                pattern,
+                candidate.bar,
+                e,
+                validate_final_arm=branch.hypothesis in ("H-045D@R12", "H-045E@R12"),
+            )
+        )
     if decision.bar < len(detection.candles.ts):
-        return _Plan(zone, decision, arm_bar=arm if arm == decision.bar else None)
-    waiting = "awaiting_completion" if completion is None else "awaiting_fakeout"
+        return _Plan(
+            zone,
+            decision,
+            arm_bar=arm if arm == decision.bar else None,
+            trigger=trigger,
+        )
+    waiting = (
+        "awaiting_trigger" if branch.trigger_bars is not None else "awaiting_fakeout"
+    )
+    if completion is None:
+        waiting = "awaiting_completion"
     return _Plan(zone, None, waiting)
 
 
@@ -333,7 +438,7 @@ def _formed_flip_plan(
 def _plan(
     detection: QuasimodoDetection,
     pattern: QuasimodoPattern,
-    hypothesis: Hypothesis,
+    branch: _Branch,
     flip: QuasimodoFlipReadiness | None,
 ) -> _Plan:
     cluster = pattern.cluster
@@ -362,13 +467,13 @@ def _plan(
     return (
         _formed_flip_plan(detection, pattern, zone, end, flip)
         if flip is not None
-        else _formed_plan(detection, pattern, zone, hypothesis, end)
+        else _formed_plan(detection, pattern, zone, branch, end)
     )
 
 
 def _earlier_rejection(
     pattern: QuasimodoPattern,
-    hypothesis: Hypothesis,
+    branch: _Branch,
     before: int,
     flip: QuasimodoFlipReadiness | None,
 ) -> _Decision | None:
@@ -381,9 +486,7 @@ def _earlier_rejection(
         else None
     )
     fresh = None if flip is None else _flip_veto(flip)
-    recognition = (
-        None if hypothesis == "base" else _break_rejection(pattern, hypothesis)
-    )
+    recognition = _recognition_rejection(pattern, branch)
     return min(
         (
             item
@@ -448,6 +551,7 @@ class _Setup:
     pattern: QuasimodoPattern
     plan: _Plan
     flip: QuasimodoFlipReadiness | None
+    branch: _Branch
     formed: bool = False
     blocked: bool = False
     end_bar: int | None = None
@@ -469,10 +573,25 @@ class _Setup:
             self.flip, geometry, tuple(self.replacements), target, row
         )
 
+    def _trigger_evidence(
+        self, last: int, arm: int | None, terminal: OrderEvent | None
+    ) -> QuasimodoFakeoutBreakEvidence:
+        trigger = self.plan.trigger
+        if trigger is not None and trigger.bar > last:
+            trigger = None
+        fresh = self.pattern.freshness_break_bar
+        if fresh is not None and fresh > (last if arm is None else min(last, arm)):
+            fresh = None
+        use_up = (
+            terminal
+            if terminal is not None and terminal.kind in _TOUCH_EVENTS
+            else None
+        )
+        return QuasimodoFakeoutBreakEvidence(trigger, fresh, use_up)
+
     def record(
         self,
         detection: QuasimodoDetection,
-        hypothesis: Hypothesis,
         events: tuple[OrderEvent, ...],
     ) -> QuasimodoRecord:
         plan = self.plan
@@ -490,7 +609,10 @@ class _Setup:
             reason = "both_sides"
         n = len(detection.candles.ts)
         rejection = _earlier_rejection(
-            self.pattern, hypothesis, n if decided_at is None else decided_at, self.flip
+            self.pattern,
+            self.branch,
+            n if decided_at is None else decided_at,
+            self.flip,
         )
         if rejection is not None:
             assert intent is None
@@ -512,7 +634,7 @@ class _Setup:
         )
         common = (
             self.pattern,
-            hypothesis,
+            self.branch.hypothesis,
             placed,
             reason,
             decided_at,
@@ -530,23 +652,69 @@ class _Setup:
             return QuasimodoVariantRecord(
                 *common, self._flip_evidence(intent), terminal
             )
+        if self.branch.prior_highs is not None:
+            return QuasimodoPriorHighRecord(*common, self.branch.prior_highs, terminal)
+        if self.branch.trigger_bars is not None:
+            return QuasimodoFakeoutBreakRecord(
+                *common, self._trigger_evidence(last, arm, terminal), terminal
+            )
         return QuasimodoRecord(*common)
 
 
 def _setup(
-    detection: QuasimodoDetection, pattern: QuasimodoPattern, hypothesis: Hypothesis
+    detection: QuasimodoDetection, pattern: QuasimodoPattern, branch: _Branch
 ) -> _Setup:
-    flip = _flip_readiness(detection, pattern) if hypothesis == "H-045B@R12" else None
-    return _Setup(pattern, _plan(detection, pattern, hypothesis, flip), flip)
+    flip = (
+        _flip_readiness(detection, pattern)
+        if branch.hypothesis == "H-045B@R12"
+        else None
+    )
+    return _Setup(pattern, _plan(detection, pattern, branch, flip), flip, branch)
+
+
+def _setups(
+    detection: QuasimodoDetection, hypothesis: Hypothesis
+) -> tuple[_Setup, ...]:
+    if hypothesis == "H-045D@R12":
+        sides = {
+            side: tuple(pivot for kind, pivot in detection.pivots if kind == side)
+            for side in ("short", "long")
+        }
+        return tuple(
+            _setup(
+                detection,
+                pattern,
+                _Branch(
+                    hypothesis, _prior_highs(detection, pattern, sides[pattern.side])
+                ),
+            )
+            for pattern in detection.patterns
+        )
+    if hypothesis == "H-045E@R12":
+        bullish = {
+            "short": _EngulfingBars.from_candles(
+                detection.candles, "long", detection.atr_values
+            ),
+            "long": _EngulfingBars.from_candles(
+                detection.candles, "short", detection.atr_values
+            ),
+        }
+        return tuple(
+            _setup(
+                detection,
+                pattern,
+                _Branch(hypothesis, trigger_bars=bullish[pattern.side]),
+            )
+            for pattern in detection.patterns
+        )
+    branch = _Branch(hypothesis)
+    return tuple(_setup(detection, pattern, branch) for pattern in detection.patterns)
 
 
 class _QuasimodoPolicy:
     def __init__(self, detection: QuasimodoDetection, hypothesis: Hypothesis) -> None:
         self.detection = detection
-        self.hypothesis = hypothesis
-        self.setups = tuple(
-            _setup(detection, pattern, hypothesis) for pattern in detection.patterns
-        )
+        self.setups = _setups(detection, hypothesis)
         self.formations: dict[int, list[tuple[_Setup, ZoneCandidate]]] = defaultdict(
             list
         )
@@ -656,9 +824,7 @@ class _QuasimodoPolicy:
             if event.kind in _TERMINAL_EVENTS and event.reason != "end_of_data":
                 self._end(setup, event.bar, event.reason or event.kind)
         return tuple(
-            setup.record(
-                self.detection, self.hypothesis, tuple(linked[setup.pattern.card_id])
-            )
+            setup.record(self.detection, tuple(linked[setup.pattern.card_id]))
             for setup in self.setups
         )
 
