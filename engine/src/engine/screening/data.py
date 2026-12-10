@@ -9,13 +9,12 @@ from hashlib import sha256
 from pathlib import Path
 from typing import BinaryIO, Literal
 
-from engine.screening import HOLDOUT_START_MS, MINUTE_MS
+from engine.screening import FEED_MINUTE_OPENS_MS, HOLDOUT_START_MS, MINUTE_MS
 
 _HEADER = b"timestamp,open,high,low,close,volume"
 _FIELD_COUNT = 6
 _HASH_CHUNK_BYTES = 1024 * 1024
-_INT64_MIN = -(1 << 63)
-_INT64_MAX = (1 << 63) - 1
+_MAX_NUMERIC_LENGTH = 64
 _INTEGER = re.compile(rb"[+-]?[0-9]+")
 _DECIMAL = re.compile(rb"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)")
 _MANIFEST_LINE = re.compile(r"([0-9a-fA-F]{64}) [ *](.+)")
@@ -146,64 +145,85 @@ def _read_header(source: Path, stream: BinaryIO) -> bytes:
     return header
 
 
+def _normalize_number(field: bytes) -> tuple[bytes, int]:
+    sign = field[:1] if field.startswith((b"+", b"-")) else b""
+    whole, _, fractional = field[len(sign) :].partition(b".")
+    whole = whole.lstrip(b"0") or b"0"
+    fractional = fractional.rstrip(b"0")
+    normalized = sign + whole
+    if fractional:
+        normalized += b"." + fractional
+    if len(normalized) > _MAX_NUMERIC_LENGTH:
+        raise ValueError("numeric field too long")
+    return normalized, len(fractional)
+
+
 def _parse_timestamp(line: bytes, previous_ms: int | None) -> int:
     comma = line.find(b",")
     field = _without_line_end(line) if comma == -1 else line[:comma]
     if _INTEGER.fullmatch(field) is None:
         raise ValueError(f"invalid timestamp {field!r}")
-    timestamp_ms = int(field)
-    if not _INT64_MIN <= timestamp_ms <= _INT64_MAX or timestamp_ms % MINUTE_MS:
-        raise ValueError(f"timestamp {timestamp_ms} must be int64 and minute aligned")
+    normalized, _ = _normalize_number(field)
+    timestamp_ms = int(normalized)
+    if timestamp_ms not in FEED_MINUTE_OPENS_MS or timestamp_ms % MINUTE_MS:
+        raise ValueError(
+            f"timestamp {timestamp_ms} must be minute aligned and in the feed domain"
+        )
     if previous_ms is not None and timestamp_ms <= previous_ms:
         raise ValueError(f"timestamp {timestamp_ms} must follow {previous_ms}")
     return timestamp_ms
 
 
-def _fraction(field: bytes) -> Fraction:
+def _decimal(field: bytes) -> tuple[bytes, int]:
     if _DECIMAL.fullmatch(field) is None:
         raise ValueError(f"invalid decimal {field!r}")
-    return Fraction(field.decode("ascii"))
+    return _normalize_number(field)
 
 
-def _price_ticks(field: bytes, scale: int) -> int:
-    ticks = _fraction(field) * scale
-    if ticks <= 0 or ticks.denominator != 1:
+def _price_ticks(field: bytes, digits: int) -> int:
+    normalized, fractional_digits = _decimal(field)
+    if fractional_digits > digits:
         raise ValueError(f"price {field!r} must be positive and on the feed grid")
-    return ticks.numerator
+    scale: int = 10 ** (digits - fractional_digits)
+    ticks = int(normalized.replace(b".", b"")) * scale
+    if ticks <= 0:
+        raise ValueError(f"price {field!r} must be positive and on the feed grid")
+    return ticks
 
 
-def _parse_row(timestamp_ms: int, line: bytes, scale: int) -> M1Row:
+def _parse_row(timestamp_ms: int, line: bytes, digits: int) -> M1Row:
     fields = _without_line_end(line).split(b",")
     if len(fields) != _FIELD_COUNT:
         raise ValueError(f"expected {_FIELD_COUNT} fields, got {len(fields)}")
-    prices = OHLC(*(_price_ticks(field, scale) for field in fields[1:-1]))
+    prices = OHLC(*(_price_ticks(field, digits) for field in fields[1:-1]))
     if prices.high_ticks < max(prices.open_ticks, prices.close_ticks):
         raise ValueError(f"high is below open or close in {prices}")
     if prices.low_ticks > min(prices.open_ticks, prices.close_ticks):
         raise ValueError(f"low is above open or close in {prices}")
-    volume = _fraction(fields[-1])
+    normalized, _ = _decimal(fields[-1])
+    volume = Fraction(normalized.decode("ascii"))
     if volume < 0:
         raise ValueError(f"volume {fields[-1]!r} must be nonnegative")
     return M1Row(timestamp_ms, prices, volume)
 
 
 def _parse_bounded_line(
-    line: bytes, previous_ms: int | None, scale: int, bounds: range
+    line: bytes, previous_ms: int | None, digits: int, bounds: range
 ) -> tuple[int, M1Row | None]:
     timestamp_ms = _parse_timestamp(line, previous_ms)
     if timestamp_ms not in bounds:
         return timestamp_ms, None
-    return timestamp_ms, _parse_row(timestamp_ms, line, scale)
+    return timestamp_ms, _parse_row(timestamp_ms, line, digits)
 
 
 def _source_rows(
     source: Path, stream: BinaryIO, instrument: Instrument, bounds: range
 ) -> Iterator[tuple[M1Row, bytes]]:
     previous_ms = None
-    scale = 10**instrument.digits
+    digits = instrument.digits
     for number, line in enumerate(stream, 1):
         try:
-            previous_ms, row = _parse_bounded_line(line, previous_ms, scale, bounds)
+            previous_ms, row = _parse_bounded_line(line, previous_ms, digits, bounds)
         except ValueError as error:
             raise ValueError(f"{source}: data row {number}: {error}") from error
         if previous_ms >= bounds.stop:
@@ -212,7 +232,7 @@ def _source_rows(
             yield row, line
 
 
-_IS_BOUNDS = range(_INT64_MIN, HOLDOUT_START_MS)
+_IS_BOUNDS = range(FEED_MINUTE_OPENS_MS.start, HOLDOUT_START_MS)
 
 
 def read_is(source: Path, instrument: Instrument) -> Iterator[M1Row]:

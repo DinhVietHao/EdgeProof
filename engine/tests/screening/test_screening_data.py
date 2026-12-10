@@ -18,6 +18,7 @@ from engine.screening.data import (
 )
 
 _HEADER = b"timestamp,open,high,low,close,volume\n"
+_FIRST_FEED_MS = 946_684_800_000
 _VALUES = b"1.001,1.002,1,1.001,0.000000001"
 
 
@@ -55,41 +56,46 @@ def test_feed_digits_exact_values_and_gaps(
         == tmp_path / "dukascopy" / instrument / f"{instrument}-m1-bid-2005-2025.csv"
     )
     path.parent.mkdir(parents=True)
-    path.write_bytes(_HEADER + _line(0) + _line(2 * MINUTE_MS, end=b""))
+    path.write_bytes(
+        _HEADER + _line(_FIRST_FEED_MS) + _line(_FIRST_FEED_MS + 2 * MINUTE_MS, end=b"")
+    )
     multiplier = 10 ** (digits - 3)
     ohlc = OHLC(
         1001 * multiplier, 1002 * multiplier, 1000 * multiplier, 1001 * multiplier
     )
     volume = Fraction(1, 1_000_000_000)
     rows = list(read_is(path, instrument))
-    assert rows == [M1Row(0, ohlc, volume), M1Row(2 * MINUTE_MS, ohlc, volume)]
-    assert rows[0].close_ms == MINUTE_MS
+    assert rows == [
+        M1Row(_FIRST_FEED_MS, ohlc, volume),
+        M1Row(_FIRST_FEED_MS + 2 * MINUTE_MS, ohlc, volume),
+    ]
+    assert rows[0].close_ms == _FIRST_FEED_MS + MINUTE_MS
 
 
 @pytest.mark.parametrize(
     "invalid_line",
     [
-        _line(0),
-        _line(-MINUTE_MS),
-        _line(MINUTE_MS + 1),
+        _line(_FIRST_FEED_MS + 2 * MINUTE_MS),
+        _line(_FIRST_FEED_MS + MINUTE_MS),
+        _line(_FIRST_FEED_MS + 1),
         _line(9_223_372_036_854_780_000),
         b"True," + _VALUES + b"\n",
         b"6e4," + _VALUES + b"\n",
         b"," + _VALUES + b"\n",
-        _line(MINUTE_MS, b"1.0001,1.002,1,1.001,0"),
-        _line(MINUTE_MS, b"NaN,1.002,1,1.001,0"),
-        _line(MINUTE_MS, b"1.001,1.002,1,1.001,inf"),
-        _line(MINUTE_MS, b"1e0,1.002,1,1.001,0"),
-        _line(MINUTE_MS, b"1.001,1.002,1,1.001,1e-3"),
-        _line(MINUTE_MS, b"1.001,1.002,1,1.001,"),
-        _line(MINUTE_MS, b"1.001,,1,1.001,0"),
-        _line(MINUTE_MS, b"1.001,1.002,1,1.001,false"),
-        _line(MINUTE_MS, b"0,1.002,1,1.001,0"),
-        _line(MINUTE_MS, b"1.001,1.002,-1,1.001,0"),
-        _line(MINUTE_MS, b"1.001,1,1,1.001,0"),
-        _line(MINUTE_MS, b"1.001,1.002,1.002,1.001,0"),
-        _line(MINUTE_MS, b"1.001,1.002,1,1.001,-0.01"),
-        _line(MINUTE_MS, b"1.001,1.002,1,1.001"),
+        _line(_FIRST_FEED_MS + 3 * MINUTE_MS, b"1.0001,1.002,1,1.001,0"),
+        _line(_FIRST_FEED_MS + 3 * MINUTE_MS, b"NaN,1.002,1,1.001,0"),
+        _line(_FIRST_FEED_MS + 3 * MINUTE_MS, b"1.001,1.002,1,1.001,inf"),
+        _line(_FIRST_FEED_MS + 3 * MINUTE_MS, b"1e0,1.002,1,1.001,0"),
+        _line(_FIRST_FEED_MS + 3 * MINUTE_MS, b"1.001,1.002,1,1.001,1e-3"),
+        _line(_FIRST_FEED_MS + 3 * MINUTE_MS, b"1.001,1.002,1,1.001,"),
+        _line(_FIRST_FEED_MS + 3 * MINUTE_MS, b"1.001,,1,1.001,0"),
+        _line(_FIRST_FEED_MS + 3 * MINUTE_MS, b"1.001,1.002,1,1.001,false"),
+        _line(_FIRST_FEED_MS + 3 * MINUTE_MS, b"0,1.002,1,1.001,0"),
+        _line(_FIRST_FEED_MS + 3 * MINUTE_MS, b"1.001,1.002,-1,1.001,0"),
+        _line(_FIRST_FEED_MS + 3 * MINUTE_MS, b"1.001,1,1,1.001,0"),
+        _line(_FIRST_FEED_MS + 3 * MINUTE_MS, b"1.001,1.002,1.002,1.001,0"),
+        _line(_FIRST_FEED_MS + 3 * MINUTE_MS, b"1.001,1.002,1,1.001,-0.01"),
+        _line(_FIRST_FEED_MS + 3 * MINUTE_MS, b"1.001,1.002,1,1.001"),
     ],
     ids=(
         "duplicate",
@@ -119,7 +125,7 @@ def test_invalid_m1_row_reports_file_and_data_row(
     tmp_path: Path, invalid_line: bytes
 ) -> None:
     path = tmp_path / "bid.csv"
-    path.write_bytes(_HEADER + _line(0) + invalid_line)
+    path.write_bytes(_HEADER + _line(_FIRST_FEED_MS + 2 * MINUTE_MS) + invalid_line)
     with pytest.raises(ValueError, match=r"bid\.csv: data row 2:"):
         list(read_is(path, Instrument.XAUUSD))
 
@@ -128,6 +134,48 @@ def test_invalid_header_reports_file(tmp_path: Path) -> None:
     path = tmp_path / "bid.csv"
     path.write_bytes(b"timestamp,price\n")
     with pytest.raises(ValueError, match=r"bid\.csv: invalid M1 header"):
+        list(read_is(path, Instrument.XAUUSD))
+
+
+@pytest.mark.parametrize(
+    "timestamp_ms",
+    [-9_223_372_036_854_720_000, _FIRST_FEED_MS - MINUTE_MS, 4_102_444_800_000],
+    ids=["extreme-int64", "before-2000", "at-2100"],
+)
+def test_out_of_domain_timestamp_reports_file_and_row(
+    tmp_path: Path, timestamp_ms: int
+) -> None:
+    path = tmp_path / "bid.csv"
+    path.write_bytes(_HEADER + _line(timestamp_ms))
+    with pytest.raises(ValueError, match=r"bid\.csv: data row 1:.*feed domain"):
+        list(read_is(path, Instrument.XAUUSD))
+
+
+@pytest.mark.parametrize("column", [1, 5], ids=["price", "volume"])
+def test_decimal_padding_beyond_integer_digit_limit(
+    tmp_path: Path, column: int
+) -> None:
+    path = tmp_path / "bid.csv"
+    original = _line(_FIRST_FEED_MS)
+    path.write_bytes(_HEADER + original)
+    expected = list(read_is(path, Instrument.XAUUSD))
+    fields = original.rstrip(b"\n").split(b",")
+    fields[column] = b"0" * 5000 + fields[column] + b"0" * 5000
+    path.write_bytes(_HEADER + b",".join(fields) + b"\n")
+    assert list(read_is(path, Instrument.XAUUSD)) == expected
+
+
+@pytest.mark.parametrize("column", [1, 5], ids=["price", "volume"])
+def test_normalized_numeric_field_longer_than_64_reports_row(
+    tmp_path: Path, column: int
+) -> None:
+    path = tmp_path / "bid.csv"
+    fields = _line(_FIRST_FEED_MS).rstrip(b"\n").split(b",")
+    fields[column] = b"1" * 65 + b".000"
+    path.write_bytes(_HEADER + b",".join(fields) + b"\n")
+    with pytest.raises(
+        ValueError, match=r"bid\.csv: data row 1: numeric field too long"
+    ):
         list(read_is(path, Instrument.XAUUSD))
 
 
@@ -172,12 +220,16 @@ def test_pair_join_keeps_one_sided_rows_and_independent_flags() -> None:
 def test_locked_read_and_extract_stop_at_poisoned_holdout(tmp_path: Path) -> None:
     path = tmp_path / "bid.csv"
     last_is = HOLDOUT_START_MS - MINUTE_MS
-    prefix = _HEADER.replace(b"\n", b"\r\n") + _line(0) + _line(last_is, end=b"\r\n")
+    prefix = (
+        _HEADER.replace(b"\n", b"\r\n")
+        + _line(_FIRST_FEED_MS)
+        + _line(last_is, end=b"\r\n")
+    )
     content = prefix + _line(HOLDOUT_START_MS, b"\xff,garbage") + b"garbage timestamp\n"
     path.write_bytes(content)
     manifest = _manifest(tmp_path, path, content)
     rows = list(read_is(path, Instrument.XAUUSD))
-    assert [row.timestamp_ms for row in rows] == [0, last_is]
+    assert [row.timestamp_ms for row in rows] == [_FIRST_FEED_MS, last_is]
     assert rows[-1].close_ms == HOLDOUT_START_MS
     output = tmp_path / "is.csv"
     digest = extract_is(path, Instrument.XAUUSD, manifest, output)
@@ -197,7 +249,7 @@ def test_extract_checks_source_hash_before_csv_validation(tmp_path: Path) -> Non
 
 def test_extract_removes_partial_output_after_invalid_is_row(tmp_path: Path) -> None:
     path = tmp_path / "bid.csv"
-    content = _HEADER + _line(0) + _line(0)
+    content = _HEADER + _line(_FIRST_FEED_MS) + _line(_FIRST_FEED_MS)
     path.write_bytes(content)
     manifest = _manifest(tmp_path, path, content)
     output = tmp_path / "is.csv"

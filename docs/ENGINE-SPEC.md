@@ -2038,6 +2038,9 @@ in place and decides the sentence on the failing checks. A JSON reason is
 
 `engine.screening` provides the Dukascopy M1 adapter, ET17 D1 clock and
 holdout access boundary for position-based screening (D-168, D-171).
+The package keeps computation pure and confines I/O to entry points.
+It imports no project-internal code outside engine, adds no dependency
+and writes no cache. See [Dependency rules](ARCHITECTURE.md#dependency-rules).
 For screening, D-168 and D-171 replace §1's R-multiple with fixed risk,
 SL/TP and random-entry baseline invariants. The §1 requirements for closed-bar
 inputs, next-bar execution, costs always on and determinism still apply.
@@ -2047,15 +2050,22 @@ inputs, next-bar execution, costs always on and determinism still apply.
 The input files are
 `<data_dir>/dukascopy/<instrument>/<instrument>-m1-<bid|ask>-2005-2025.csv`.
 The CSV columns in order are `timestamp,open,high,low,close,volume`. The
-timestamp is the signed int64 UTC epoch millisecond of the minute open,
-divisible by 60,000. Each row closes 60,000 ms after its open.
+timestamp is a UTC epoch millisecond in `[946684800000, 4102444800000)`
+(2000-01-01Z through the exclusive 2100-01-01Z), divisible by 60,000.
+Each row closes 60,000 ms after its open. The D1 clock rejects direct bid
+rows outside the feed domain and filters the requested range in integer
+milliseconds before converting row timestamps to ET session keys.
 
 Prices are positive integer ticks on the feed's exact grid. EURUSD, GBPUSD
 and AUDUSD have five price digits. XAUUSD, XAGUSD, USDJPY, DEUIDXEUR and
 BRENTCMDUSD have three. Volume is an exact nonnegative fraction. Numeric
 fields use plain decimal notation. Empty fields, booleans, nonfinite
 values, exponents, off-grid prices and duplicate or decreasing timestamps
-are errors. A high below either open or close or a low above either open
+are errors. Before exact conversion, strip leading integer zeros except
+one, trailing fractional zeros and a decimal point with no remaining
+fractional digits. The normalized field may contain at most 64 characters.
+A price with more remaining fractional digits than the grid allows is
+off-grid. A high below either open or close or a low above either open
 or close is also an error. Row validation raises `ValueError` with the file
 and its one-based data row number. Missing minutes remain gaps.
 
@@ -2112,17 +2122,25 @@ mode a bin straddling the cut raises an error.
 
 The IS reader streams the source and stops after checking the timestamp
 of the first row at or after the cut. Its price and volume fields and
-later rows are never parsed. The IS extractor checks the source SHA256
-against `MANIFEST.sha256` before parsing any rows. It writes the exact
+later rows are never parsed. The IS extractor hashes the entire source as
+opaque bytes and checks its SHA256 against `MANIFEST.sha256` before parsing
+any rows. It writes the exact
 source byte prefix (header and rows with opens before the cut) to the
-caller-provided output and returns its SHA256. The package writes no cache.
+caller-provided output and returns its SHA256.
 
 `open_holdout` first verifies an owner-written JSON record at
-`<data_dir>/locks/holdout-unlock-v1.json` by default. The record has exactly
-two keys, `payload` and `payload_sha256`. The hash covers the exact
-canonical payload bytes, encoded as UTF-8 with sorted object keys and
-separators `(",", ":")`. Floating-point and nonfinite JSON values are
-invalid. The payload has exactly these fields.
+`<data_dir>/locks/holdout-unlock-v1.json` by default. The record must be a
+regular file and its final path component cannot be a symlink. Its
+device and inode must differ as a pair from the source file's. Verification
+checks source identity using metadata and reads from the same record
+descriptor it checks, opened with `O_NOFOLLOW`.
+
+The record has exactly two keys, `payload` and `payload_sha256`. The
+digest has 64 hexadecimal characters. Verification accepts lowercase and
+uppercase hex digits. The hash covers the exact canonical payload bytes,
+encoded as UTF-8 with sorted object keys and separators `(",", ":")`.
+Non-ASCII characters are literal UTF-8 bytes. Floating-point and nonfinite
+JSON values are invalid. The payload has exactly these fields.
 
 | Field | Value |
 | --- | --- |
@@ -2130,12 +2148,14 @@ invalid. The payload has exactly these fields.
 | `manifest_id`, `manifest_sha256` | Expected manifest identifier and SHA256 |
 | `holdout_start_ms`, `holdout_end_ms` | Integer UTC epoch ms bounds above |
 | `config_sha256`, `family_id`, `ledger_head` | Expected configuration SHA256, family identifier and ledger head |
-| `source_sha256`, `is_extract_sha256` | Objects mapping file names to hex SHA256 digests |
+| `source_sha256`, `is_extract_sha256` | Objects mapping basenames to hex SHA256 digests |
 | `issued_at_utc` | Expected ISO 8601 UTC timestamp ending in `Z` |
 
+Every digest map key, including in caller expectations, must be nonempty,
+cannot be `.` or `..`, and cannot contain `/`, `\` or NUL.
 Verification matches every field against caller-supplied expectations.
 A missing, extra or mismatched key, bad hash or noncanonical payload
 raises an error before any holdout source is opened. Once authorized,
-the reader checks the source bytes against the digest for its file name
+the reader checks the source bytes against the digest for its basename
 and yields validated rows inside the holdout range. Verification writes
 no files.

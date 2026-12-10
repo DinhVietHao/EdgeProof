@@ -9,6 +9,8 @@ from engine.screening import HOLDOUT_START_MS, MINUTE_MS, clock
 from engine.screening.clock import (
     SCHEDULE_VERSION,
     BarWindow,
+    D1Bar,
+    ScheduledSession,
     bid_minute_tag,
     build_d1_bars,
     scheduled_minute_count,
@@ -60,6 +62,42 @@ def test_non_session_and_empty_scheduled_session() -> None:
     assert bar.session.scheduled_minutes == _FX_MINUTES
     assert bar.observed_minutes == 0 and bar.ohlc is None and bar.volume == 0
     assert not bar.eligible
+
+
+def test_zero_scheduled_minutes_never_eligible() -> None:
+    saturday = date(2021, 1, 2)
+    session = ScheduledSession(session_bin(saturday), 0, 0, False)
+    assert D1Bar(session, 0, 0, None, Fraction()).eligible is False
+
+
+def test_build_rejects_out_of_domain_direct_bid_row() -> None:
+    interval = session_bin(_TUESDAY)
+    window = BarWindow(_TUESDAY, _TUESDAY, interval.close_ms)
+    extreme = next(_rows(-9_223_372_036_854_720_000, 1))
+    with pytest.raises(ValueError, match="outside the feed domain"):
+        build_d1_bars(_FX, (extreme,), window)
+
+
+def test_build_filters_out_of_window_before_converting_bid_rows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    interval = session_bin(_TUESDAY)
+    window = BarWindow(_TUESDAY, _TUESDAY, interval.close_ms + MINUTE_MS)
+    rows = (
+        next(_rows(interval.open_ms - MINUTE_MS, 1)),
+        next(_rows(interval.open_ms, 1)),
+        next(_rows(interval.close_ms, 1)),
+    )
+    converted: list[int] = []
+
+    def track_session_key(timestamp_ms: int) -> date:
+        converted.append(timestamp_ms)
+        return session_key(timestamp_ms)
+
+    monkeypatch.setattr(clock, "session_key", track_session_key)
+    (bar,) = build_d1_bars(_FX, rows, window).bars
+    assert bar.observed_minutes == 1
+    assert converted == [HOLDOUT_START_MS, interval.open_ms]
 
 
 def test_bar_requires_scheduled_close_and_includes_the_last_closed_minute() -> None:

@@ -8,7 +8,7 @@ from itertools import groupby
 from typing import Final, Literal
 from zoneinfo import ZoneInfo
 
-from engine.screening import HOLDOUT_START_MS, MINUTE_MS
+from engine.screening import FEED_MINUTE_OPENS_MS, HOLDOUT_START_MS, MINUTE_MS
 from engine.screening.data import OHLC, Instrument, M1Row
 from engine.screening.lock import reject_is_straddle
 
@@ -223,19 +223,23 @@ def _observation_limit(window: BarWindow) -> int:
     return min(window.as_of_ms, HOLDOUT_START_MS)
 
 
-def _visible_rows(bid_rows: Iterable[M1Row], limit_ms: int) -> Iterator[M1Row]:
+def _visible_rows(
+    bid_rows: Iterable[M1Row], opens: range, limit_ms: int
+) -> Iterator[M1Row]:
     previous_ms = None
     for row in bid_rows:
-        if row.close_ms > limit_ms:
+        timestamp_ms = row.timestamp_ms
+        if timestamp_ms not in FEED_MINUTE_OPENS_MS:
+            raise ValueError(f"bid timestamp {timestamp_ms} is outside the feed domain")
+        if timestamp_ms >= opens.stop or row.close_ms > limit_ms:
             break
-        if row.timestamp_ms % MINUTE_MS:
-            raise ValueError(f"bid timestamp {row.timestamp_ms} must be minute aligned")
-        if previous_ms is not None and row.timestamp_ms <= previous_ms:
-            raise ValueError(
-                f"bid timestamp {row.timestamp_ms} must follow {previous_ms}"
-            )
-        previous_ms = row.timestamp_ms
-        yield row
+        if timestamp_ms % MINUTE_MS:
+            raise ValueError(f"bid timestamp {timestamp_ms} must be minute aligned")
+        if previous_ms is not None and timestamp_ms <= previous_ms:
+            raise ValueError(f"bid timestamp {timestamp_ms} must follow {previous_ms}")
+        previous_ms = timestamp_ms
+        if timestamp_ms in opens:
+            yield row
 
 
 def _row_session_key(row: M1Row) -> date:
@@ -268,15 +272,10 @@ def _collect_bars(
     instrument: Instrument,
     rows: Iterable[M1Row],
     sessions: Mapping[date, ScheduledSession],
-    window: BarWindow,
 ) -> tuple[dict[date, D1Bar], int]:
     bars: dict[date, D1Bar] = {}
     weekend_key = 0
     for key, group in groupby(rows, _row_session_key):
-        if key > window.last_key:
-            break
-        if key < window.first_key:
-            continue
         if not _is_weekday(key):
             weekend_key += sum(
                 is_scheduled(instrument, row.timestamp_ms) for row in group
@@ -291,8 +290,8 @@ def build_d1_bars(
 ) -> D1Bars:
     """Aggregate final D1 bars from ordered, unique bid minutes in the ET range.
 
-    Raise ValueError for reversed keys, non-increasing rows or a straddling IS
-    bin. IS mode also caps the observation time at the exclusive split cut.
+    Raise ValueError for reversed keys, invalid bid minute opens or a
+    straddling IS bin. IS mode caps observation time at the exclusive split cut.
     """
     calendar = session_calendar(instrument, window.first_key, window.last_key)
     limit = _observation_limit(window)
@@ -301,8 +300,11 @@ def build_d1_bars(
         for session in calendar
         if session.interval.close_ms <= limit
     }
+    opens = range(
+        session_bin(window.first_key).open_ms, session_bin(window.last_key).close_ms
+    )
     bars, weekend_key = _collect_bars(
-        instrument, _visible_rows(bid_rows, limit), sessions, window
+        instrument, _visible_rows(bid_rows, opens, limit), sessions
     )
     return D1Bars(
         tuple(

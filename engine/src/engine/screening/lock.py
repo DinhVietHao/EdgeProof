@@ -1,7 +1,10 @@
 """Enforce the screening split and verify owner authorization for holdout I/O."""
 
+import errno
 import json
+import os
 import re
+import stat
 from collections.abc import Iterator, Mapping
 from datetime import datetime
 from hashlib import sha256
@@ -112,8 +115,12 @@ def _hash_map(field: str, value: object) -> dict[str, str]:
         raise ValueError(f"{field} must be a JSON object")
     digests: dict[str, str] = {}
     for name, digest in cast("dict[object, object]", value).items():
-        if not isinstance(name, str) or not name:
-            raise ValueError(f"{field} has an invalid file name {name!r}")
+        if (
+            not isinstance(name, str)
+            or name in {"", ".", ".."}
+            or any(character in name for character in "/\\\0")
+        ):
+            raise ValueError(f"{field} has an invalid basename {name!r}")
         digests[name] = _hash_field(f"{field}[{name!r}]", digest)
     return digests
 
@@ -157,14 +164,46 @@ def _canonical_payload(payload: dict[str, object]) -> bytes:
     ).encode("utf-8")
 
 
-def verify_unlock(path: Path, expected: Mapping[str, object]) -> Mapping[str, str]:
+def _check_record_file(
+    record_info: os.stat_result, source_info: os.stat_result | None
+) -> None:
+    if not stat.S_ISREG(record_info.st_mode):
+        raise ValueError("unlock record must be a regular file without a final symlink")
+    if source_info is not None and os.path.samestat(record_info, source_info):
+        raise ValueError("unlock record aliases the holdout source")
+
+
+def _record_bytes(path: Path, source: Path | None) -> bytes:
+    record_info = path.lstat()
+    source_info = source.stat() if source is not None else None
+    _check_record_file(record_info, source_info)
+    try:
+        # Nonblocking also prevents a concurrent replacement with a FIFO from hanging.
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as error:
+        if error.errno == errno.ELOOP:
+            raise ValueError("unlock record must not be a symlink") from error
+        raise
+    try:
+        # Only read the checked descriptor, even if the path changes after lstat.
+        _check_record_file(os.fstat(fd), source_info)
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            return stream.read()
+    finally:
+        os.close(fd)
+
+
+def verify_unlock(
+    path: Path, expected: Mapping[str, object], *, source: Path | None = None
+) -> Mapping[str, str]:
     """Verify canonical authorization against every expected field, without writes.
 
-    Return immutable source digests. Raise ValueError for a malformed record
+    Reject aliases of the optional source. Return immutable source digests.
+    Raise ValueError for a malformed record
     or mismatch, or OSError if the record cannot be read.
     """
     try:
-        record, payload_text = _read_record(path.read_bytes().decode("utf-8"))
+        record, payload_text = _read_record(_record_bytes(path, source).decode("utf-8"))
         raw_payload = record["payload"]
         if not isinstance(raw_payload, dict):
             raise ValueError("payload must be a JSON object")
@@ -214,7 +253,7 @@ def open_holdout(
     """
     if unlock_path is None:
         unlock_path = data_dir / "locks" / "holdout-unlock-v1.json"
-    digests = verify_unlock(unlock_path, expected)
+    digests = verify_unlock(unlock_path, expected, source=source)
     if source.name not in digests:
         raise ValueError(f"{source}: source name is missing from the unlock payload")
     return _read_holdout(source, instrument, digests[source.name])

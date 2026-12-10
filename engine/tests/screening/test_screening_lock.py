@@ -1,6 +1,7 @@
 """Synthetic unlock records and file-access traps for the holdout boundary."""
 
 import json
+import os
 from collections.abc import Mapping
 from hashlib import sha256
 from pathlib import Path
@@ -77,8 +78,6 @@ def _forged_record(forgery: str) -> bytes:
             payload["unexpected"] = "extra"
         case "missing-key":
             del payload["ledger_head"]
-        case "mismatched-field":
-            payload["family_id"] = "other-family"
         case "float":
             payload["holdout_start_ms"] = 1_640_988_000_000.0
         case "nan":
@@ -99,7 +98,6 @@ def _forged_record(forgery: str) -> bytes:
         ("bad-hash", "payload_sha256 does not match"),
         ("extra-key", "unlock payload keys differ"),
         ("missing-key", "unlock payload keys differ"),
-        ("mismatched-field", "family_id"),
         ("float", "non-integer JSON number"),
         ("nan", "non-integer JSON number"),
         ("non-canonical", "payload bytes are not canonical"),
@@ -126,33 +124,204 @@ def test_forged_unlock_never_opens_holdout(
                     unlock_path=record,
                 )
             )
-    assert [call.args[0] for call in opened.call_args_list] == [record]
+    opened.assert_not_called()
     assert record.read_bytes() == original
 
 
 def test_missing_unlock_never_opens_holdout(tmp_path: Path) -> None:
     source = tmp_path / _FILE_NAME
-    record = tmp_path / "locks" / "holdout-unlock-v1.json"
     with patch.object(Path, "open", autospec=True, side_effect=Path.open) as opened:
         with pytest.raises(FileNotFoundError, match="holdout-unlock-v1.json"):
             list(open_holdout(source, Instrument.XAUUSD, _payload(), data_dir=tmp_path))
-    assert [call.args[0] for call in opened.call_args_list] == [record]
+    opened.assert_not_called()
 
 
-def test_valid_unlock_reads_only_holdout_and_leaves_record_unchanged(
-    tmp_path: Path,
+@pytest.mark.parametrize("alias", ["same-path", "symlink", "hardlink", "directory"])
+def test_invalid_record_file_never_opens_or_reads_source(
+    tmp_path: Path, alias: str
 ) -> None:
     source = tmp_path / _FILE_NAME
     source.write_bytes(_SOURCE)
     record = tmp_path / "locks" / "holdout-unlock-v1.json"
     record.parent.mkdir()
-    original = _record(_canonical(_payload()))
+    match alias:
+        case "same-path":
+            record = source
+        case "symlink":
+            record.symlink_to(source)
+        case "hardlink":
+            record.hardlink_to(source)
+        case "directory":
+            record.mkdir()
+    with (
+        patch.object(Path, "open", autospec=True, side_effect=Path.open) as path_open,
+        patch.object(os, "open", wraps=os.open) as descriptor_open,
+        patch.object(os, "fdopen", wraps=os.fdopen) as descriptor_stream,
+        patch.object(os, "read", wraps=os.read) as descriptor_read,
+        pytest.raises(ValueError, match="aliases the holdout source|regular file"),
+    ):
+        list(
+            open_holdout(
+                source,
+                Instrument.XAUUSD,
+                _payload(),
+                data_dir=tmp_path,
+                unlock_path=None if alias == "symlink" else record,
+            )
+        )
+    path_open.assert_not_called()
+    descriptor_open.assert_not_called()
+    descriptor_stream.assert_not_called()
+    descriptor_read.assert_not_called()
+
+
+def test_record_replaced_with_source_before_open_is_never_read(tmp_path: Path) -> None:
+    source = tmp_path / _FILE_NAME
+    source.write_bytes(_SOURCE)
+    record = tmp_path / "unlock.json"
+    record.write_bytes(_record(_canonical(_payload())))
+    real_open = os.open
+
+    def replace_before_open(path: Path, flags: int) -> int:
+        path.unlink()
+        path.hardlink_to(source)
+        return real_open(path, flags)
+
+    with (
+        patch.object(os, "open", side_effect=replace_before_open),
+        patch.object(os, "fdopen", wraps=os.fdopen) as descriptor_stream,
+        patch.object(os, "read", wraps=os.read) as descriptor_read,
+        pytest.raises(ValueError, match="aliases the holdout source"),
+    ):
+        list(
+            open_holdout(
+                source,
+                Instrument.XAUUSD,
+                _payload(),
+                data_dir=tmp_path,
+                unlock_path=record,
+            )
+        )
+    descriptor_stream.assert_not_called()
+    descriptor_read.assert_not_called()
+
+
+@pytest.mark.parametrize("field", ["source_sha256", "is_extract_sha256"])
+@pytest.mark.parametrize("location", ["record", "expected", "both"])
+@pytest.mark.parametrize(
+    "invalid_key",
+    ["directory/file.csv", "directory\\file.csv", "", ".", "..", "a\0b"],
+    ids=["slash", "backslash", "empty", "dot", "dot-dot", "nul"],
+)
+def test_digest_maps_reject_non_basenames_without_opening_source(
+    tmp_path: Path, field: str, location: str, invalid_key: str
+) -> None:
+    baseline = _payload()
+    malformed = baseline | {field: {_FILE_NAME: "a" * 64, invalid_key: "b" * 64}}
+    record_payload = baseline if location == "expected" else malformed
+    expected = baseline if location == "record" else malformed
+    _reject_unlock_without_source_open(
+        tmp_path, record_payload, expected, f"{field}.*invalid basename"
+    )
+
+
+@pytest.mark.parametrize(
+    ("field", "other"),
+    [
+        ("manifest_id", "other-manifest"),
+        ("manifest_sha256", "a" * 64),
+        ("config_sha256", "b" * 64),
+        ("family_id", "other-family"),
+        ("ledger_head", "other-head"),
+        ("source_sha256", {_FILE_NAME: "c" * 64}),
+        ("is_extract_sha256", {_FILE_NAME: "d" * 64}),
+        ("issued_at_utc", "2026-12-10T09:00:01Z"),
+    ],
+    ids=[
+        "manifest-id",
+        "manifest-sha256",
+        "config-sha256",
+        "family-id",
+        "ledger-head",
+        "source-sha256",
+        "is-extract-sha256",
+        "issued-at-utc",
+    ],
+)
+def test_canonical_rehashed_payload_mismatch_never_opens_source(
+    tmp_path: Path, field: str, other: object
+) -> None:
+    expected = _payload()
+    _reject_unlock_without_source_open(
+        tmp_path,
+        expected | {field: other},
+        expected,
+        f"differs from expected fields.*{field}",
+    )
+
+
+@pytest.mark.parametrize(
+    ("field", "other", "message"),
+    [
+        ("schema", "other-schema", "invalid unlock schema"),
+        ("holdout_start_ms", HOLDOUT_START_MS - 60_000, "holdout_start_ms must equal"),
+        ("holdout_end_ms", HOLDOUT_END_MS + 60_000, "holdout_end_ms must equal"),
+    ],
+    ids=["schema", "start", "end"],
+)
+def test_canonical_rehashed_wrong_constant_never_opens_source(
+    tmp_path: Path, field: str, other: object, message: str
+) -> None:
+    malformed = _payload() | {field: other}
+    _reject_unlock_without_source_open(tmp_path, malformed, malformed, message)
+
+
+def _reject_unlock_without_source_open(
+    tmp_path: Path,
+    payload: Mapping[str, object],
+    expected: Mapping[str, object],
+    message: str,
+) -> None:
+    source = tmp_path / _FILE_NAME
+    source.write_bytes(_SOURCE)
+    record = tmp_path / "unlock.json"
+    record.write_bytes(_record(_canonical(payload)))
+    with (
+        patch.object(Path, "open", autospec=True, side_effect=Path.open) as path_open,
+        patch.object(os, "open", wraps=os.open) as descriptor_open,
+        pytest.raises(ValueError, match=message),
+    ):
+        list(
+            open_holdout(
+                source,
+                Instrument.XAUUSD,
+                expected,
+                data_dir=tmp_path,
+                unlock_path=record,
+            )
+        )
+    path_open.assert_not_called()
+    assert [call.args[0] for call in descriptor_open.call_args_list] == [record]
+
+
+@pytest.mark.parametrize("uppercase", [False, True], ids=["lowercase", "uppercase"])
+def test_valid_unlock_reads_only_holdout_and_leaves_record_unchanged(
+    tmp_path: Path,
+    uppercase: bool,
+) -> None:
+    source = tmp_path / _FILE_NAME
+    source.write_bytes(_SOURCE)
+    record = tmp_path / "locks" / "holdout-unlock-v1.json"
+    record.parent.mkdir()
+    canonical = _canonical(_payload())
+    digest = sha256(canonical).hexdigest().encode()
+    original = _record(canonical, digest.upper() if uppercase else digest)
     record.write_bytes(original)
     with patch.object(Path, "open", autospec=True, side_effect=Path.open) as opened:
         rows = list(
             open_holdout(source, Instrument.XAUUSD, _payload(), data_dir=tmp_path)
         )
-    assert [call.args[0] for call in opened.call_args_list] == [record, source]
+    assert [call.args[0] for call in opened.call_args_list] == [source]
     assert [row.timestamp_ms for row in rows] == [1_640_988_000_000, 1_767_218_340_000]
     assert rows[0].ohlc.open_ticks == 1001
     assert record.read_bytes() == original
