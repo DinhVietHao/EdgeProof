@@ -148,13 +148,16 @@ def _read_header(source: Path, stream: BinaryIO) -> bytes:
 def _normalize_number(field: bytes) -> tuple[bytes, int]:
     sign = field[:1] if field.startswith((b"+", b"-")) else b""
     whole, _, fractional = field[len(sign) :].partition(b".")
-    whole = whole.lstrip(b"0") or b"0"
+    if whole:
+        whole = whole.lstrip(b"0") or b"0"
     fractional = fractional.rstrip(b"0")
     normalized = sign + whole
     if fractional:
         normalized += b"." + fractional
     if len(normalized) > _MAX_NUMERIC_LENGTH:
         raise ValueError("numeric field too long")
+    if not whole and not fractional:
+        normalized += b"0"
     return normalized, len(fractional)
 
 

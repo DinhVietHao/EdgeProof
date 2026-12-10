@@ -2,7 +2,7 @@
 
 import json
 import os
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from hashlib import sha256
 from pathlib import Path
 from unittest.mock import patch
@@ -204,6 +204,145 @@ def test_record_replaced_with_source_before_open_is_never_read(tmp_path: Path) -
         )
     descriptor_stream.assert_not_called()
     descriptor_read.assert_not_called()
+
+
+@pytest.fixture
+def unlock_files(tmp_path: Path) -> tuple[Path, Path]:
+    """Create a source and its distinct, valid owner record."""
+    source = tmp_path / _FILE_NAME
+    source.write_bytes(_SOURCE)
+    record = tmp_path / "unlock.json"
+    record.write_bytes(_record(_canonical(_payload())))
+    return source, record
+
+
+def _assert_replacement_rejected(
+    source: Path, record: Path, replace_open: Callable[[Path, int], int], message: str
+) -> None:
+    with (
+        patch.object(Path, "open", autospec=True, side_effect=Path.open) as path_open,
+        patch.object(os, "open", side_effect=replace_open) as descriptor_open,
+        patch.object(os, "fdopen", wraps=os.fdopen) as descriptor_stream,
+        patch.object(os, "read", wraps=os.read) as descriptor_read,
+        pytest.raises(ValueError, match=message),
+    ):
+        list(
+            open_holdout(
+                source,
+                Instrument.XAUUSD,
+                _payload(),
+                data_dir=record.parent,
+                unlock_path=record,
+            )
+        )
+    descriptor_open.assert_called_once()
+    path_open.assert_not_called()
+    descriptor_stream.assert_not_called()
+    descriptor_read.assert_not_called()
+
+
+def test_source_and_record_replaced_together_are_never_read(
+    unlock_files: tuple[Path, Path],
+) -> None:
+    source, record = unlock_files
+    replacement = source.with_name("replacement.csv")
+    replacement.write_bytes(_SOURCE)
+    real_open = os.open
+    acquired: list[int] = []
+
+    def swap_both(path: Path, flags: int) -> int:
+        replacement.replace(source)
+        path.unlink()
+        path.hardlink_to(source)
+        fd = real_open(path, flags)
+        acquired.append(fd)
+        return fd
+
+    with patch.object(os, "close", wraps=os.close) as closed:
+        _assert_replacement_rejected(
+            source, record, swap_both, "source identity changed"
+        )
+    assert source.samefile(record)
+    closed.assert_called_once_with(acquired[0])
+
+
+def test_final_symlink_replacement_to_valid_record_never_opens_source(
+    unlock_files: tuple[Path, Path],
+) -> None:
+    source, record = unlock_files
+    distinct = record.with_name("valid-record.json")
+    real_open = os.open
+
+    def replace_with_symlink(path: Path, flags: int) -> int:
+        path.rename(distinct)
+        path.symlink_to(distinct)
+        return real_open(path, flags)
+
+    _assert_replacement_rejected(source, record, replace_with_symlink, "symlink")
+
+
+def test_fifo_replacement_is_opened_nonblocking_and_never_read(
+    unlock_files: tuple[Path, Path],
+) -> None:
+    source, record = unlock_files
+    real_open = os.open
+
+    def replace_with_fifo(path: Path, flags: int) -> int:
+        path.unlink()
+        os.mkfifo(path)
+        # Never issue a blocking FIFO open, even if the flag regresses.
+        assert flags & os.O_NONBLOCK
+        return real_open(path, flags)
+
+    _assert_replacement_rejected(source, record, replace_with_fifo, "regular file")
+
+
+def test_restore_record_path_after_alias_open_never_reads_acquired_source(
+    unlock_files: tuple[Path, Path],
+) -> None:
+    source, record = unlock_files
+    distinct = record.with_name("valid-record.json")
+    real_open = os.open
+
+    def open_alias_and_restore(path: Path, flags: int) -> int:
+        path.rename(distinct)
+        path.hardlink_to(source)
+        fd = real_open(path, flags)
+        distinct.replace(path)
+        return fd
+
+    _assert_replacement_rejected(source, record, open_alias_and_restore, "aliases")
+    assert not source.samefile(record)
+
+
+@pytest.mark.parametrize("extra_bytes", [0, 1])
+def test_unlock_record_size_limit(
+    unlock_files: tuple[Path, Path], extra_bytes: int
+) -> None:
+    source, record = unlock_files
+    record.write_bytes(record.read_bytes().ljust(65_536 + extra_bytes, b" "))
+    if extra_bytes:
+        with (
+            patch.object(Path, "open", autospec=True, side_effect=Path.open) as opened,
+            pytest.raises(ValueError, match="unlock record exceeds 65536 bytes"),
+        ):
+            open_holdout(
+                source,
+                Instrument.XAUUSD,
+                _payload(),
+                data_dir=record.parent,
+                unlock_path=record,
+            )
+        opened.assert_not_called()
+    else:
+        rows = open_holdout(
+            source,
+            Instrument.XAUUSD,
+            _payload(),
+            data_dir=record.parent,
+            unlock_path=record,
+        )
+        assert len(list(rows)) == 2
 
 
 @pytest.mark.parametrize("field", ["source_sha256", "is_extract_sha256"])

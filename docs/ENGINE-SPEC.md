@@ -2052,9 +2052,10 @@ The input files are
 The CSV columns in order are `timestamp,open,high,low,close,volume`. The
 timestamp is a UTC epoch millisecond in `[946684800000, 4102444800000)`
 (2000-01-01Z through the exclusive 2100-01-01Z), divisible by 60,000.
-Each row closes 60,000 ms after its open. The D1 clock rejects direct bid
-rows outside the feed domain and filters the requested range in integer
-milliseconds before converting row timestamps to ET session keys.
+Each row closes 60,000 ms after its open. The D1 clock requires integer
+timestamps for direct bid rows, rejects booleans and timestamps outside
+the feed domain, and filters the requested range in integer milliseconds
+before converting row timestamps to ET session keys.
 
 Prices are positive integer ticks on the feed's exact grid. EURUSD, GBPUSD
 and AUDUSD have five price digits. XAUUSD, XAGUSD, USDJPY, DEUIDXEUR and
@@ -2064,6 +2065,8 @@ values, exponents, off-grid prices and duplicate or decreasing timestamps
 are errors. Before exact conversion, strip leading integer zeros except
 one, trailing fractional zeros and a decimal point with no remaining
 fractional digits. The normalized field may contain at most 64 characters.
+A zero inserted for computation in a fraction-only field does not count
+toward the limit.
 A price with more remaining fractional digits than the grid allows is
 off-grid. A high below either open or close or a low above either open
 or close is also an error. Row validation raises `ValueError` with the file
@@ -2132,8 +2135,12 @@ caller-provided output and returns its SHA256.
 `<data_dir>/locks/holdout-unlock-v1.json` by default. The record must be a
 regular file and its final path component cannot be a symlink. Its
 device and inode must differ as a pair from the source file's. Verification
-checks source identity using metadata and reads from the same record
-descriptor it checks, opened with `O_NOFOLLOW`.
+stats the source before opening the record with `O_NOFOLLOW | O_NONBLOCK`.
+It checks the opened descriptor with `fstat` and stats the source again.
+If the source identity changes or the descriptor matches either source
+identity, verification closes the descriptor without reading it. It
+reads only from the checked descriptor. The record size limit is 65,536
+bytes, with a bounded read of 65,537 bytes to detect an oversized record.
 
 The record has exactly two keys, `payload` and `payload_sha256`. The
 digest has 64 hexadecimal characters. Verification accepts lowercase and
@@ -2154,8 +2161,13 @@ JSON values are invalid. The payload has exactly these fields.
 Every digest map key, including in caller expectations, must be nonempty,
 cannot be `.` or `..`, and cannot contain `/`, `\` or NUL.
 Verification matches every field against caller-supplied expectations.
-A missing, extra or mismatched key, bad hash or noncanonical payload
-raises an error before any holdout source is opened. Once authorized,
-the reader checks the source bytes against the digest for its basename
-and yields validated rows inside the holdout range. Verification writes
-no files.
+Ordinary invalid records raise before any holdout source is opened. A
+source descriptor acquired through a race is closed without any read.
+The lock prevents engine code from opening or reading holdout data
+without a verified owner record, accounting for same-path, symlink and
+hardlink aliases and identity changes during verification as described
+above. The owner is the only data-directory writer. Source changes by
+that writer after verification succeeds are outside the threat model.
+After authorization, the reader checks the entire source against the
+SHA256 digest for its basename before parsing any holdout row. It yields
+validated rows inside the holdout range. Verification writes no files.

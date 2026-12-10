@@ -22,6 +22,7 @@ from engine.screening.data import (
 )
 
 _SCHEMA = "edgeproof-holdout-unlock-v1"
+_MAX_RECORD_BYTES = 64 * 1024
 _HASH_FIELDS = ("manifest_sha256", "config_sha256")
 _ID_FIELDS = ("manifest_id", "family_id", "ledger_head")
 _HASH_MAP_FIELDS = ("source_sha256", "is_extract_sha256")
@@ -186,11 +187,29 @@ def _record_bytes(path: Path, source: Path | None) -> bytes:
         raise
     try:
         # Only read the checked descriptor, even if the path changes after lstat.
-        _check_record_file(os.fstat(fd), source_info)
+        opened_info = os.fstat(fd)
+        if source is not None and source_info is not None:
+            _check_source_identity(source, source_info)
+        _check_record_file(opened_info, source_info)
         with os.fdopen(fd, "rb", closefd=False) as stream:
-            return stream.read()
+            content = stream.read(_MAX_RECORD_BYTES + 1)
+        if len(content) > _MAX_RECORD_BYTES:
+            raise ValueError(f"unlock record exceeds {_MAX_RECORD_BYTES} bytes")
+        return content
     finally:
         os.close(fd)
+
+
+def _check_source_identity(source: Path, before: os.stat_result) -> None:
+    try:
+        after = source.stat()
+    except OSError as error:
+        raise ValueError(f"cannot recheck holdout source identity: {source}") from error
+    # Once the identities agree, either snapshot can be used for the alias check.
+    if not os.path.samestat(before, after):
+        raise ValueError(
+            f"holdout source identity changed during verification: {source}"
+        )
 
 
 def verify_unlock(

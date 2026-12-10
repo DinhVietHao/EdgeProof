@@ -151,6 +151,33 @@ def test_out_of_domain_timestamp_reports_file_and_row(
         list(read_is(path, Instrument.XAUUSD))
 
 
+def test_csv_reader_accepts_last_feed_minute_before_stopping_at_is_cut(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "bid.csv"
+    path.write_bytes(_HEADER + _line(4_102_444_740_000, b"unparsed after cut"))
+    assert list(read_is(path, Instrument.XAUUSD)) == []
+
+
+@pytest.mark.parametrize(
+    "field", [b"1" * 64, b"." + b"1" * 63], ids=["integer", "fraction-only"]
+)
+def test_volume_accepts_64_normalized_characters(tmp_path: Path, field: bytes) -> None:
+    path = tmp_path / "bid.csv"
+    path.write_bytes(_HEADER + _line(_FIRST_FEED_MS, b"1,1,1,1," + field))
+    (row,) = read_is(path, Instrument.XAUUSD)
+    assert row.volume == Fraction(field.decode("ascii"))
+
+
+def test_fraction_only_volume_rejects_65_normalized_characters(tmp_path: Path) -> None:
+    path = tmp_path / "bid.csv"
+    path.write_bytes(_HEADER + _line(_FIRST_FEED_MS, b"1,1,1,1,." + b"1" * 64))
+    with pytest.raises(
+        ValueError, match=r"bid\.csv: data row 1: numeric field too long"
+    ):
+        list(read_is(path, Instrument.XAUUSD))
+
+
 @pytest.mark.parametrize("column", [1, 5], ids=["price", "volume"])
 def test_decimal_padding_beyond_integer_digit_limit(
     tmp_path: Path, column: int

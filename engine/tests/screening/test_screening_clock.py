@@ -3,6 +3,7 @@
 from collections.abc import Iterator
 from datetime import UTC, date, datetime, timedelta
 from fractions import Fraction
+from typing import cast
 
 import pytest
 from engine.screening import HOLDOUT_START_MS, MINUTE_MS, clock
@@ -76,6 +77,34 @@ def test_build_rejects_out_of_domain_direct_bid_row() -> None:
     extreme = next(_rows(-9_223_372_036_854_720_000, 1))
     with pytest.raises(ValueError, match="outside the feed domain"):
         build_d1_bars(_FX, (extreme,), window)
+
+
+def test_build_accepts_last_feed_minute() -> None:
+    key = date(2100, 1, 1)
+    row = next(_rows(4_102_444_740_000, 1))
+    window = BarWindow(key, key, session_bin(key).close_ms, in_sample=False)
+    (bar,) = build_d1_bars(_FX, (row,), window).bars
+    assert bar.observed_minutes == 1
+    assert bar.ohlc == row.ohlc
+
+
+@pytest.mark.parametrize(
+    "value",
+    [946_684_800_000.0, float("nan"), float("inf"), True],
+    ids=["aligned-float", "nan", "infinity", "bool"],
+)
+def test_build_rejects_non_integer_timestamp_before_range_membership(
+    monkeypatch: pytest.MonkeyPatch, value: object
+) -> None:
+    class UnexpectedRangeCheck:
+        def __contains__(self, timestamp_ms: object) -> bool:
+            raise AssertionError(f"checked invalid timestamp {timestamp_ms!r}")
+
+    monkeypatch.setattr(clock, "FEED_MINUTE_OPENS_MS", UnexpectedRangeCheck())
+    row = M1Row(cast("int", value), OHLC(100, 102, 99, 101), Fraction(1))
+    window = BarWindow(_TUESDAY, _TUESDAY, session_bin(_TUESDAY).close_ms)
+    with pytest.raises(ValueError, match="must be an integer"):
+        build_d1_bars(_FX, (row,), window)
 
 
 def test_build_filters_out_of_window_before_converting_bid_rows(

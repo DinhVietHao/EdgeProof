@@ -229,6 +229,8 @@ def _visible_rows(
     previous_ms = None
     for row in bid_rows:
         timestamp_ms = row.timestamp_ms
+        if type(timestamp_ms) is not int:
+            raise ValueError("bid timestamp must be an integer")
         if timestamp_ms not in FEED_MINUTE_OPENS_MS:
             raise ValueError(f"bid timestamp {timestamp_ms} is outside the feed domain")
         if timestamp_ms >= opens.stop or row.close_ms > limit_ms:
