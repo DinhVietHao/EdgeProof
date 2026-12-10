@@ -3,6 +3,7 @@
 from collections.abc import Sequence
 from dataclasses import replace
 from math import inf, nextafter
+from sys import float_info
 from typing import cast
 
 import numpy as np
@@ -43,7 +44,16 @@ from ._batch2_fixtures import (
 )
 from ._fixtures import SIDES, Bar, candles
 from .test_engulfing import bid_candles
-from .test_midzone import C2, REST, F, boundary_rows, selected, wilder_rows, with_atr
+from .test_midzone import (
+    C2,
+    LEG_END,
+    REST,
+    F,
+    boundary_rows,
+    selected,
+    wilder_rows,
+    with_atr,
+)
 from .test_midzone_run import planned_zone
 
 SUBJECT = "H-046@R12"
@@ -507,6 +517,27 @@ def test_primary_snapshot_includes_formations_excludes_terminals_at_same_close(
     assert [zone.setup_id for zone in live[end + 1]] == [end - 1]
 
 
+@pytest.mark.parametrize("side", SIDES)
+def test_control_plan_rejects_opposite_live_primary_zone(
+    monkeypatch: pytest.MonkeyPatch, side: Direction
+) -> None:
+    anchor = F + 1
+    primary_side: Direction = "long" if side == "short" else "short"
+    source, detection = with_atr(
+        monkeypatch, [*boundary_rows(), REST], primary_side, {anchor: 2.0}
+    )
+    execution = _execution(source, detection=detection)
+    primary = midzone.run_midzone(source, detection, config=execution.config)
+    live = mz._primary_live_zones(primary, len(source.ts))
+    assert [zone.side for zone in live[anchor]] == [primary_side]
+
+    # The raw bands are disjoint with a 1-unit gap against an ATR of 2.
+    profile = mz._Profile(20, side, -0.125, 0.25, 0)
+    far_edge = float(source.high[F] if side == "short" else source.low[F])
+    assert mz._control_plan(execution, profile, anchor, far_edge, {}) is not None
+    assert mz._control_plan(execution, profile, anchor, far_edge, live) is None
+
+
 def test_joint_replay_blocks_full_same_side_overlap_and_retires_on_terminal() -> None:
     execution = _execution(candles([QUIET, QUIET, TOUCH, QUIET, QUIET]))
     earlier = _plan(1, 0, (100, 102), target=98.75)
@@ -576,6 +607,64 @@ def test_control_geometry_is_raw_and_grid_validity_is_deferred(
     )
     flat = _zone(20, 0, (intent.target_price, intent.target_price), side=side)
     assert mz._control_intent(execution.candles, flat, 2) is None
+
+
+@pytest.mark.parametrize("side", SIDES)
+@pytest.mark.parametrize("improve", (False, True), ids=("same-tick", "improved"))
+def test_control_keeps_subtick_reward_until_first_touch(
+    side: Direction, improve: bool
+) -> None:
+    entry = 100.0
+    target = nextafter(entry, -inf)
+    anchor = 11
+    rows = [QUIET] * anchor + [(entry, 101.0, target, entry)]
+    if improve:
+        rows.append((99.99, 99.99, 99.98, 99.99))
+    rows.append(TOUCH)
+    execution = _execution(bid_candles(rows, side))
+    sign = 1 if side == "short" else -1
+    profile = mz._Profile(20, side, 0, 0.25, 0)
+    plan = mz._control_plan(execution, profile, anchor, sign * 101.0, {})
+    assert plan is not None
+    assert (plan.intent.entry_level, plan.intent.target_price) == (
+        sign * entry,
+        sign * target,
+    )
+
+    replay = mz._replay_controls(execution, (plan,))
+    (outcome,) = replay.sim.setup_outcomes
+    assert outcome.bar == len(rows) - 1
+    if improve:
+        assert outcome.kind == "filled"
+        (closed,) = replay.sim.trades
+        assert closed.intent.target_price == sign * 99.98
+    else:
+        assert (outcome.kind, outcome.reason) == ("rejected", "gap_invalid")
+
+
+def test_control_replay_rejects_nonfinite_return_before_window() -> None:
+    source = raw_candles(
+        ("2004-12-31T21", "2004-12-31T22", *CLOCK_LABELS[:2]),
+        (QUIET, TOUCH, (100.75, 101, 99, 100.75), QUIET),
+    )
+    execution = _execution(source)
+    plans = (_plan(16, 0, target=95),)
+    (closed,) = mz._replay_controls(execution, plans).sim.trades
+    assert (closed.fill_bar, closed.exits[-1].bar, closed.exits[-1].reason) == (
+        1,
+        2,
+        "sl",
+    )
+    assert closed.fill_bar < execution.window.first
+    assert closed.initial_lot > 1
+
+    # The finite per-lot commission overflows only when the position closes.
+    costs = replace(execution.config.costs, commission_per_lot=float_info.max)
+    overflow = replace(execution, config=replace(execution.config, costs=costs))
+    with pytest.raises(
+        ValueError, match=rf"{SUBJECT}: ×1 control trade with fill bar 1.*non-finite"
+    ):
+        mz._replay_controls(overflow, plans)
 
 
 @pytest.mark.parametrize("touch_final", (False, True))
@@ -855,6 +944,25 @@ def test_empty_sample_skips_draws_and_real_shortage_keeps_completed_prefix(
     assert len(invocations) == 2
 
 
+def test_empty_sample_with_credited_placement_skips_anchor_screening(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source, detection = with_atr(monkeypatch, boundary_rows(), "short")
+    execution = _execution(source, detection=detection)
+    primary = midzone.run_midzone(source, detection, config=execution.config)
+    assert not primary.sim.trades
+    placements = mz._primary_placements(primary)
+    assert _credited_ids(placements, execution.window) == (frozenset(), frozenset({C2}))
+
+    def unexpected_screen(_: mz._Execution) -> None:
+        pytest.fail("Anchor screening ran with empty V1 and a credited placement")
+
+    monkeypatch.setattr(mz, "_side_anchors", unexpected_screen)
+    assert mz._baseline(execution, primary, placements) == Batch2BaselineEvidence(
+        0, 0, blocked=False, inconclusive=True
+    )
+
+
 @pytest.mark.parametrize("spread", (0.30, 0.60))
 def test_scoring_fill_without_eligible_original_placement_raises(
     monkeypatch: pytest.MonkeyPatch,
@@ -957,6 +1065,23 @@ def test_claim_cohort_uses_primary_pair_witnesses(
     )
     assert (C2 in mz._claim_zones(execution, "strong")) == (witness == "trend")
     assert (C2 in mz._claim_zones(execution, "weak")) == (witness == "follow")
+
+
+@pytest.mark.parametrize("side", SIDES)
+def test_known_weak_claim_candidate_requires_common_leg_witness(
+    monkeypatch: pytest.MonkeyPatch, side: Direction
+) -> None:
+    source, detection = with_atr(
+        monkeypatch, boundary_rows(), side, {LEG_END: 2.125, F: 2.125}
+    )
+    observation = selected(detection)
+    assert observation.follow is not None and observation.follow.strength == "weak"
+    assert observation.c2_marubozu and observation.width_valid
+    assert observation.leg_in.valid is False
+    execution = _execution(
+        source, detection=replace(detection, observations=(observation,))
+    )
+    assert mz._claim_zones(execution, "weak") == {}
 
 
 def _with_follow(

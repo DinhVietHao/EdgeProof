@@ -1601,13 +1601,14 @@ at s. Require finite ordered bounds and top strictly below that highest
 high. The shortest gap from the closed band to each closed primary zone
 of either side must be at least ATR at s. Use primary zones live after s
 close, including formations and excluding terminals at that close.
+The ×2 audit uses the live primary zones from its own ×2 run for clearance.
 
-For every ID start the 2,000 children of `SeedSequence(2026)` independently.
-Use one generator per child. Process longs first and shorts second, each
-in ascending c2 order. Reserve every attempted row across both sides
-within that child. Check band, clearance and finite positive raw order
-geometry within 100 attempts per matched order, including the first.
-Reset row availability for the next child.
+For each ID, spawn children independently with `SeedSequence(2026).spawn(2000)`.
+Use one NumPy `default_rng(child)` per child. Process longs first and shorts
+second, each in ascending c2 order. Reserve every attempted row across both
+sides within that child. Check band, clearance and finite positive raw
+order geometry within 100 attempts per matched order, including the
+first. Reset row availability for the next child.
 
 Replay selected bands jointly at ×1. Apply full raw-interval D-131 formation
 in (s, s−11, matched card ID) order and the D-130 execution order from
@@ -1615,19 +1616,26 @@ in (s, s−11, matched card ID) order and the D-130 execution order from
 0.05 × ATR at s and initial target L[s]. Place mirrored buys at the top.
 Use [D-134](#h-046-mid-zone-run-d-134) strict raw target improvements
 through the row before first touch, with the original ID and expiry and
-priority reset on each replace. The order has one first return in the
-next 50 observed rows. Executable validity is decided at that touch.
+priority reset on each replace. A close through the zone leaves the
+control order resting. The order has one first return in the next 50
+observed rows. Executable validity is decided at that touch.
 
 Apply the primary credit rule to replays. A cap drop makes the replica
 short. For accepted draws that lose credit, replenish once using the
 lost profiles, their remaining attempts and unused rows. Preserve the
-credited draws and replay the whole amended bundle. Block at any
-remaining shortage and retain the completed child prefix. With empty V1,
-skip draws and mark baseline evidence inconclusive. An eligible V1 fill
-with no original placement is a ledger error. Compare the primary and
-placement-complete replica V1 means as exact rationals of binary64
-returns. Count equality in the upper tail and use positive infinity for
-a complete replica with no scored close. Apply D-153 in [§14](#14-card-verdicts).
+credited draws and replay the whole amended bundle. For nonempty V1, a
+remaining shortage sets `blocked=true, inconclusive=false` with the actual
+completed-replica and upper-tail counts from the completed prefix. With
+empty V1, skip draws and return zero counts with
+`blocked=false, inconclusive=true`. An eligible V1 fill with no original
+placement is a ledger error.
+
+Validate that every control replay trade has a finite return before
+filtering by V1 fill date or close kind. A nonfinite return is an engine
+error. Compare the primary and placement-complete replica V1 means as
+exact rationals of binary64 returns. Count equality in the upper tail
+and use positive infinity for a complete replica with no scored close.
+Apply D-153 in [§14](#14-card-verdicts).
 
 Baseline A, the greater-than-72-hour gap view, H4/D1/M15 and trend at fill
 are deferred. The ×2 primary run supplies cost-stress evidence.
@@ -1948,12 +1956,13 @@ case with neither touch through the last row contributes to the denominator.
 
 Compare with-trend and counter-trend fills from the strong cohort in the
 first deciding part. Compare with-trend strong and with-trend weak fills
-in the second. Track undefined trend outside both comparisons. Record
-counts by side and group, including S5 and data-end exclusions. Pool
-directions, require at least 30 complete cases in each group, and compare
-by strict integer cross-products. Ties fail when both groups meet the
-floor. The book's 85% is descriptive. The deciding parts use the counts
-and the strict comparison. Combine them using the D-153 worst-of rule.
+in the second. Track undefined trend outside both comparisons. Pool counts
+across directions. Each deciding part requires at least 30 complete cases
+per pooled group and compares favorable-first point estimates by strict
+integer cross-products. Ties fail when both groups meet the floor. Store
+counts by side and group as evidence, including S5 and data-end exclusions.
+Use no additional statistic. The book's 85% is descriptive. Combine the
+parts using the D-153 worst-of rule.
 
 ## §16 Validation report
 
