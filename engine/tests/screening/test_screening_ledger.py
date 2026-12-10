@@ -1,13 +1,17 @@
 """Exercise the v1 screening ledger with synthetic definitions and outcomes."""
 
+import errno
+import fcntl
 import hashlib
 import json
 import multiprocessing
 import os
 import random
+import stat
 from dataclasses import replace
 from pathlib import Path
 from typing import cast
+from unittest.mock import patch
 
 import pytest
 from engine.screening.ledger import (
@@ -218,6 +222,149 @@ def test_idempotent_outcome_retry_returns_original_record(path: Path) -> None:
     assert path.read_bytes() == before
 
 
+@pytest.mark.parametrize("stage", ["file", "directory"])
+def test_sync_failure_marks_ledger_and_blocks_all_appends(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
+    target = tmp_path / "ledger.jsonl"
+    event = _reserve()
+    if stage == "file":
+        append_event(target, event, clock=_clock)
+        event = _outcome()
+
+    sync = os.fsync
+    fault = OSError(errno.EIO, "injected sync failure")
+    synced: list[str] = []
+
+    def fail_once(fd: int) -> None:
+        name = Path(os.readlink(f"/proc/self/fd/{fd}")).name
+        kind = "directory" if stat.S_ISDIR(os.fstat(fd).st_mode) else "file"
+        synced.append(name)
+        if kind == stage and name != marker.name and synced.count(name) == 1:
+            raise fault
+        sync(fd)
+
+    marker = target.with_name(target.name + ".sync-failed")
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "fsync", fail_once)
+        with pytest.raises(OSError) as raised:
+            append_event(target, event, clock=_clock)
+    assert raised.value is fault
+    assert marker.is_file()
+    assert (
+        marker.read_bytes()
+        == _encode(
+            {
+                "schema": "edgeproof-ledger-sync-failure-v1",
+                "stage": stage,
+                "errno": errno.EIO,
+                "utc": _UTC,
+            }
+        )
+        + b"\n"
+    )
+    expected_syncs = [target.name]
+    if stage == "directory":
+        expected_syncs.append(tmp_path.name)
+    assert synced == [*expected_syncs, marker.name, tmp_path.name]
+
+    before = target.read_bytes()
+    snapshot = verify_ledger(target)
+    assert snapshot.records[-1]["payload"] == event.payload
+    for blocked in (event, _outcome("R2.xauusd")):
+        with pytest.raises(ValueError, match=r"ledger\.jsonl\.sync-failed"):
+            append_event(target, blocked, clock=_clock)
+        assert target.read_bytes() == before
+    assert verify_ledger(target) == snapshot
+
+
+def test_identical_retry_syncs_file_and_parent(path: Path) -> None:
+    event = _outcome()
+    original = append_event(path, event, clock=_clock)
+    before = path.read_bytes()
+    synced: list[Path] = []
+    sync = os.fsync
+
+    def record_sync(fd: int) -> None:
+        synced.append(Path(os.readlink(f"/proc/self/fd/{fd}")))
+        sync(fd)
+
+    with patch.object(os, "fsync", side_effect=record_sync):
+        assert append_event(path, event, clock=_clock) == original
+    assert synced == [path, path.parent]
+    assert path.read_bytes() == before
+
+
+def test_append_snapshots_definition_before_clock_mutates_it(path: Path) -> None:
+    event = _definition("R5.deuidxeur")
+    definition = cast(dict[str, object], event.payload["definition"])
+    before = definition.copy()
+
+    def mutating_clock() -> str:
+        definition["revision"] = 2
+        return _UTC
+
+    record = append_event(path, event, clock=mutating_clock)
+    assert definition["revision"] == 2
+    assert verify_ledger(path).records[-1] == record
+    assert record["payload"]["definition"] == before
+
+
+def test_append_rejects_final_symlink_without_creating_target(tmp_path: Path) -> None:
+    actual = tmp_path / "actual"
+    actual.mkdir()
+    target = actual / "ledger.jsonl"
+    alias = tmp_path / "alias.jsonl"
+    alias.symlink_to(target)
+    with pytest.raises(OSError) as raised:
+        append_event(alias, _reserve(), clock=_clock)
+    assert raised.value.errno == errno.ELOOP
+    assert not target.exists()
+
+
+def test_append_locks_ledger_before_read_until_after_sync(path: Path) -> None:
+    trace: list[tuple[str, int]] = []
+    lock, fdopen, sync, close = fcntl.flock, os.fdopen, os.fsync, os.close
+
+    def record_lock(fd: int, operation: int) -> None:
+        lock(fd, operation)
+        trace.append(("lock" if operation == fcntl.LOCK_EX else "unlock", fd))
+
+    def record_open(fd: int, mode: str, *, closefd: bool) -> object:
+        trace.append(("open reader", fd))
+        return fdopen(fd, mode, closefd=closefd)
+
+    def record_sync(fd: int) -> None:
+        kind = "directory" if stat.S_ISDIR(os.fstat(fd).st_mode) else "file"
+        sync(fd)
+        trace.append((f"sync {kind}", fd))
+
+    def record_close(fd: int) -> None:
+        if os.path.samestat(path.stat(), os.fstat(fd)):
+            trace.append(("close ledger", fd))
+        close(fd)
+
+    with (
+        patch.object(fcntl, "flock", side_effect=record_lock),
+        patch.object(os, "fdopen", side_effect=record_open),
+        patch.object(os, "fsync", side_effect=record_sync),
+        patch.object(os, "close", side_effect=record_close),
+    ):
+        append_event(path, _outcome(), clock=_clock)
+
+    ledger_fd = next(fd for name, fd in trace if name == "open reader")
+    assert ("lock", ledger_fd) in trace
+    assert [name for name, _ in trace] == [
+        "lock",
+        "open reader",
+        "sync file",
+        "sync directory",
+        "close ledger",
+    ]
+    assert trace[2] == ("sync file", ledger_fd)
+    assert trace[-1] == ("close ledger", ledger_fd)
+
+
 def test_idempotent_slot_definition_retry_returns_original_record(path: Path) -> None:
     definition = _definition("R5.deuidxeur")
     original = append_event(path, definition, clock=_clock)
@@ -249,6 +396,17 @@ def test_one_byte_tamper_reports_the_modified_line(path: Path) -> None:
     tampered = path.read_bytes().replace(b'"value":"R1.xauusd"', b'"value":"R1.yauusd"')
     path.write_bytes(tampered)
     with pytest.raises(ValueError, match="line 2: record hash"):
+        verify_ledger(path)
+
+
+def test_valid_record_from_another_history_rejects_previous_hash(path: Path) -> None:
+    other = path.with_name("other.jsonl")
+    append_event(other, _reserve(), clock=lambda: "2026-12-10T00:00:00Z")
+    append_event(other, _outcome(), clock=_clock)
+    assert len(verify_ledger(other).records) == 2
+    line_two = other.read_bytes().splitlines(keepends=True)[1]
+    path.write_bytes(path.read_bytes() + line_two)
+    with pytest.raises(ValueError, match="line 2: previous hash"):
         verify_ledger(path)
 
 

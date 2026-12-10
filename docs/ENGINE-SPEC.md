@@ -2314,11 +2314,17 @@ The caller binds closed ET17 D1 bars to the instrument by building the bars
 from that instrument's own bid source. The D1 bar type carries no instrument
 identifier. The caller supplies the instrument's scheduled calendar through
 an inclusive last key. The rules recompute it with `session_calendar` from
-January 1 of the permitted start year through that last key and raise
-`ValueError` if the calendars differ. A bar key outside the calendar, a
-duplicate or non-increasing bar key, a bar interval or scheduled minute count
-that differs from the calendar, or an eligible bar without an integer close
-raises `ValueError`. Rules perform no file I/O.
+January 1 of the permitted start year through that last key. The last key
+and all session keys must be exact `date` values. UTC bounds, scheduled
+minute counts and session ordinals must be exact `int` values. Month-end
+flags must be exact `bool` values. These checks apply to calendar sessions
+and D1 bar sessions. Calendar sessions must match the recomputed schedule.
+Bar sessions must match it by key, UTC bounds, scheduled minute count and
+month-end flag. Bars can have a different ordinal because their builder
+can start at a different key. The rules use the recomputed sessions after
+validation. A mismatch, a bar key outside the calendar, a duplicate or
+non-increasing bar key, or an eligible bar without an integer close raises
+`ValueError`. Rules perform no file I/O.
 
 | Instruments | Permitted start year |
 | --- | ---: |
@@ -2411,11 +2417,27 @@ digest, or the same outcome with identical fingerprint and payload,
 returns the original record without a write. A conflicting retry or a
 second reservation raises `ValueError`.
 
-Append opens the file with `O_APPEND | O_CREAT` and mode `0o644`, acquires
-an exclusive `flock` on that descriptor and verifies the entire file
-under the lock. It writes one complete record in a single write, treats
-a short write as an error, syncs the file, and syncs the parent directory
-on the first record before releasing the lock. Verification requires a
+Append takes a private payload snapshot by decoding its canonical bytes.
+Validation, hashing and writing use that snapshot. Append opens the file
+relative to the opened parent directory with
+`O_APPEND | O_CREAT | O_NOFOLLOW` and mode `0o644`. A symlink in the final
+path component raises `OSError`. Append acquires an exclusive `flock` on
+the file descriptor and verifies the entire file under the lock. It
+writes one complete record in a single write and treats a short write
+as an error. Before acknowledging a new record or an identical retry,
+append syncs the ledger file and the opened directory under the lock.
+
+If either sync fails, append attempts to create `<ledger path>.sync-failed`
+with `O_CREAT | O_EXCL | O_NOFOLLOW` and mode `0o644`. The marker holds
+one canonical JSON line with `schema` set to
+`edgeproof-ledger-sync-failure-v1`, `stage` set to `file` or `directory`,
+integer `errno` and `utc` from the injected clock. Append attempts to sync
+the marker and the directory and propagates the original `OSError`.
+While the marker exists, append raises `ValueError` naming it before
+reading or writing the ledger. Recovery is manual. The owner restarts,
+verifies the ledger, then removes the marker.
+
+Verification reads the ledger independently of the marker. It requires a
 terminating LF and byte-for-byte canonical encoding on every line, the
 correct schema and keys, a valid event sequence and consistent family ID
 and hashes. An invalid or torn line raises `ValueError` naming its

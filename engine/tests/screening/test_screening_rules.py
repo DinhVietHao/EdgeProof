@@ -1,8 +1,9 @@
 """Synthetic ET17 bars for the monthly screening rules."""
 
 from dataclasses import replace
-from datetime import date, timedelta
+from datetime import date, datetime, time, timedelta
 from fractions import Fraction
+from typing import cast
 
 import pytest
 from engine.screening.clock import D1Bar, ScheduledSession, session_calendar
@@ -193,7 +194,7 @@ def test_split_cut_includes_both_boundaries_only(
 
 
 @pytest.mark.parametrize("rule", list(Rule))
-def test_future_bar_removal_preserves_the_decision_at_t(
+def test_adversarial_future_closes_preserve_record_and_decision_at_t(
     calendar: RuleCalendar, month_ends: tuple[ScheduledSession, ...], rule: Rule
 ) -> None:
     current = month_ends[-2]
@@ -201,10 +202,20 @@ def test_future_bar_removal_preserves_the_decision_at_t(
         _bar(session, _LARGE_CLOSE + session.ordinal) for session in calendar.sessions
     )
     split = _only(current)
-    full = evaluate_rule(rule, calendar, bars, split)
-    prefix = evaluate_rule(rule, calendar, bars[: current.ordinal + 1], split)
-    assert full == prefix
-    assert full.decisions == (Decision(current.interval.close_ms, 3),)
+    known = bars[: current.ordinal + 1]
+    prefix = evaluate_rule(rule, calendar, known, split)
+    assert prefix.decisions == (Decision(current.interval.close_ms, 3),)
+    if rule is not Rule.R3:
+        assert prefix.records[0].component_signs == (1,) * len(
+            prefix.records[0].endpoint_keys
+        )
+    # This close is lower than every endpoint used by R1, R2 and R3 at T.
+    adversarial = (
+        _bar(session, _LARGE_CLOSE - 1)
+        for session in calendar.sessions[current.ordinal + 1 :]
+    )
+    assert evaluate_rule(rule, calendar, bars, split) == prefix
+    assert evaluate_rule(rule, calendar, (*known, *adversarial), split) == prefix
 
 
 @pytest.mark.parametrize("indices", [(0, 0), (1, 0)])
@@ -231,3 +242,46 @@ def test_calendar_must_match_instrument_schedule_and_anchored_range() -> None:
     other_instrument = session_calendar(Instrument.EURUSD, _FIRST_KEY, last_key)
     with pytest.raises(ValueError, match="invalid calendar for xauusd"):
         RuleCalendar(_INSTRUMENT, last_key, other_instrument)
+
+
+def test_calendar_rejects_equal_float_ordinal(calendar: RuleCalendar) -> None:
+    session = calendar.sessions[345]
+    invalid = replace(session, ordinal=cast(int, 345.0))
+    sessions = (*calendar.sessions[:345], invalid, *calendar.sessions[346:])
+    with pytest.raises(ValueError, match="invalid calendar for xauusd"):
+        RuleCalendar(_INSTRUMENT, _LAST_KEY, sessions)
+
+
+def test_calendar_rejects_bool_ordinal(calendar: RuleCalendar) -> None:
+    invalid = replace(calendar.sessions[1], ordinal=True)
+    sessions = (calendar.sessions[0], invalid, *calendar.sessions[2:])
+    with pytest.raises(ValueError, match="invalid calendar for xauusd"):
+        RuleCalendar(_INSTRUMENT, _LAST_KEY, sessions)
+
+
+def test_calendar_rejects_datetime_last_key(calendar: RuleCalendar) -> None:
+    last_key = datetime.combine(calendar.last_key, time.min)
+    with pytest.raises(ValueError, match="invalid calendar for xauusd"):
+        RuleCalendar(_INSTRUMENT, last_key, calendar.sessions)
+
+
+@pytest.mark.parametrize("field", ["ordinal", "is_month_end", "open_ms", "key"])
+def test_rule_rejects_inexact_bar_session_types(
+    calendar: RuleCalendar, field: str
+) -> None:
+    current = calendar.sessions[-1]
+    interval = current.interval
+    invalid = {
+        "ordinal": replace(current, ordinal=cast(int, float(current.ordinal))),
+        "is_month_end": replace(current, is_month_end=cast(bool, 1)),
+        "open_ms": replace(
+            current,
+            interval=replace(interval, open_ms=cast(int, float(interval.open_ms))),
+        ),
+        "key": replace(
+            current,
+            interval=replace(interval, key=datetime.combine(interval.key, time.min)),
+        ),
+    }[field]
+    with pytest.raises(ValueError, match="D1 bar session"):
+        evaluate_rule(Rule.R1, calendar, (_bar(invalid),), _only(current))

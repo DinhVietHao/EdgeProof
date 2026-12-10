@@ -16,6 +16,7 @@ from engine.screening.rules import Rule, rule_definition, rule_instruments
 
 FAMILY_ID = "edgeproof-screen-family-v1"
 _SCHEMA = "edgeproof-ledger-v1"
+_SYNC_FAILURE_SCHEMA = "edgeproof-ledger-sync-failure-v1"
 _HASH_LENGTH = 64
 _GENESIS_HASH = "0" * _HASH_LENGTH
 _HASH_PATTERN = re.compile(r"[0-9a-f]{64}")
@@ -296,22 +297,63 @@ def _new_record(state: _LedgerState, event: LedgerEvent, utc: str) -> LedgerReco
     return LedgerRecord(**unsigned, record_hash=_digest(unsigned))
 
 
-def _sync_directory(directory: Path) -> None:
-    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+def _check_sync_failure(directory_fd: int, marker: Path) -> None:
     try:
+        os.stat(marker.name, dir_fd=directory_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    raise ValueError(f"ledger sync failure marker exists: {marker}")
+
+
+def _mark_sync_failure(
+    directory_fd: int,
+    marker: Path,
+    stage: str,
+    error: OSError,
+    clock: Callable[[], str],
+) -> None:
+    fd = os.open(
+        marker.name,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+        0o644,
+        dir_fd=directory_fd,
+    )
+    try:
+        utc = clock()
+        _validate_utc(utc)
+        payload = {
+            "schema": _SYNC_FAILURE_SCHEMA,
+            "stage": stage,
+            "errno": error.errno if error.errno is not None else errno.EIO,
+            "utc": utc,
+        }
+        _write_line(fd, marker, payload)
         os.fsync(fd)
     finally:
         os.close(fd)
+        os.fsync(directory_fd)
 
 
-def _write_record(fd: int, path: Path, record: LedgerRecord) -> None:
-    data = _canonical(record) + b"\n"
+def _write_line(fd: int, path: Path, value: object) -> None:
+    data = _canonical(value) + b"\n"
     if os.write(fd, data) != len(data):
         raise OSError(errno.EIO, "short ledger write", path)
-    os.fsync(fd)
-    if record["seq"] == 0:
-        # The first writer under the lock may differ from the file's creator.
-        _sync_directory(path.parent)
+
+
+def _sync_append(
+    fd: int, directory_fd: int, marker: Path, clock: Callable[[], str]
+) -> None:
+    stage = "file"
+    try:
+        os.fsync(fd)
+        stage = "directory"
+        os.fsync(directory_fd)
+    except OSError as error:
+        try:
+            _mark_sync_failure(directory_fd, marker, stage, error, clock)
+        except Exception as marker_error:
+            error.add_note(f"could not persist ledger marker {marker}: {marker_error}")
+        raise
 
 
 def append_event(
@@ -319,21 +361,51 @@ def append_event(
 ) -> LedgerRecord:
     """Append a v1 event using the injected UTC second clock.
 
-    Under an exclusive file lock, verify the full file before writing. Return
-    the original record for an identical outcome or slot definition. Raise
-    ValueError for invalid events, conflicts or invalid existing lines and
-    propagate OSError, including a short write.
+    Snapshot the payload before calling the clock. Under an exclusive file
+    lock, verify the entire file and sync the ledger and parent directory
+    before returning, including for an identical retry. Raise ValueError
+    for a sync failure marker, invalid events, conflicts or invalid lines.
+    Propagate OSError and attempt to mark any sync failure.
     """
-    fd = os.open(path, os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o644)
+    directory_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        marker = path.with_name(path.name + ".sync-failed")
+        _check_sync_failure(directory_fd, marker)
+        snapshot = LedgerEvent(
+            event.event,
+            json.loads(_canonical(event.payload)),
+            event.slot_id,
+            event.fingerprint,
+        )
+        return _append_snapshot(directory_fd, path, marker, snapshot, clock)
+    finally:
+        os.close(directory_fd)
+
+
+def _append_snapshot(
+    directory_fd: int,
+    path: Path,
+    marker: Path,
+    event: LedgerEvent,
+    clock: Callable[[], str],
+) -> LedgerRecord:
+    fd = os.open(
+        path.name,
+        os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW,
+        0o644,
+        dir_fd=directory_fd,
+    )
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
+        # A writer could have marked the ledger while this caller waited.
+        _check_sync_failure(directory_fd, marker)
         with os.fdopen(fd, "rb", closefd=False) as stream:
             state = _verify_lines(stream)
-        existing = _check_event(state, event)
-        if existing is not None:
-            return existing
-        record = _new_record(state, event, clock())
-        _write_record(fd, path, record)
+        record = _check_event(state, event)
+        if record is None:
+            record = _new_record(state, event, clock())
+            _write_line(fd, path, record)
+        _sync_append(fd, directory_fd, marker, clock)
         return record
     finally:
         os.close(fd)

@@ -1,7 +1,7 @@
 """Evaluate fixed monthly screening rules on closed ET17 bid bars."""
 
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 from enum import StrEnum
 from typing import Literal
@@ -89,6 +89,18 @@ def rule_definition(rule: Rule, instrument: Instrument) -> dict[str, object]:
     }
 
 
+def _has_session_field_types(session: ScheduledSession) -> bool:
+    interval = session.interval
+    return (
+        type(interval.key) is date
+        and type(interval.open_ms) is int
+        and type(interval.close_ms) is int
+        and type(session.scheduled_minutes) is int
+        and type(session.ordinal) is int
+        and type(session.is_month_end) is bool
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class RuleCalendar:
     """An instrument calendar through an inclusive ET key, reusable across rules."""
@@ -100,12 +112,19 @@ class RuleCalendar:
     def __post_init__(self) -> None:
         """Raise ValueError if sessions differ from the anchored schedule."""
         first_key = permitted_first_key(self.instrument)
+        if type(self.last_key) is not date:
+            raise ValueError(
+                f"invalid calendar for {self.instrument}: {self.last_key!r}"
+            )
         expected = session_calendar(self.instrument, first_key, self.last_key)
-        if self.sessions != expected:
+        if self.sessions != expected or not all(
+            _has_session_field_types(session) for session in self.sessions
+        ):
             raise ValueError(
                 f"invalid calendar for {self.instrument} from {first_key} through "
                 f"{self.last_key}"
             )
+        object.__setattr__(self, "sessions", expected)
 
 
 type RuleStatus = Literal["decided", "skipped_month_end", "undefined_lookback"]
@@ -137,18 +156,17 @@ def _eligible_closes(calendar: RuleCalendar, bars: Iterable[D1Bar]) -> dict[date
     closes: dict[date, int] = {}
     previous_key = date.min
     for bar in bars:
+        if not _has_session_field_types(bar.session):
+            raise ValueError(f"invalid D1 bar session fields: {bar.session!r}")
         key = bar.session.interval.key
         scheduled = sessions.get(key)
         if scheduled is None or key <= previous_key:
             raise ValueError(f"out-of-calendar or non-increasing D1 bar key {key}")
         previous_key = key
         # Bar builders can start at a different key, so their ordinals can differ.
-        if (
-            bar.session.interval != scheduled.interval
-            or bar.session.scheduled_minutes != scheduled.scheduled_minutes
-        ):
+        if replace(bar.session, ordinal=scheduled.ordinal) != scheduled:
             raise ValueError(f"D1 bar session differs from the calendar at {key}")
-        if not bar.eligible:
+        if not replace(bar, session=scheduled).eligible:
             continue
         if bar.ohlc is None or type(bar.ohlc.close_ticks) is not int:
             raise ValueError(f"eligible D1 bar at {key} needs an integer close")
