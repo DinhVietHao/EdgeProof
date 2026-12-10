@@ -1,0 +1,175 @@
+"""Synthetic unlock records and file-access traps for the holdout boundary."""
+
+import json
+from collections.abc import Mapping
+from hashlib import sha256
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+from engine.screening import HOLDOUT_END_MS, HOLDOUT_START_MS
+from engine.screening.data import Instrument
+from engine.screening.lock import open_holdout, reject_is_straddle, split_for_minute
+
+_HEADER = b"timestamp,open,high,low,close,volume\n"
+_SOURCE = (
+    _HEADER
+    + b"1640987940000,poisoned IS\n"
+    + b"1640988000000,1.001,1.002,1,1.001,0.01\n"
+    + b"1767218340000,1.001,1.002,1,1.001,0.02\n"
+    + b"1767218400000,poisoned outside split\n"
+)
+_FILE_NAME = "xauusd-m1-bid-2005-2025.csv"
+
+
+def _payload() -> dict[str, object]:
+    return {
+        "schema": "edgeproof-holdout-unlock-v1",
+        "manifest_id": "Dukascopy écran v1",
+        "manifest_sha256": "1" * 64,
+        "holdout_start_ms": 1_640_988_000_000,
+        "holdout_end_ms": 1_767_218_400_000,
+        "config_sha256": "2" * 64,
+        "family_id": "family-v1",
+        "ledger_head": "3" * 64,
+        "source_sha256": {_FILE_NAME: sha256(_SOURCE).hexdigest()},
+        "is_extract_sha256": {_FILE_NAME: "4" * 64},
+        "issued_at_utc": "2026-12-10T09:00:00Z",
+    }
+
+
+def _canonical(payload: Mapping[str, object]) -> bytes:
+    return json.dumps(
+        dict(payload), sort_keys=True, ensure_ascii=False, separators=(",", ":")
+    ).encode("utf-8")
+
+
+def _record(payload: bytes, digest: bytes | None = None) -> bytes:
+    digest = sha256(payload).hexdigest().encode() if digest is None else digest
+    return (
+        b'{\n  "payload_sha256": "' + digest + b'",\n  "payload": ' + payload + b"\n}\n"
+    )
+
+
+def test_split_boundary_minute_ownership() -> None:
+    assert HOLDOUT_START_MS == 1_640_988_000_000
+    assert HOLDOUT_END_MS == 1_767_218_400_000
+    assert split_for_minute(1_640_987_940_000) == "is"
+    assert split_for_minute(1_640_988_000_000) == "holdout"
+    assert split_for_minute(1_767_218_340_000) == "holdout"
+    assert split_for_minute(1_767_218_400_000) is None
+
+
+def test_is_straddle_rejects_only_a_cut_in_the_interior() -> None:
+    reject_is_straddle(0, 60_000, cut_ms=60_000)
+    reject_is_straddle(60_000, 120_000, cut_ms=60_000)
+    with pytest.raises(ValueError, match="straddles IS cut 60000"):
+        reject_is_straddle(0, 120_000, cut_ms=60_000)
+
+
+def _forged_record(forgery: str) -> bytes:
+    payload = _payload()
+    canonical = _canonical(payload)
+    match forgery:
+        case "bad-hash":
+            return _record(canonical, b"0" * 64)
+        case "extra-key":
+            payload["unexpected"] = "extra"
+        case "missing-key":
+            del payload["ledger_head"]
+        case "mismatched-field":
+            payload["family_id"] = "other-family"
+        case "float":
+            payload["holdout_start_ms"] = 1_640_988_000_000.0
+        case "nan":
+            payload["holdout_start_ms"] = float("nan")
+        case "non-canonical":
+            pretty = json.dumps(payload, indent=2, ensure_ascii=False).encode()
+            return _record(pretty, sha256(canonical).hexdigest().encode())
+        case "duplicate-key":
+            return _record(canonical[:-1] + b', "family_id": "family-v1"}')
+        case "extra-envelope-key":
+            return _record(canonical).removesuffix(b"\n}\n") + b', "extra": true}'
+    return _record(_canonical(payload))
+
+
+@pytest.mark.parametrize(
+    ("forgery", "message"),
+    [
+        ("bad-hash", "payload_sha256 does not match"),
+        ("extra-key", "unlock payload keys differ"),
+        ("missing-key", "unlock payload keys differ"),
+        ("mismatched-field", "family_id"),
+        ("float", "non-integer JSON number"),
+        ("nan", "non-integer JSON number"),
+        ("non-canonical", "payload bytes are not canonical"),
+        ("duplicate-key", "duplicate JSON key"),
+        ("extra-envelope-key", "exactly two fields"),
+    ],
+)
+def test_forged_unlock_never_opens_holdout(
+    tmp_path: Path, forgery: str, message: str
+) -> None:
+    source = tmp_path / _FILE_NAME
+    source.write_bytes(_HEADER + b"1640988000000,poisoned holdout\n")
+    record = tmp_path / "unlock.json"
+    original = _forged_record(forgery)
+    record.write_bytes(original)
+    with patch.object(Path, "open", autospec=True, side_effect=Path.open) as opened:
+        with pytest.raises(ValueError, match=message):
+            list(
+                open_holdout(
+                    source,
+                    Instrument.XAUUSD,
+                    _payload(),
+                    data_dir=tmp_path,
+                    unlock_path=record,
+                )
+            )
+    assert [call.args[0] for call in opened.call_args_list] == [record]
+    assert record.read_bytes() == original
+
+
+def test_missing_unlock_never_opens_holdout(tmp_path: Path) -> None:
+    source = tmp_path / _FILE_NAME
+    record = tmp_path / "locks" / "holdout-unlock-v1.json"
+    with patch.object(Path, "open", autospec=True, side_effect=Path.open) as opened:
+        with pytest.raises(FileNotFoundError, match="holdout-unlock-v1.json"):
+            list(open_holdout(source, Instrument.XAUUSD, _payload(), data_dir=tmp_path))
+    assert [call.args[0] for call in opened.call_args_list] == [record]
+
+
+def test_valid_unlock_reads_only_holdout_and_leaves_record_unchanged(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / _FILE_NAME
+    source.write_bytes(_SOURCE)
+    record = tmp_path / "locks" / "holdout-unlock-v1.json"
+    record.parent.mkdir()
+    original = _record(_canonical(_payload()))
+    record.write_bytes(original)
+    with patch.object(Path, "open", autospec=True, side_effect=Path.open) as opened:
+        rows = list(
+            open_holdout(source, Instrument.XAUUSD, _payload(), data_dir=tmp_path)
+        )
+    assert [call.args[0] for call in opened.call_args_list] == [record, source]
+    assert [row.timestamp_ms for row in rows] == [1_640_988_000_000, 1_767_218_340_000]
+    assert rows[0].ohlc.open_ticks == 1001
+    assert record.read_bytes() == original
+
+
+def test_valid_unlock_rejects_a_modified_source_before_parsing(tmp_path: Path) -> None:
+    source = tmp_path / _FILE_NAME
+    source.write_bytes(b"invalid header\n")
+    record = tmp_path / "unlock.json"
+    record.write_bytes(_record(_canonical(_payload())))
+    with pytest.raises(ValueError, match=r"xauusd-m1-bid-2005-2025\.csv: sha256"):
+        list(
+            open_holdout(
+                source,
+                Instrument.XAUUSD,
+                _payload(),
+                data_dir=tmp_path,
+                unlock_path=record,
+            )
+        )

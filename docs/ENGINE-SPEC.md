@@ -2031,3 +2031,111 @@ and carry the reason at card level in JSON when V2 is among the deciding
 checks. Ties count. A V3 or V5 failure leaves the V2 label and sample reason
 in place and decides the sentence on the failing checks. A JSON reason is
 `null` where it does not apply.
+
+## §17 Position-based screening
+
+### 17.1 Scope and §1 mapping
+
+`engine.screening` provides the Dukascopy M1 adapter, ET17 D1 clock and
+holdout access boundary for position-based screening (D-168, D-171).
+For screening, D-168 and D-171 replace §1's R-multiple with fixed risk,
+SL/TP and random-entry baseline invariants. The §1 requirements for closed-bar
+inputs, next-bar execution, costs always on and determinism still apply.
+
+### 17.2 M1 source and pairing
+
+The input files are
+`<data_dir>/dukascopy/<instrument>/<instrument>-m1-<bid|ask>-2005-2025.csv`.
+The CSV columns in order are `timestamp,open,high,low,close,volume`. The
+timestamp is the signed int64 UTC epoch millisecond of the minute open,
+divisible by 60,000. Each row closes 60,000 ms after its open.
+
+Prices are positive integer ticks on the feed's exact grid. EURUSD, GBPUSD
+and AUDUSD have five price digits. XAUUSD, XAGUSD, USDJPY, DEUIDXEUR and
+BRENTCMDUSD have three. Volume is an exact nonnegative fraction. Numeric
+fields use plain decimal notation. Empty fields, booleans, nonfinite
+values, exponents, off-grid prices and duplicate or decreasing timestamps
+are errors. A high below either open or close or a low above either open
+or close is also an error. Row validation raises `ValueError` with the file
+and its one-based data row number. Missing minutes remain gaps.
+
+Pairing keeps the original bid and ask observations and joins their minute
+opens by equal timestamps. An unmatched minute is one-sided and invalid.
+Open and close flags are independent. A crossed quote (bid above ask) is
+invalid. A zero spread is valid and flagged separately from a positive spread.
+
+### 17.3 ET17 D1 bars and eligibility
+
+The ET zone is `America/New_York`. A minute open before 17:00 ET takes
+that calendar date as its key. An open at or after 17:00 ET takes the
+next date. The bin for key D is the half-open interval from 17:00 ET
+on D−1 through 17:00 ET on D, represented in UTC epoch ms. Monday
+through Friday are session keys.
+
+The frozen schedule version is `et17-sched-v1`. A minute is scheduled
+when its open lands in the applicable half-open local window.
+
+| Instruments | Zone | Schedule |
+| --- | --- | --- |
+| EURUSD, GBPUSD, USDJPY, AUDUSD | `America/New_York` | Sunday 17:00 to Friday 17:00 |
+| XAUUSD, XAGUSD | `America/New_York` | Sunday 17:00 to Friday 17:00, excluding 17:00 to 18:00 each day |
+| DEUIDXEUR | `Europe/Berlin` | Monday to Friday, 01:00 to 22:00 each day |
+| BRENTCMDUSD | `Europe/London` | Monday to Friday, 01:00 to 23:00 each day |
+
+Holidays stay on the schedule. For each weekday bin, N counts scheduled
+minute opens by stepping through UTC minutes and evaluating each in its
+schedule zone. N = 0 denotes a non-session. A weekday-bin bid row outside
+the schedule is tagged `outside_schedule`, counted for that bin and
+excluded from the bar and n. A scheduled bid minute with a Saturday or
+Sunday key is tagged `weekend_key` and counted without entering a D1 bar.
+
+For a session, n counts the unique scheduled bid minutes present. D1
+open is the first open, high is the highest high, low is the lowest low,
+close is the last close and volume is the exact sum. The bar is eligible
+if N > 0 and `10*n >= 9*N`. If n = 0, OHLC is absent. The bar becomes
+final at the scheduled ET17 close and uses only minutes whose close is
+at or before it.
+
+The last weekday key with N > 0 in an ET calendar month is its scheduled
+month-end. The schedule fixes that key before observations are considered.
+An ineligible or missing month-end is unusable. The calendar exposes
+zero-based ordinals across scheduled sessions in the requested range,
+including sessions with missing or ineligible bars.
+
+### 17.4 Holdout lock and IS extract
+
+The holdout covers ET keys 2022-01-01 through 2025-12-31. Its half-open
+UTC minute-open range is `[1640988000000, 1767218400000)`. In-sample (IS)
+owns earlier opens, including `1640987940000`, the minute that closes at
+the cut. Opens at or after `1767218400000` belong to neither split. In IS
+mode a bin straddling the cut raises an error.
+
+The IS reader streams the source and stops after checking the timestamp
+of the first row at or after the cut. Its price and volume fields and
+later rows are never parsed. The IS extractor checks the source SHA256
+against `MANIFEST.sha256` before parsing any rows. It writes the exact
+source byte prefix (header and rows with opens before the cut) to the
+caller-provided output and returns its SHA256. The package writes no cache.
+
+`open_holdout` first verifies an owner-written JSON record at
+`<data_dir>/locks/holdout-unlock-v1.json` by default. The record has exactly
+two keys, `payload` and `payload_sha256`. The hash covers the exact
+canonical payload bytes, encoded as UTF-8 with sorted object keys and
+separators `(",", ":")`. Floating-point and nonfinite JSON values are
+invalid. The payload has exactly these fields.
+
+| Field | Value |
+| --- | --- |
+| `schema` | `edgeproof-holdout-unlock-v1` |
+| `manifest_id`, `manifest_sha256` | Expected manifest identifier and SHA256 |
+| `holdout_start_ms`, `holdout_end_ms` | Integer UTC epoch ms bounds above |
+| `config_sha256`, `family_id`, `ledger_head` | Expected configuration SHA256, family identifier and ledger head |
+| `source_sha256`, `is_extract_sha256` | Objects mapping file names to hex SHA256 digests |
+| `issued_at_utc` | Expected ISO 8601 UTC timestamp ending in `Z` |
+
+Verification matches every field against caller-supplied expectations.
+A missing, extra or mismatched key, bad hash or noncanonical payload
+raises an error before any holdout source is opened. Once authorized,
+the reader checks the source bytes against the digest for its file name
+and yields validated rows inside the holdout range. Verification writes
+no files.
