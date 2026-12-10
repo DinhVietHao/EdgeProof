@@ -1,5 +1,6 @@
 """Synthetic unlock records and file-access traps for the holdout boundary."""
 
+import errno
 import json
 import os
 from collections.abc import Callable, Mapping
@@ -216,15 +217,75 @@ def unlock_files(tmp_path: Path) -> tuple[Path, Path]:
     return source, record
 
 
+def test_unlock_accepts_same_inode_on_different_devices(
+    unlock_files: tuple[Path, Path],
+) -> None:
+    source, record = unlock_files
+    source_info = source.stat()
+    real_fstat = os.fstat
+
+    def record_fstat(fd: int) -> os.stat_result:
+        mode, _, _, *remaining = real_fstat(fd)
+        return os.stat_result(
+            (mode, source_info.st_ino, source_info.st_dev + 1, *remaining)
+        )
+
+    with patch.object(os, "fstat", side_effect=record_fstat) as descriptor_stat:
+        rows = open_holdout(
+            source,
+            Instrument.XAUUSD,
+            _payload(),
+            data_dir=record.parent,
+            unlock_path=record,
+        )
+    descriptor_stat.assert_called_once()
+    assert [row.timestamp_ms for row in rows] == [
+        HOLDOUT_START_MS,
+        HOLDOUT_END_MS - 60_000,
+    ]
+
+
+def test_unlock_record_read_error_propagates_and_closes_descriptor(
+    unlock_files: tuple[Path, Path],
+) -> None:
+    source, record = unlock_files
+    read_error = OSError(errno.EIO, "injected record read failure")
+    with (
+        patch.object(Path, "open", autospec=True, side_effect=Path.open) as path_open,
+        patch.object(os, "fdopen") as descriptor_stream,
+        patch.object(os, "close", wraps=os.close) as closed,
+        pytest.raises(OSError) as error,
+    ):
+        read = descriptor_stream.return_value.__enter__.return_value.read
+        read.side_effect = read_error
+        list(
+            open_holdout(
+                source,
+                Instrument.XAUUSD,
+                _payload(),
+                data_dir=record.parent,
+                unlock_path=record,
+            )
+        )
+    assert error.value is read_error
+    descriptor_stream.assert_called_once()
+    read.assert_called_once()
+    closed.assert_called_once_with(descriptor_stream.call_args.args[0])
+    path_open.assert_not_called()
+
+
 def _assert_replacement_rejected(
-    source: Path, record: Path, replace_open: Callable[[Path, int], int], message: str
+    source: Path,
+    record: Path,
+    replace_open: Callable[[Path, int], int],
+    expected: pytest.RaisesExc[Exception],
 ) -> None:
     with (
         patch.object(Path, "open", autospec=True, side_effect=Path.open) as path_open,
         patch.object(os, "open", side_effect=replace_open) as descriptor_open,
         patch.object(os, "fdopen", wraps=os.fdopen) as descriptor_stream,
         patch.object(os, "read", wraps=os.read) as descriptor_read,
-        pytest.raises(ValueError, match=message),
+        expected,
     ):
         list(
             open_holdout(
@@ -260,9 +321,35 @@ def test_source_and_record_replaced_together_are_never_read(
 
     with patch.object(os, "close", wraps=os.close) as closed:
         _assert_replacement_rejected(
-            source, record, swap_both, "source identity changed"
+            source,
+            record,
+            swap_both,
+            pytest.raises(ValueError, match="source identity changed"),
         )
     assert source.samefile(record)
+    closed.assert_called_once_with(acquired[0])
+
+
+def test_source_disappearing_during_recheck_closes_unread_descriptor(
+    unlock_files: tuple[Path, Path],
+) -> None:
+    source, record = unlock_files
+    real_open = os.open
+    acquired: list[int] = []
+
+    def remove_source_before_open(path: Path, flags: int) -> int:
+        source.unlink()
+        fd = real_open(path, flags)
+        acquired.append(fd)
+        return fd
+
+    with patch.object(os, "close", wraps=os.close) as closed:
+        _assert_replacement_rejected(
+            source,
+            record,
+            remove_source_before_open,
+            pytest.raises(FileNotFoundError, match=source.name),
+        )
     closed.assert_called_once_with(acquired[0])
 
 
@@ -278,7 +365,17 @@ def test_final_symlink_replacement_to_valid_record_never_opens_source(
         path.symlink_to(distinct)
         return real_open(path, flags)
 
-    _assert_replacement_rejected(source, record, replace_with_symlink, "symlink")
+    _assert_replacement_rejected(
+        source,
+        record,
+        replace_with_symlink,
+        pytest.raises(
+            OSError,
+            check=lambda error: (
+                isinstance(error, OSError) and error.errno == errno.ELOOP
+            ),
+        ),
+    )
 
 
 def test_fifo_replacement_is_opened_nonblocking_and_never_read(
@@ -294,7 +391,12 @@ def test_fifo_replacement_is_opened_nonblocking_and_never_read(
         assert flags & os.O_NONBLOCK
         return real_open(path, flags)
 
-    _assert_replacement_rejected(source, record, replace_with_fifo, "regular file")
+    _assert_replacement_rejected(
+        source,
+        record,
+        replace_with_fifo,
+        pytest.raises(ValueError, match="regular file"),
+    )
 
 
 def test_restore_record_path_after_alias_open_never_reads_acquired_source(
@@ -311,7 +413,12 @@ def test_restore_record_path_after_alias_open_never_reads_acquired_source(
         distinct.replace(path)
         return fd
 
-    _assert_replacement_rejected(source, record, open_alias_and_restore, "aliases")
+    _assert_replacement_rejected(
+        source,
+        record,
+        open_alias_and_restore,
+        pytest.raises(ValueError, match="aliases"),
+    )
     assert not source.samefile(record)
 
 

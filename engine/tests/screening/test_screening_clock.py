@@ -88,10 +88,20 @@ def test_build_accepts_last_feed_minute() -> None:
     assert bar.ohlc == row.ohlc
 
 
+class TimestampSubclass(int):
+    """Represent an integer subclass in direct bid inputs."""
+
+
 @pytest.mark.parametrize(
     "value",
-    [946_684_800_000.0, float("nan"), float("inf"), True],
-    ids=["aligned-float", "nan", "infinity", "bool"],
+    [
+        946_684_800_000.0,
+        float("nan"),
+        float("inf"),
+        True,
+        TimestampSubclass(946_684_800_000),
+    ],
+    ids=["aligned-float", "nan", "infinity", "bool", "aligned-int-subclass"],
 )
 def test_build_rejects_non_integer_timestamp_before_range_membership(
     monkeypatch: pytest.MonkeyPatch, value: object

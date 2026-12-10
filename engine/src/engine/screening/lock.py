@@ -1,6 +1,5 @@
 """Enforce the screening split and verify owner authorization for holdout I/O."""
 
-import errno
 import json
 import os
 import re
@@ -178,13 +177,8 @@ def _record_bytes(path: Path, source: Path | None) -> bytes:
     record_info = path.lstat()
     source_info = source.stat() if source is not None else None
     _check_record_file(record_info, source_info)
-    try:
-        # Nonblocking also prevents a concurrent replacement with a FIFO from hanging.
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except OSError as error:
-        if error.errno == errno.ELOOP:
-            raise ValueError("unlock record must not be a symlink") from error
-        raise
+    # Nonblocking also prevents a concurrent replacement with a FIFO from hanging.
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
         # Only read the checked descriptor, even if the path changes after lstat.
         opened_info = os.fstat(fd)
@@ -201,10 +195,7 @@ def _record_bytes(path: Path, source: Path | None) -> bytes:
 
 
 def _check_source_identity(source: Path, before: os.stat_result) -> None:
-    try:
-        after = source.stat()
-    except OSError as error:
-        raise ValueError(f"cannot recheck holdout source identity: {source}") from error
+    after = source.stat()
     # Once the identities agree, either snapshot can be used for the alias check.
     if not os.path.samestat(before, after):
         raise ValueError(

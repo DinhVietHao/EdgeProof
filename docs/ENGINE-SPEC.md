@@ -2052,10 +2052,11 @@ The input files are
 The CSV columns in order are `timestamp,open,high,low,close,volume`. The
 timestamp is a UTC epoch millisecond in `[946684800000, 4102444800000)`
 (2000-01-01Z through the exclusive 2100-01-01Z), divisible by 60,000.
-Each row closes 60,000 ms after its open. The D1 clock requires integer
-timestamps for direct bid rows, rejects booleans and timestamps outside
-the feed domain, and filters the requested range in integer milliseconds
-before converting row timestamps to ET session keys.
+Each row closes 60,000 ms after its open. Direct bid timestamps for the D1
+clock must have type `int` exactly. The clock raises `ValueError` for `int`
+subclasses, `bool`, `float` and timestamps outside the feed domain. It filters
+the requested range in integer milliseconds before converting row timestamps
+to ET session keys.
 
 Prices are positive integer ticks on the feed's exact grid. EURUSD, GBPUSD
 and AUDUSD have five price digits. XAUUSD, XAGUSD, USDJPY, DEUIDXEUR and
@@ -2069,8 +2070,11 @@ A zero inserted for computation in a fraction-only field does not count
 toward the limit.
 A price with more remaining fractional digits than the grid allows is
 off-grid. A high below either open or close or a low above either open
-or close is also an error. Row validation raises `ValueError` with the file
-and its one-based data row number. Missing minutes remain gaps.
+or close is also an error. The CSV reader raises `ValueError` for invalid
+content, invalid values and failed validation. The message names the file
+and, for row errors, the one-based data row number. Operating-system I/O
+errors, including missing files, permission failures and read errors,
+propagate unchanged as `OSError` subclasses. Missing minutes remain gaps.
 
 Pairing keeps the original bid and ask observations and joins their minute
 opens by equal timestamps. An unmatched minute is one-sided and invalid.
@@ -2138,9 +2142,14 @@ device and inode must differ as a pair from the source file's. Verification
 stats the source before opening the record with `O_NOFOLLOW | O_NONBLOCK`.
 It checks the opened descriptor with `fstat` and stats the source again.
 If the source identity changes or the descriptor matches either source
-identity, verification closes the descriptor without reading it. It
-reads only from the checked descriptor. The record size limit is 65,536
-bytes, with a bounded read of 65,537 bytes to detect an oversized record.
+identity, verification raises `ValueError` and closes the descriptor
+without reading it. A symlink detected by the pre-open regular-file check
+also raises `ValueError`. If the second source stat fails, its `OSError`
+propagates unchanged. `ELOOP` from the guarded record open also propagates
+unchanged. Verification reads only from the checked descriptor and closes
+every opened record descriptor on success or failure. The record size limit
+is 65,536 bytes, with a bounded read of 65,537 bytes to detect an oversized
+record.
 
 The record has exactly two keys, `payload` and `payload_sha256`. The
 digest has 64 hexadecimal characters. Verification accepts lowercase and
@@ -2161,12 +2170,18 @@ JSON values are invalid. The payload has exactly these fields.
 Every digest map key, including in caller expectations, must be nonempty,
 cannot be `.` or `..`, and cannot contain `/`, `\` or NUL.
 Verification matches every field against caller-supplied expectations.
-Ordinary invalid records raise before any holdout source is opened. A
-source descriptor acquired through a race is closed without any read.
-The lock prevents engine code from opening or reading holdout data
-without a verified owner record, accounting for same-path, symlink and
-hardlink aliases and identity changes during verification as described
-above. The owner is the only data-directory writer. Source changes by
+The approval record and holdout readers raise `ValueError` for invalid
+content, invalid values and failed validation. The message names the file
+and, for CSV row errors, the one-based data row number. Operating-system I/O
+errors, including missing files, permission failures and read errors,
+propagate unchanged as `OSError` subclasses.
+
+Without a verified owner record, engine code does not access source data
+through `open_holdout` or parse or yield any locked-period price or volume.
+The IS reader's cut-row timestamp check and the IS extractor's opaque
+whole-file hashing are the permitted pre-approval reads described above.
+A record descriptor that turns out to refer to a source is closed without
+reading it. The owner is the only data-directory writer. Source changes by
 that writer after verification succeeds are outside the threat model.
 After authorization, the reader checks the entire source against the
 SHA256 digest for its basename before parsing any holdout row. It yields
