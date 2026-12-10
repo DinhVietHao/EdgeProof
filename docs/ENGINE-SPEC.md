@@ -1576,6 +1576,62 @@ if a scored primary V1 trade has no eligible placement. For a shortage
 with nonempty primary V1, return the actual completed replicate and
 upper-tail counts with `blocked=true` and `inconclusive=false`.
 
+### H-046 @R12 Baseline B
+
+Use the H1 ×1 primary run on the full tape. Join placements and fills by
+stable simulator setup ID, including fills still open at the data end.
+Credit each order once by its fill's [ET session date](#10-clock-map-and-d1w1h4-bars)
+in the V1 window from [§14](#14-card-verdicts). Use the original submission
+date for an order without a fill. Each credited order requests one control.
+
+At the sell order's anchor f = c2 + 1, divide each of the following by
+Wilder ATR(14) at f. The signed offset d uses zone bottom minus anchor
+close, w uses the full zone width, and the signed leg size G uses the
+highest high of c1−10…c1−1 minus the lowest low of c2…f. Reflect the
+prices and directional comparisons for buys. The primary leg and width
+gates keep their ATR witness rows from [H-046 recognition](#h-046-mid-zone-recognition-d-134).
+
+Screen the sell pool in row order. Require twelve observed rows through s,
+a later row, post-s DOWN state, finite positive ATR at s and positive
+range. The difference between the twelve-row highest high and L[s] must
+be at least G × ATR at s. The interval from s through the earlier of
+s + 50 or the last observed row must intersect the ET window. Set the
+band bottom to C[s] + d × ATR at s and then the top to bottom + w × ATR
+at s. Require finite ordered bounds and top strictly below that highest
+high. The shortest gap from the closed band to each closed primary zone
+of either side must be at least ATR at s. Use primary zones live after s
+close, including formations and excluding terminals at that close.
+
+For every ID start the 2,000 children of `SeedSequence(2026)` independently.
+Use one generator per child. Process longs first and shorts second, each
+in ascending c2 order. Reserve every attempted row across both sides
+within that child. Check band, clearance and finite positive raw order
+geometry within 100 attempts per matched order, including the first.
+Reset row availability for the next child.
+
+Replay selected bands jointly at ×1. Apply full raw-interval D-131 formation
+in (s, s−11, matched card ID) order and the D-130 execution order from
+[§12](#12-card-runs). Place sells at the bottom, with stop at top +
+0.05 × ATR at s and initial target L[s]. Place mirrored buys at the top.
+Use [D-134](#h-046-mid-zone-run-d-134) strict raw target improvements
+through the row before first touch, with the original ID and expiry and
+priority reset on each replace. The order has one first return in the
+next 50 observed rows. Executable validity is decided at that touch.
+
+Apply the primary credit rule to replays. A cap drop makes the replica
+short. For accepted draws that lose credit, replenish once using the
+lost profiles, their remaining attempts and unused rows. Preserve the
+credited draws and replay the whole amended bundle. Block at any
+remaining shortage and retain the completed child prefix. With empty V1,
+skip draws and mark baseline evidence inconclusive. An eligible V1 fill
+with no original placement is a ledger error. Compare the primary and
+placement-complete replica V1 means as exact rationals of binary64
+returns. Count equality in the upper tail and use positive infinity for
+a complete replica with no scored close. Apply D-153 in [§14](#14-card-verdicts).
+
+Baseline A, the greater-than-72-hour gap view, H4/D1/M15 and trend at fill
+are deferred. The ×2 primary run supplies cost-stress evidence.
+
 ## §14 Card verdicts
 
 `engine.cards.card_verdicts(candles, family, inputs)` evaluates one ordered
@@ -1868,6 +1924,36 @@ report-only and outside the binding Baseline B and V5 checks. Use the full
 data horizon for the primary and control runs. Derive the gap-excluded
 view from the same run and show both denominators. Flag gaps longer than
 72 elapsed hours from the earliest row used by the setup through its exit.
+
+### H-046 @R12 mid-zone
+
+Form strong and known-weak cohorts separately on full H1. Apply the same
+pair, leg, width and physical zone rules as the primary. Require the
+observed follow row and positive ATR there, and record its post-close
+H-001 state. Use that state for grouping. Apply D-131 from [§12](#12-card-runs)
+to each cohort using the raw physical bands. Each admitted zone gets its
+own first executable return in the next 50 rows. Use the D-134 stop and
+target through the bar before touch and check D-130 executable validity at
+the touch. A rejected touch consumes that return. Each valid fill is
+independent of other positions.
+
+Use fills with an [ET session date](#10-clock-map-and-d1w1h4-bars) in the
+[D-153](#14-card-verdicts) window. Require all 200 observed rows j…j+199
+from the fill. Count and exclude truncated windows before looking for a
+hit. Use the rounded fill and original rounded stop to set an equal
+target distance in D-130 cent ticks. Scan from the fill row using
+executable bid for long exits and ask for short exits. Equality touches.
+The stop wins a same-row first double touch, which is counted as S5. A
+case with neither touch through the last row contributes to the denominator.
+
+Compare with-trend and counter-trend fills from the strong cohort in the
+first deciding part. Compare with-trend strong and with-trend weak fills
+in the second. Track undefined trend outside both comparisons. Record
+counts by side and group, including S5 and data-end exclusions. Pool
+directions, require at least 30 complete cases in each group, and compare
+by strict integer cross-products. Ties fail when both groups meet the
+floor. The book's 85% is descriptive. The deciding parts use the counts
+and the strict comparison. Combine them using the D-153 worst-of rule.
 
 ## §16 Validation report
 
