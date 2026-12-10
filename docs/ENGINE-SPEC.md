@@ -2036,8 +2036,9 @@ in place and decides the sentence on the failing checks. A JSON reason is
 
 ### 17.1 Scope and §1 mapping
 
-`engine.screening` provides the Dukascopy M1 adapter, ET17 D1 clock and
-holdout access boundary for position-based screening (D-168, D-171).
+`engine.screening` provides the Dukascopy M1 adapter, ET17 D1 clock,
+holdout access boundary, monthly rules R1–R3 and screening ledger for
+position-based screening (D-168, D-171).
 The package keeps computation pure and confines I/O to entry points.
 It imports no project-internal code outside engine, adds no dependency
 and writes no cache. See [Dependency rules](ARCHITECTURE.md#dependency-rules).
@@ -2306,3 +2307,117 @@ stay unavailable through split end, even if a later fill flattens the
 holding. x1 continues to value cash and NAV normally. Double negative
 swap amounts and apply nonnegative swap amounts at x1. Each scenario
 reports its own status and any reasons for an inconclusive result.
+
+### 17.9 Rules R1–R3
+
+The caller binds closed ET17 D1 bars to the instrument by building the bars
+from that instrument's own bid source. The D1 bar type carries no instrument
+identifier. The caller supplies the instrument's scheduled calendar through
+an inclusive last key. The rules recompute it with `session_calendar` from
+January 1 of the permitted start year through that last key and raise
+`ValueError` if the calendars differ. A bar key outside the calendar, a
+duplicate or non-increasing bar key, a bar interval or scheduled minute count
+that differs from the calendar, or an eligible bar without an integer close
+raises `ValueError`. Rules perform no file I/O.
+
+| Instruments | Permitted start year |
+| --- | ---: |
+| EURUSD, GBPUSD, USDJPY, AUDUSD | 2005 |
+| XAUUSD | 2006 |
+| XAGUSD | 2008 |
+| DEUIDXEUR | 2014 |
+| BRENTCMDUSD | 2018 |
+
+The rules use the validated `Split` bounds of §17.5. A candidate is each
+scheduled month-end whose ET17 close T is within `start <= T <= end`.
+Use only bars final at or before T. The bar final at T is available to the
+decision at T. If that bar is missing or ineligible, record
+`skipped_month_end` and hold. If it is eligible but any required endpoint
+precedes the calendar or has a missing or ineligible bar, record
+`undefined_lookback` and hold. Session lookbacks count scheduled ordinals
+even when intervening observations are missing. Month-end lookbacks count
+consecutive scheduled month-ends.
+
+Let `C_i` be the current bid close in exact integer ticks and `i` its
+scheduled ordinal. A positive, negative or zero difference has sign 1, −1
+or 0 respectively. Targets are in thirds of a native unit.
+
+| Rule | Required endpoints | Target thirds |
+| --- | --- | --- |
+| R1 | Ordinal `i - 252` | `3 * sign(C_i - C_{i-252})` |
+| R2 | Ordinals `i - 21`, `i - 63`, `i - 252` | Sum the three signs `sign(C_i - C_{i-k})` for those lags |
+| R3 | The current and previous nine scheduled month-ends | 3 if `10 * C_i` strictly exceeds the sum of the ten closes, otherwise 0 |
+
+Return one frozen record per candidate in time order. It includes the slot
+ID, month-end date key, T in UTC epoch milliseconds, status, endpoint date
+keys, component signs and target thirds or `None`. R1 and R2 report endpoint
+keys in lag order and R3 reports them from oldest through current. An
+endpoint before the calendar has key `None`. Component signs are present
+for decided R1 and R2 records. Each `decided` record also emits a
+`Decision(timestamp_ms, target_thirds)` in strictly increasing order. The
+execution and accounting rules of §17.5 and §17.6 handle zero deltas and
+decisions at split end.
+
+### 17.10 Ledger
+
+The family ID is `edgeproof-screen-family-v1`. A single manifest reserves
+all 39 slots in declaration order. Slot IDs have the form `<rule>.<feed id>`.
+The `family_reserved` payload has one key, `slots`, with this ordered list.
+
+| Rule | Status | Feed IDs in order |
+| --- | --- | --- |
+| R1 | `defined` | xauusd, xagusd, eurusd, gbpusd, usdjpy, audusd, deuidxeur, brentcmdusd |
+| R2 | `defined` | xauusd, xagusd, eurusd, gbpusd, usdjpy, audusd, deuidxeur, brentcmdusd |
+| R3 | `defined` | deuidxeur, xauusd, xagusd, brentcmdusd |
+| R5 | `declared` | usa500idxusd, usatechidxusd, deuidxeur |
+| R6 | `declared` | usa500idxusd, usatechidxusd |
+| R4 | `pending` | xauusd, xagusd, eurusd, gbpusd, usdjpy, audusd, deuidxeur, brentcmdusd |
+| R7 | `pending` | eurusd, gbpusd, usdjpy, audusd |
+| R8 | `pending` | brentcmdusd, usa500idxusd |
+
+Every slot object has `slot_id` and `status`. For a defined slot it also has
+`definition` and its lowercase `sha256`. Each initial definition has
+`schema` set to `edgeproof-rule-def-v1`, `rule`, `instrument` (the feed ID),
+`params`, `schedule_version` set to `et17-sched-v1` and `first_key` in
+`YYYY-MM-DD` format. The parameter object contains `lookback_sessions`
+equal to `[252]` for R1 or `[21,63,252]` for R2, or `month_ends` equal to
+10 for R3. The digest covers the canonical definition bytes.
+
+The caller injects the ledger path and a clock for record UTC timestamps.
+Each record is one canonical JSON object as in §17.4, with ASCII object
+keys and a single terminating LF. The record has exactly these keys.
+
+| Field | Value |
+| --- | --- |
+| `schema` | `edgeproof-ledger-v1` |
+| `seq` | Integer starting at 0 and incrementing by 1 per stored record |
+| `event` | `family_reserved`, `slot_defined` or `outcome` |
+| `utc` | Injected UTC time as `YYYY-MM-DDTHH:MM:SSZ` |
+| `family_id` | `edgeproof-screen-family-v1` |
+| `slot_id` | Reserved slot ID or `null` |
+| `fingerprint` | Opaque 64-character lowercase hexadecimal digest or `null` |
+| `prev_hash` | 64 zeros at sequence 0, otherwise the previous record hash |
+| `payload` | Event-specific object |
+| `record_hash` | Lowercase SHA256 of the canonical record bytes with this key omitted |
+
+The latest `record_hash` is the ledger head. An empty ledger has no head.
+The first event must be `family_reserved` with both `slot_id` and
+`fingerprint` null. It occurs exactly once. A `slot_defined` event defines
+a declared or pending slot once, with a null fingerprint and a payload
+of `definition` and its canonical `sha256`. An `outcome` requires a defined
+slot, a fingerprint and an object payload. Each defined slot can record one
+outcome. Retrying the same slot definition with identical definition and
+digest, or the same outcome with identical fingerprint and payload,
+returns the original record without a write. A conflicting retry or a
+second reservation raises `ValueError`.
+
+Append opens the file with `O_APPEND | O_CREAT` and mode `0o644`, acquires
+an exclusive `flock` on that descriptor and verifies the entire file
+under the lock. It writes one complete record in a single write, treats
+a short write as an error, syncs the file, and syncs the parent directory
+on the first record before releasing the lock. Verification requires a
+terminating LF and byte-for-byte canonical encoding on every line, the
+correct schema and keys, a valid event sequence and consistent family ID
+and hashes. An invalid or torn line raises `ValueError` naming its
+1-based line number. Verification leaves the file as found. OS errors
+propagate.
