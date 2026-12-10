@@ -7,6 +7,7 @@ from engine.cards._baseline import (
     CardBaselineResult,
     card_baseline,
 )
+from engine.cards._batch2_midzone import build_batch2_midzone_input
 from engine.cards._batch2_quasimodo import (
     Batch2QuasimodoFamily,
     build_batch2_quasimodo_inputs,
@@ -137,6 +138,7 @@ __all__ = [
     "assemble_validation_report",
     "batch1_signals",
     "batch2_verdicts",
+    "build_batch2_midzone_input",
     "build_batch2_quasimodo_inputs",
     "card_baseline",
     "card_book_claim",
