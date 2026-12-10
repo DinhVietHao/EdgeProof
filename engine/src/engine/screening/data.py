@@ -1,4 +1,4 @@
-"""Read Dukascopy M1 data with exact prices and pair observations by UTC open."""
+"""Read exact screening inputs and pair M1 observations by UTC open."""
 
 import re
 from collections.abc import Iterable, Iterator
@@ -7,7 +7,7 @@ from enum import StrEnum
 from fractions import Fraction
 from hashlib import sha256
 from pathlib import Path
-from typing import BinaryIO, Literal
+from typing import BinaryIO, Final, Literal
 
 from engine.screening import FEED_MINUTE_OPENS_MS, HOLDOUT_START_MS, MINUTE_MS
 
@@ -18,6 +18,26 @@ _MAX_NUMERIC_LENGTH = 64
 _INTEGER = re.compile(rb"[+-]?[0-9]+")
 _DECIMAL = re.compile(rb"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)")
 _MANIFEST_LINE = re.compile(r"([0-9a-fA-F]{64}) [ *](.+)")
+SWAP_SNAPSHOT_SHA256: Final = (
+    "4830850bc0eabf4ebec87edd3834e6b2c1832dea89fc30ffe5d19e06a2c15fe1"
+)
+_SWAP_METADATA = (
+    "#snapshot_utc",
+    "#company",
+    "#server",
+    "#account_currency",
+    "#account_trade_mode",
+    "#terminal_build",
+)
+_SWAP_HEADER = (
+    "name path description currency_base currency_profit currency_margin digits "
+    "point trade_tick_size trade_tick_value trade_contract_size trade_calc_mode "
+    "swap_mode swap_long swap_short swap_rollover3days swap_sun swap_mon "
+    "swap_tue swap_wed swap_thu swap_fri swap_sat bid ask trade_calc_mode_name "
+    "swap_mode_name swap_rollover3days_name"
+).split()
+_WEEKDAY_FIELDS = ("swap_mon", "swap_tue", "swap_wed", "swap_thu", "swap_fri")
+_SWAP_SYMBOL_COUNT = 1484
 
 
 class Instrument(StrEnum):
@@ -36,6 +56,140 @@ class Instrument(StrEnum):
     def digits(self) -> int:
         """Return the feed's number of decimal price digits."""
         return 5 if self in (self.EURUSD, self.GBPUSD, self.AUDUSD) else 3
+
+
+_SWAP_SYMBOLS = {
+    "XAUUSD.s": Instrument.XAUUSD,
+    "XAGUSD.s": Instrument.XAGUSD,
+    "EURUSD.s": Instrument.EURUSD,
+    "GBPUSD.s": Instrument.GBPUSD,
+    "USDJPY.s": Instrument.USDJPY,
+    "AUDUSD.s": Instrument.AUDUSD,
+    "GER40.s": Instrument.DEUIDXEUR,
+    "UKOUSD.s": Instrument.BRENTCMDUSD,
+}
+
+
+class SwapMode(StrEnum):
+    """Broker swap conventions supported by screening."""
+
+    POINTS = "SYMBOL_SWAP_MODE_POINTS"
+    CURRENCY_SYMBOL = "SYMBOL_SWAP_MODE_CURRENCY_SYMBOL"
+
+
+@dataclass(frozen=True, slots=True)
+class SwapSpec:
+    """One instrument's broker rates and scale, with Monday–Friday ratios."""
+
+    instrument: Instrument
+    profit_currency: str
+    mode: SwapMode
+    swap_long: Fraction
+    swap_short: Fraction
+    point: Fraction
+    contract_size: Fraction
+    weekday_ratios: tuple[int, ...]
+
+    def __post_init__(self) -> None:
+        """Reject unsupported modes, inexact rates, scales and weekday ratios."""
+        if not isinstance(self.mode, SwapMode):
+            raise ValueError(f"unsupported swap mode {self.mode!r}")
+        for value in (self.swap_long, self.swap_short, self.point, self.contract_size):
+            if not isinstance(value, Fraction):
+                raise ValueError(f"swap rate or scale must be a Fraction: {value!r}")
+        if self.point <= 0 or self.contract_size <= 0:
+            raise ValueError(
+                f"point and contract size must be positive: "
+                f"{self.point}, {self.contract_size}"
+            )
+        if (
+            not isinstance(self.weekday_ratios, tuple)
+            or len(self.weekday_ratios) != len(_WEEKDAY_FIELDS)
+            or any(
+                type(ratio) is not int or ratio not in (0, 1, 3)
+                for ratio in self.weekday_ratios
+            )
+        ):
+            raise ValueError(f"invalid weekday swap ratios {self.weekday_ratios!r}")
+
+
+def _swap_decimal(field: str) -> Fraction:
+    normalized, _ = _decimal(field.encode("iso-8859-1"))
+    return Fraction(normalized.decode("ascii"))
+
+
+def _swap_ratio(field: str) -> int:
+    value = _swap_decimal(field)
+    if value not in (0, 1, 3):
+        raise ValueError(f"invalid weekday swap ratio {field!r}")
+    return int(value)
+
+
+def _swap_spec(instrument: Instrument, row: dict[str, str]) -> SwapSpec:
+    return SwapSpec(
+        instrument=instrument,
+        profit_currency=row["currency_profit"],
+        mode=SwapMode(row["swap_mode_name"]),
+        swap_long=_swap_decimal(row["swap_long"]),
+        swap_short=_swap_decimal(row["swap_short"]),
+        point=_swap_decimal(row["point"]),
+        contract_size=_swap_decimal(row["trade_contract_size"]),
+        weekday_ratios=tuple(_swap_ratio(row[field]) for field in _WEEKDAY_FIELDS),
+    )
+
+
+def load_swap_snapshot(source: Path) -> dict[Instrument, SwapSpec]:
+    """Read pinned broker metadata from a TSV path, hashing before parsing.
+
+    Return frozen specs keyed by feed instrument. Bad content raises ValueError
+    with the path. Operating-system I/O errors propagate unchanged.
+    """
+    raw = source.read_bytes()
+    if sha256(raw).hexdigest() != SWAP_SNAPSHOT_SHA256:
+        raise ValueError(f"{source}: swap snapshot SHA256 mismatch")
+    try:
+        return _parse_swap_snapshot(raw)
+    except ValueError as error:
+        raise ValueError(f"{source}: {error}") from error
+
+
+def _parse_swap_snapshot(raw: bytes) -> dict[Instrument, SwapSpec]:
+    lines = raw.decode("iso-8859-1").removesuffix("\r\n").split("\r\n")
+    if any("\r" in line or "\n" in line for line in lines):
+        raise ValueError("swap snapshot requires CRLF records")
+    header_index = len(_SWAP_METADATA)
+    metadata = tuple(line.partition("\t")[0] for line in lines[:header_index])
+    if metadata != _SWAP_METADATA or len(lines) <= header_index:
+        raise ValueError("invalid swap snapshot metadata")
+    if lines[header_index].split("\t") != _SWAP_HEADER:
+        raise ValueError("invalid swap snapshot header")
+    rows = lines[header_index + 1 :]
+    if len(rows) != _SWAP_SYMBOL_COUNT:
+        raise ValueError(f"expected {_SWAP_SYMBOL_COUNT} swap symbols, got {len(rows)}")
+    return _select_swap_specs(rows)
+
+
+def _select_swap_specs(rows: list[str]) -> dict[Instrument, SwapSpec]:
+    specs: dict[Instrument, SwapSpec] = {}
+    seen: set[str] = set()
+    for line in rows:
+        fields = line.split("\t")
+        symbol = fields[0]
+        if len(fields) != len(_SWAP_HEADER) or not symbol or symbol in seen:
+            raise ValueError(f"invalid or duplicate swap row for {symbol!r}")
+        seen.add(symbol)
+        if (instrument := _SWAP_SYMBOLS.get(symbol)) is None:
+            continue
+        try:
+            specs[instrument] = _swap_spec(
+                instrument, dict(zip(_SWAP_HEADER, fields, strict=True))
+            )
+        except ValueError as error:
+            raise ValueError(f"swap symbol {symbol}: {error}") from error
+    missing = _SWAP_SYMBOLS.keys() - seen
+    if missing:
+        raise ValueError(f"missing swap symbols: {', '.join(sorted(missing))}")
+    return specs
 
 
 @dataclass(frozen=True, slots=True)

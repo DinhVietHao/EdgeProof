@@ -2178,6 +2178,105 @@ propagate unchanged as `OSError` subclasses.
 
 Without a verified owner record, engine code does not access source data
 through `open_holdout` or parse or yield any locked-period price or volume.
+
+### 17.5 Execution
+
+The caller supplies paired M1 observations, a half-open split and decisions
+in strictly increasing UTC time. Minute labels increase strictly, use the
+feed's minute grid and must be earlier than split end. Quotes before split
+start do not enter execution or marks. A quote at or after split end raises
+`ValueError`. Execution and accounting do not open feed files.
+
+The split starts flat with zero cash. Holdings and targets are integer thirds
+from −3 through +3 of one native unit. Booleans are invalid. A decision time
+T must be a Monday–Friday ET17 instant inside the split. At T, the order delta
+is target minus current holding. A zero delta is logged as no order. A flip
+executes the full delta in a single order. A new decision cancels any still
+pending order as superseded. Under the weekday ET17 rule, the prior order
+reaches its expiry by the next eligible decision time, and expiry at that
+instant precedes the new decision.
+
+The deadline D is the next Monday–Friday ET17 instant after T. Execute at
+the first scheduled open with label t in `[T, D)` and before split end
+whose bid and ask opens are both present, positive, on grid and uncrossed.
+Buys pay the ask and sells receive the bid. A zero spread is fillable and
+flagged. A fill records T, t, side, signed delta, bid, ask, price, the zero
+spread flag and the wait `t − T` in milliseconds. With no valid open the
+order expires at D and is logged with the holding unchanged. A pending
+order at split seal, including one whose window contains no scheduled
+minute before seal, is cancelled and logged at split end.
+
+Feed prices convert exactly as `Fraction(ticks, 10**feed_digits)` using
+the digits in §17.2. A fill changes cash by `−(delta_thirds / 3) × price`.
+Cash, marks, NAV and swap are exact fractions in native profit currency.
+The engine performs no float conversion or rounding.
+
+### 17.6 Marks and checkpoints
+
+Checkpoints occur at every Monday–Friday ET17 instant C in `(start, end]`.
+The split starts with no mark. At each checkpoint apply these phases in order.
+
+1. Close minutes whose label plus 60,000 ms is at or before C.
+2. Mark at the midpoint of the latest scheduled minute whose closing bid
+   and ask are both present, positive, on grid and uncrossed. A carried
+   mark is stale when its close time is at or before the prior checkpoint.
+   Report mark age `stale_ms = C − close_time` when a mark exists.
+3. Accrue swap on the holding after all fills with labels earlier than C.
+4. Record NAV as cash plus `(holding_thirds / 3) × mark`. A flat holding's
+   NAV is its cash even if no mark exists.
+5. At split end, cancel any pending order and seal the book.
+6. Otherwise evaluate the decision at C, if supplied. A fill labelled C
+   belongs to the following interval.
+
+A held checkpoint with no mark ever has unavailable NAV and is inconclusive.
+A held terminal book is inconclusive unless a valid paired close occurred
+after the previous checkpoint and at or before split end. Use split start
+as the first interval's lower bound. Sealing between ET17 instants applies
+the same pending-order and terminal mark rules without adding a checkpoint.
+
+### 17.7 Swap
+
+Every Monday–Friday ET17 checkpoint applies the broker ratio for that ET
+weekday, including holidays and sessions with missing quotes. For a nonzero
+holding, use the signed long rate for a positive holding and the signed
+short rate for a negative holding. Add
+`rate × factor × weekday_ratio × abs(holding_thirds / 3)` to cash. The
+factor is point for `SYMBOL_SWAP_MODE_POINTS` and inverse contract size
+for `SYMBOL_SWAP_MODE_CURRENCY_SYMBOL`. The result is per native profit
+currency, with no currency conversion.
+
+The swap loader takes an injected PU Prime snapshot path. It verifies
+SHA256 `4830850bc0eabf4ebec87edd3834e6b2c1832dea89fc30ffe5d19e06a2c15fe1`
+before parsing the ISO-8859-1, CRLF TSV. Six metadata rows precede the header
+and 1,484 symbol records. The loader selects the eight feed-to-broker mappings
+and returns frozen per-instrument specs.
+
+| Feed | Broker |
+| --- | --- |
+| XAUUSD | XAUUSD.s |
+| XAGUSD | XAGUSD.s |
+| EURUSD | EURUSD.s |
+| GBPUSD | GBPUSD.s |
+| USDJPY | USDJPY.s |
+| AUDUSD | AUDUSD.s |
+| DEUIDXEUR | GER40.s |
+| BRENTCMDUSD | UKOUSD.s |
+
+Each selected mode must be one of the two modes above. Rates, point and
+contract size parse from plain decimal strings to exact fractions. Point
+and contract size must be positive, and Monday–Friday ratios must be 0, 1
+or 3. Invalid content or values raise `ValueError`. Operating-system I/O
+errors propagate unchanged.
+
+### 17.8 Cost stress
+
+Compute x1 and x2 in one pass with shared decisions, fill labels, expiries
+and marks. At x2 keep the mid fixed and double the half-spread. A buy pays
+`ask + (ask − bid) / 2` and a sell receives `bid − (ask − bid) / 2`.
+A nonpositive stressed fill price makes x2 inconclusive and its cash and
+NAV unavailable from that fill forward. Double negative swap amounts and
+apply nonnegative swap amounts at x1. Each scenario reports its own status
+and any reasons for an inconclusive result.
 The IS reader's cut-row timestamp check and the IS extractor's opaque
 whole-file hashing are the permitted pre-approval reads described above.
 A record descriptor that turns out to refer to a source is closed without
