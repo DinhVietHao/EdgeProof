@@ -2031,3 +2031,158 @@ and carry the reason at card level in JSON when V2 is among the deciding
 checks. Ties count. A V3 or V5 failure leaves the V2 label and sample reason
 in place and decides the sentence on the failing checks. A JSON reason is
 `null` where it does not apply.
+
+## §17 Position-based screening
+
+### 17.1 Scope and §1 mapping
+
+`engine.screening` provides the Dukascopy M1 adapter, ET17 D1 clock and
+holdout access boundary for position-based screening (D-168, D-171).
+The package keeps computation pure and confines I/O to entry points.
+It imports no project-internal code outside engine, adds no dependency
+and writes no cache. See [Dependency rules](ARCHITECTURE.md#dependency-rules).
+For screening, D-168 and D-171 replace §1's R-multiple with fixed risk,
+SL/TP and random-entry baseline invariants. The §1 requirements for closed-bar
+inputs, next-bar execution, costs always on and determinism still apply.
+
+### 17.2 M1 source and pairing
+
+The input files are
+`<data_dir>/dukascopy/<instrument>/<instrument>-m1-<bid|ask>-2005-2025.csv`.
+The CSV columns in order are `timestamp,open,high,low,close,volume`. The
+timestamp is a UTC epoch millisecond in `[946684800000, 4102444800000)`
+(2000-01-01Z through the exclusive 2100-01-01Z), divisible by 60,000.
+Each row closes 60,000 ms after its open. Direct bid timestamps for the D1
+clock must have type `int` exactly. The clock raises `ValueError` for `int`
+subclasses, `bool`, `float` and timestamps outside the feed domain. It filters
+the requested range in integer milliseconds before converting row timestamps
+to ET session keys.
+
+Prices are positive integer ticks on the feed's exact grid. EURUSD, GBPUSD
+and AUDUSD have five price digits. XAUUSD, XAGUSD, USDJPY, DEUIDXEUR and
+BRENTCMDUSD have three. Volume is an exact nonnegative fraction. Numeric
+fields use plain decimal notation. Empty fields, booleans, nonfinite
+values, exponents, off-grid prices and duplicate or decreasing timestamps
+are errors. Before exact conversion, strip leading integer zeros except
+one, trailing fractional zeros and a decimal point with no remaining
+fractional digits. The normalized field may contain at most 64 characters.
+A zero inserted for computation in a fraction-only field does not count
+toward the limit.
+A price with more remaining fractional digits than the grid allows is
+off-grid. A high below either open or close or a low above either open
+or close is also an error. The CSV reader raises `ValueError` for invalid
+content, invalid values and failed validation. The message names the file
+and, for row errors, the one-based data row number. Operating-system I/O
+errors, including missing files, permission failures and read errors,
+propagate unchanged as `OSError` subclasses. Missing minutes remain gaps.
+
+Pairing keeps the original bid and ask observations and joins their minute
+opens by equal timestamps. An unmatched minute is one-sided and invalid.
+Open and close flags are independent. A crossed quote (bid above ask) is
+invalid. A zero spread is valid and flagged separately from a positive spread.
+
+### 17.3 ET17 D1 bars and eligibility
+
+The ET zone is `America/New_York`. A minute open before 17:00 ET takes
+that calendar date as its key. An open at or after 17:00 ET takes the
+next date. The bin for key D is the half-open interval from 17:00 ET
+on D−1 through 17:00 ET on D, represented in UTC epoch ms. Monday
+through Friday are session keys.
+
+The frozen schedule version is `et17-sched-v1`. A minute is scheduled
+when its open lands in the applicable half-open local window.
+
+| Instruments | Zone | Schedule |
+| --- | --- | --- |
+| EURUSD, GBPUSD, USDJPY, AUDUSD | `America/New_York` | Sunday 17:00 to Friday 17:00 |
+| XAUUSD, XAGUSD | `America/New_York` | Sunday 17:00 to Friday 17:00, excluding 17:00 to 18:00 each day |
+| DEUIDXEUR | `Europe/Berlin` | Monday to Friday, 01:00 to 22:00 each day |
+| BRENTCMDUSD | `Europe/London` | Monday to Friday, 01:00 to 23:00 each day |
+
+Holidays stay on the schedule. For each weekday bin, N counts scheduled
+minute opens by stepping through UTC minutes and evaluating each in its
+schedule zone. N = 0 denotes a non-session. A weekday-bin bid row outside
+the schedule is tagged `outside_schedule`, counted for that bin and
+excluded from the bar and n. A scheduled bid minute with a Saturday or
+Sunday key is tagged `weekend_key` and counted without entering a D1 bar.
+
+For a session, n counts the unique scheduled bid minutes present. D1
+open is the first open, high is the highest high, low is the lowest low,
+close is the last close and volume is the exact sum. The bar is eligible
+if N > 0 and `10*n >= 9*N`. If n = 0, OHLC is absent. The bar becomes
+final at the scheduled ET17 close and uses only minutes whose close is
+at or before it.
+
+The last weekday key with N > 0 in an ET calendar month is its scheduled
+month-end. The schedule fixes that key before observations are considered.
+An ineligible or missing month-end is unusable. The calendar exposes
+zero-based ordinals across scheduled sessions in the requested range,
+including sessions with missing or ineligible bars.
+
+### 17.4 Holdout lock and IS extract
+
+The holdout covers ET keys 2022-01-01 through 2025-12-31. Its half-open
+UTC minute-open range is `[1640988000000, 1767218400000)`. In-sample (IS)
+owns earlier opens, including `1640987940000`, the minute that closes at
+the cut. Opens at or after `1767218400000` belong to neither split. In IS
+mode a bin straddling the cut raises an error.
+
+The IS reader streams the source and stops after checking the timestamp
+of the first row at or after the cut. Its price and volume fields and
+later rows are never parsed. The IS extractor hashes the entire source as
+opaque bytes and checks its SHA256 against `MANIFEST.sha256` before parsing
+any rows. It writes the exact
+source byte prefix (header and rows with opens before the cut) to the
+caller-provided output and returns its SHA256.
+
+`open_holdout` first verifies an owner-written JSON record at
+`<data_dir>/locks/holdout-unlock-v1.json` by default. The record must be a
+regular file and its final path component cannot be a symlink. Its
+device and inode must differ as a pair from the source file's. Verification
+stats the source before opening the record with `O_NOFOLLOW | O_NONBLOCK`.
+It checks the opened descriptor with `fstat` and stats the source again.
+If the source identity changes or the descriptor matches either source
+identity, verification raises `ValueError` and closes the descriptor
+without reading it. A symlink detected by the pre-open regular-file check
+also raises `ValueError`. If the second source stat fails, its `OSError`
+propagates unchanged. `ELOOP` from the guarded record open also propagates
+unchanged. Verification reads only from the checked descriptor and closes
+every opened record descriptor on success or failure. The record size limit
+is 65,536 bytes, with a bounded read of 65,537 bytes to detect an oversized
+record.
+
+The record has exactly two keys, `payload` and `payload_sha256`. The
+digest has 64 hexadecimal characters. Verification accepts lowercase and
+uppercase hex digits. The hash covers the exact canonical payload bytes,
+encoded as UTF-8 with sorted object keys and separators `(",", ":")`.
+Non-ASCII characters are literal UTF-8 bytes. Floating-point and nonfinite
+JSON values are invalid. The payload has exactly these fields.
+
+| Field | Value |
+| --- | --- |
+| `schema` | `edgeproof-holdout-unlock-v1` |
+| `manifest_id`, `manifest_sha256` | Expected manifest identifier and SHA256 |
+| `holdout_start_ms`, `holdout_end_ms` | Integer UTC epoch ms bounds above |
+| `config_sha256`, `family_id`, `ledger_head` | Expected configuration SHA256, family identifier and ledger head |
+| `source_sha256`, `is_extract_sha256` | Objects mapping basenames to hex SHA256 digests |
+| `issued_at_utc` | Expected ISO 8601 UTC timestamp ending in `Z` |
+
+Every digest map key, including in caller expectations, must be nonempty,
+cannot be `.` or `..`, and cannot contain `/`, `\` or NUL.
+Verification matches every field against caller-supplied expectations.
+The approval record and holdout readers raise `ValueError` for invalid
+content, invalid values and failed validation. The message names the file
+and, for CSV row errors, the one-based data row number. Operating-system I/O
+errors, including missing files, permission failures and read errors,
+propagate unchanged as `OSError` subclasses.
+
+Without a verified owner record, engine code does not access source data
+through `open_holdout` or parse or yield any locked-period price or volume.
+The IS reader's cut-row timestamp check and the IS extractor's opaque
+whole-file hashing are the permitted pre-approval reads described above.
+A record descriptor that turns out to refer to a source is closed without
+reading it. The owner is the only data-directory writer. Source changes by
+that writer after verification succeeds are outside the threat model.
+After authorization, the reader checks the entire source against the
+SHA256 digest for its basename before parsing any holdout row. It yields
+validated rows inside the holdout range. Verification writes no files.
