@@ -37,6 +37,7 @@ _SWAP_HEADER = (
     "swap_mode_name swap_rollover3days_name"
 ).split()
 _WEEKDAY_FIELDS = ("swap_mon", "swap_tue", "swap_wed", "swap_thu", "swap_fri")
+_SWAP_RATIO_FIELDS = ("swap_sun", *_WEEKDAY_FIELDS, "swap_sat")
 _SWAP_SYMBOL_COUNT = 1484
 
 
@@ -118,14 +119,15 @@ def _swap_decimal(field: str) -> Fraction:
     return Fraction(normalized.decode("ascii"))
 
 
-def _swap_ratio(field: str) -> int:
-    value = _swap_decimal(field)
+def _swap_ratio(field: str, raw_value: str) -> int:
+    value = _swap_decimal(raw_value)
     if value not in (0, 1, 3):
-        raise ValueError(f"invalid weekday swap ratio {field!r}")
+        raise ValueError(f"invalid weekday swap ratio {field}={raw_value!r}")
     return int(value)
 
 
 def _swap_spec(instrument: Instrument, row: dict[str, str]) -> SwapSpec:
+    ratios = {field: _swap_ratio(field, row[field]) for field in _SWAP_RATIO_FIELDS}
     return SwapSpec(
         instrument=instrument,
         profit_currency=row["currency_profit"],
@@ -134,7 +136,7 @@ def _swap_spec(instrument: Instrument, row: dict[str, str]) -> SwapSpec:
         swap_short=_swap_decimal(row["swap_short"]),
         point=_swap_decimal(row["point"]),
         contract_size=_swap_decimal(row["trade_contract_size"]),
-        weekday_ratios=tuple(_swap_ratio(row[field]) for field in _WEEKDAY_FIELDS),
+        weekday_ratios=tuple(ratios[field] for field in _WEEKDAY_FIELDS),
     )
 
 
@@ -239,6 +241,15 @@ class M1Pair:
     ask: M1Row | None
     open_flag: PairFlag
     close_flag: PairFlag
+
+    def __post_init__(self) -> None:
+        """Raise ValueError if a present side has a different minute label."""
+        for side, row in (("bid", self.bid), ("ask", self.ask)):
+            if row is not None and row.timestamp_ms != self.timestamp_ms:
+                raise ValueError(
+                    f"{side} timestamp {row.timestamp_ms!r} differs from pair label "
+                    f"{self.timestamp_ms!r}"
+                )
 
 
 def source_path(

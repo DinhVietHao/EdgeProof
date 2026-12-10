@@ -243,7 +243,7 @@ def test_mark_uses_valid_scheduled_closes_and_stale_terminal_is_inconclusive() -
     assert not initial.stale and initial.stale_ms == 0
     assert terminal.stale and terminal.stale_ms == end - first
     assert terminal.holding_thirds == 3
-    assert result.expiries == (Expiry(first, end, -3, "split_end"),)
+    assert result.expiries == (Expiry(first, end, -3, "expired"),)
     assert (
         result.x1.issues
         == result.x2.issues
@@ -308,6 +308,45 @@ def test_nonpositive_stress_only_invalidates_x2(ask: int) -> None:
     assert result.x2.issues == (Inconclusive("nonpositive_stressed_fill", t),)
     assert checkpoint.x1.cash == Fraction(11, 10)
     assert checkpoint.x2 == Valuation(Fraction(1, 10), None, None)
+
+
+@pytest.mark.parametrize("include_end_decision", [False, True])
+def test_f01_deadline_at_split_end_expires_before_terminal_decision(
+    include_end_decision: bool,
+) -> None:
+    start, end = 1710190800000, 1710277200000
+    decisions = [Decision(start, 1)]
+    expected = [Expiry(start, end, 1, "expired")]
+    if include_end_decision:
+        decisions.append(Decision(end, -1))
+        expected.append(Expiry(end, end, -1, "split_end"))
+    result = account_screening(Split(start, end), _FX, decisions, ())
+    assert result.expiries == tuple(expected)
+    assert result.fills == ()
+    assert result.holding_thirds == 0
+    assert len(result.checkpoints) == 1
+
+
+def test_f07_flatten_does_not_restore_unavailable_x2_balances() -> None:
+    start, flatten, end = (_et17(day) for day in (4, 5, 6))
+    result = account_screening(
+        Split(start, end),
+        _FX,
+        [Decision(start, -3), Decision(flatten, 0)],
+        [_pair(start, 100000, 300000), _pair(flatten, 100000, 100000)],
+    )
+    sell, buy = result.fills
+    assert sell.stressed_price == 0
+    assert buy.stressed_price == 1
+    before, after = result.checkpoints
+    assert before.x2 == Valuation(Fraction(1, 10), None, None)
+    assert after.holding_thirds == result.holding_thirds == 0
+    assert after.x2 == Valuation(Fraction(0), None, None)
+    assert result.x2.final_cash is None
+    assert result.x2.issues == (Inconclusive("nonpositive_stressed_fill", start),)
+    assert after.x1 == Valuation(Fraction(0), Fraction(1, 10), Fraction(1, 10))
+    assert result.x1.final_cash == Fraction(1, 10)
+    assert result.x1.status == "ok"
 
 
 def test_currency_symbol_divides_by_contract_and_zero_ratio_waives_charge() -> None:

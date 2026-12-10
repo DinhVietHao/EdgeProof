@@ -136,7 +136,7 @@ def _mark_issue(interval: ExecutionInterval, mark: Mark | None) -> Inconclusive 
         return None
     if interval.terminal and interval.mark is None:
         return Inconclusive("missing_terminal_mark", interval.timestamp_ms)
-    if mark is None and interval.weekday is not None:
+    if mark is None:
         return Inconclusive("missing_mark", interval.timestamp_ms)
     return None
 
@@ -174,11 +174,14 @@ def account_screening(
 
         holding = interval.holding_thirds
         mark = interval.mark or mark
-        if interval.weekday is not None:
-            checkpoints.append(_checkpoint(interval, mark, swap, base, stress))
+        checkpoints.append(_checkpoint(interval, mark, swap, base, stress))
         if (issue := _mark_issue(interval, mark)) is not None:
             base.issues.append(issue)
             stress.issues.append(issue)
+        if isinstance(interval.terminal_event, Expiry):
+            expiries.append(interval.terminal_event)
+        elif isinstance(interval.terminal_event, NoOrder):
+            no_orders.append(interval.terminal_event)
 
     return ScreeningResult(
         swap.profit_currency,

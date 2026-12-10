@@ -124,6 +124,16 @@ def test_swap_snapshot_selects_mapped_symbols_and_parses_exact_decimals(
     )
 
 
+def _write_invalid_selected_swap_field(
+    path: Path, monkeypatch: pytest.MonkeyPatch, field: str, value: str
+) -> None:
+    lines = _snapshot_lines()
+    fields = lines[7].split("\t")
+    fields[_SWAP_TEST_HEADER.index(field)] = value
+    lines[7] = "\t".join(fields)
+    _write_swap_fixture(path, monkeypatch, lines)
+
+
 @pytest.mark.parametrize(
     ("field", "value", "error"),
     [
@@ -139,15 +149,21 @@ def test_swap_snapshot_selects_mapped_symbols_and_parses_exact_decimals(
 def test_swap_snapshot_rejects_invalid_selected_metadata(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, field: str, value: str, error: str
 ) -> None:
-    lines = _snapshot_lines()
-    fields = lines[7].split("\t")
-    fields[_SWAP_TEST_HEADER.index(field)] = value
-    lines[7] = "\t".join(fields)
     path = tmp_path / "swaps.tsv"
-    _write_swap_fixture(path, monkeypatch, lines)
+    _write_invalid_selected_swap_field(path, monkeypatch, field, value)
     with pytest.raises(
         ValueError, match=rf"swaps\.tsv: swap symbol XAUUSD\.s:.*{error}"
     ):
+        load_swap_snapshot(path)
+
+
+@pytest.mark.parametrize("field", ["swap_sun", "swap_sat"])
+def test_f05_swap_snapshot_rejects_weekend_ratio_two(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, field: str
+) -> None:
+    path = tmp_path / "swaps.tsv"
+    _write_invalid_selected_swap_field(path, monkeypatch, field, "2.00")
+    with pytest.raises(ValueError, match=rf"swap symbol XAUUSD\.s:.*{field}='2\.00'"):
         load_swap_snapshot(path)
 
 
@@ -193,15 +209,29 @@ def test_swap_snapshot_io_error_propagates(tmp_path: Path) -> None:
         load_swap_snapshot(tmp_path / "missing.tsv")
 
 
-def test_pinned_owner_swap_snapshot_metadata() -> None:
+def _owner_swap_snapshot_path() -> Path:
     configured_dir = environ.get("EDGEPROOF_DATA_DIR")
-    data_dir = (
-        Path(configured_dir) if configured_dir else Path.home() / "data" / "edgeproof"
+    if not configured_dir:
+        pytest.skip(
+            "EDGEPROOF_DATA_DIR is unset or empty; opt in to owner swap metadata"
+        )
+    return Path(configured_dir) / "swaps" / "edgeproof-swaps-20261210-1003-v2.tsv"
+
+
+def test_f06_owner_swap_snapshot_requires_explicit_data_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("EDGEPROOF_DATA_DIR", raising=False)
+    with pytest.raises(pytest.skip.Exception, match="EDGEPROOF_DATA_DIR is unset"):
+        _owner_swap_snapshot_path()
+    monkeypatch.setenv("EDGEPROOF_DATA_DIR", str(tmp_path))
+    assert _owner_swap_snapshot_path() == (
+        tmp_path / "swaps" / "edgeproof-swaps-20261210-1003-v2.tsv"
     )
-    path = data_dir / "swaps" / "edgeproof-swaps-20261210-1003-v2.tsv"
-    if configured_dir is None and not path.is_file():
-        pytest.skip("owner swap metadata is not available on this runner")
-    specs = load_swap_snapshot(path)
+
+
+def test_pinned_owner_swap_snapshot_metadata() -> None:
+    specs = load_swap_snapshot(_owner_swap_snapshot_path())
     assert set(specs) == set(Instrument)
     jpy, ger40 = specs[Instrument.USDJPY], specs[Instrument.DEUIDXEUR]
     assert jpy == SwapSpec(

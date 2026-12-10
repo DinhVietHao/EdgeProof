@@ -1,7 +1,7 @@
 """Execute ET17 screening decisions against injected paired minutes."""
 
 from collections.abc import Iterable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import timedelta
 from fractions import Fraction
 from typing import Literal
@@ -15,15 +15,20 @@ _WEEKDAYS = range(5)
 _DAY = timedelta(days=1)
 
 
+def _is_weekday_et17(timestamp_ms: int) -> bool:
+    key = session_key(timestamp_ms - 1)
+    return key.weekday() in _WEEKDAYS and session_bin(key).close_ms == timestamp_ms
+
+
 @dataclass(frozen=True, slots=True)
 class Split:
-    """Half-open bounds in UTC epoch ms for one independently flat start."""
+    """Half-open weekday ET17 quote bounds in UTC epoch ms."""
 
     start_ms: int
     end_ms: int
 
     def __post_init__(self) -> None:
-        """Reject invalid or reversed bounds with ValueError."""
+        """Reject invalid, reversed or non-weekday-ET17 bounds with ValueError."""
         if (
             type(self.start_ms) is not int
             or type(self.end_ms) is not int
@@ -33,6 +38,11 @@ class Split:
             <= FEED_MINUTE_OPENS_MS.stop
         ):
             raise ValueError(f"invalid split bounds {self.start_ms!r}, {self.end_ms!r}")
+        for label, timestamp_ms in (("start", self.start_ms), ("end", self.end_ms)):
+            if not _is_weekday_et17(timestamp_ms):
+                raise ValueError(
+                    f"split {label} {timestamp_ms} must be a weekday ET17 instant"
+                )
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,7 +113,7 @@ class Mark:
 @dataclass(frozen=True, slots=True)
 class _Boundary:
     timestamp_ms: int
-    weekday: int | None
+    weekday: int
     terminal: bool
 
 
@@ -111,15 +121,17 @@ class _Boundary:
 class ExecutionInterval:
     """Activity before a boundary and the latest valid close within the interval.
 
-    A boundary with no weekday is a seal between ET17 checkpoints.
+    The terminal event records a decision at split end after the interval's
+    own fill, expiry or no-order event.
     """
 
     timestamp_ms: int
-    weekday: int | None
+    weekday: int
     terminal: bool
     event: Fill | Expiry | NoOrder | None
     holding_thirds: int
     mark: Mark | None
+    terminal_event: Expiry | NoOrder | None = None
 
 
 def _boundaries(split: Split) -> Iterator[_Boundary]:
@@ -129,9 +141,7 @@ def _boundaries(split: Split) -> Iterator[_Boundary]:
         if weekday in _WEEKDAYS:
             yield _Boundary(close_ms, weekday, False)
         key += _DAY
-    weekday = key.weekday()
-    scheduled = close_ms == split.end_ms and weekday in _WEEKDAYS
-    yield _Boundary(split.end_ms, weekday if scheduled else None, True)
+    yield _Boundary(close_ms, key.weekday(), True)
 
 
 def _decisions(split: Split, decisions: Iterable[Decision]) -> Iterator[Decision]:
@@ -140,11 +150,10 @@ def _decisions(split: Split, decisions: Iterable[Decision]) -> Iterator[Decision
         timestamp_ms = decision.timestamp_ms
         if (
             type(timestamp_ms) is not int
-            or not previous_ms < timestamp_ms < split.end_ms
+            or not previous_ms < timestamp_ms <= split.end_ms
         ):
             raise ValueError(f"invalid or non-increasing decision at {timestamp_ms!r}")
-        key = session_key(timestamp_ms - 1)
-        if key.weekday() not in _WEEKDAYS or session_bin(key).close_ms != timestamp_ms:
+        if not _is_weekday_et17(timestamp_ms):
             raise ValueError(
                 f"decision at {timestamp_ms} must be a weekday ET17 instant"
             )
@@ -207,6 +216,18 @@ def _make_fill(
     )
 
 
+def _unfilled_event(
+    decision: Decision,
+    timestamp_ms: int,
+    holding: int,
+    reason: Literal["expired", "split_end"],
+) -> Expiry | NoOrder:
+    delta = decision.target_thirds - holding
+    if delta:
+        return Expiry(decision.timestamp_ms, timestamp_ms, delta, reason)
+    return NoOrder(decision.timestamp_ms, holding)
+
+
 def _observe_interval(
     boundary: _Boundary,
     pairs: Iterator[M1Pair],
@@ -235,16 +256,7 @@ def _observe_interval(
         ):
             mark = Mark(close_ms, Fraction(sum(closing), 2 * scale))
     if decision is not None and event is None:
-        event = (
-            Expiry(
-                decision.timestamp_ms,
-                boundary.timestamp_ms,
-                delta,
-                "split_end" if boundary.terminal else "expired",
-            )
-            if delta
-            else NoOrder(decision.timestamp_ms, holding)
-        )
+        event = _unfilled_event(decision, boundary.timestamp_ms, holding, "expired")
     return ExecutionInterval(
         boundary.timestamp_ms, boundary.weekday, boundary.terminal, event, holding, mark
     )
@@ -261,6 +273,7 @@ def execution_intervals(
     Decisions and paired minute labels must each increase strictly. Raise
     ValueError for invalid labels or decisions and for any quote at or after
     split end. Minutes before split start supply neither fills nor marks.
+    A decision at split end is logged with no opportunity to fill.
     """
     ordered = _decisions(split, decisions)
     decision = next(ordered, None)
@@ -279,7 +292,15 @@ def execution_intervals(
             boundary, quotes.before(boundary.timestamp_ms), active, holding, scale
         )
         holding = interval.holding_thirds
+        at_end = None
+        if boundary.terminal:
+            at_end = next(ordered, None) if active is not None else decision
+        if at_end is not None:
+            terminal_event = _unfilled_event(at_end, split.end_ms, holding, "split_end")
+            # Exhaust validation so a duplicate terminal decision still fails.
+            next(ordered, None)
+            interval = replace(interval, terminal_event=terminal_event)
         yield interval
-        if active is not None:
+        if active is not None and not boundary.terminal:
             decision = next(ordered, None)
         start_ms = boundary.timestamp_ms

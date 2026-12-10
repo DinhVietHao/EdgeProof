@@ -1,5 +1,6 @@
 """Synthetic paired-minute fixtures for ET17 decision execution."""
 
+from dataclasses import replace
 from datetime import date
 from fractions import Fraction
 from typing import cast
@@ -132,18 +133,62 @@ def test_flip_is_single_order_and_trims_use_signed_delta() -> None:
     ]
 
 
-def test_no_order_and_cutoff_before_first_scheduled_minute() -> None:
-    start, t = _et17(4), _et17(5)
-    end = t + MINUTE_MS
+def test_no_order_and_terminal_decision_without_a_fill_window() -> None:
+    start, t, end = _et17(4), _et17(5), _et17(6)
     first, terminal = execution_intervals(
         Split(start, end),
-        Instrument.XAUUSD,
-        [Decision(start, 0), Decision(t, 3)],
-        [_pair(t, 1000, 1002)],
+        Instrument.EURUSD,
+        [Decision(start, 0), Decision(t, 3), Decision(end, -3)],
+        [_pair(t, 100000, 100002)],
     )
     assert first.event == NoOrder(start, 0)
-    assert terminal.event == Expiry(t, end, 3, "split_end")
-    assert terminal.weekday is None and terminal.holding_thirds == 0
+    assert isinstance(terminal.event, Fill)
+    assert terminal.terminal_event == Expiry(end, end, -6, "split_end")
+    assert terminal.holding_thirds == 3
+
+
+@pytest.mark.parametrize(
+    ("start", "end"),
+    [
+        (_et17(4) + 1, _et17(5)),
+        (_et17(4), _et17(4) + 1),
+        (_et17(4), _et17(4) + MINUTE_MS),
+        (_et17(9), _et17(11)),
+        (_et17(8), _et17(10)),
+    ],
+    ids=[
+        "start-offset",
+        "end-one-ms",
+        "end-one-minute",
+        "saturday-start",
+        "sunday-end",
+    ],
+)
+def test_f02_split_requires_weekday_et17_endpoints(start: int, end: int) -> None:
+    with pytest.raises(ValueError, match="must be a weekday ET17 instant"):
+        Split(start, end)
+
+
+@pytest.mark.parametrize("side", ["ask", "bid"])
+def test_f03_injected_pair_rejects_stale_side_label(side: str) -> None:
+    start, end = 1710190800000, 1710277200000
+    pair = _pair(start, 100000, 100002)
+    row = pair.ask if side == "ask" else pair.bid
+    assert row is not None
+    with pytest.raises(
+        ValueError, match=rf"{side} timestamp .* differs from pair label"
+    ):
+        stale_row = replace(row, timestamp_ms=start - MINUTE_MS)
+        bad_pair = (
+            replace(pair, ask=stale_row)
+            if side == "ask"
+            else replace(pair, bid=stale_row)
+        )
+        tuple(
+            execution_intervals(
+                Split(start, end), Instrument.EURUSD, [Decision(start, 1)], [bad_pair]
+            )
+        )
 
 
 @pytest.mark.parametrize("target", [True, -4, 4, 1.0])
@@ -158,7 +203,7 @@ def test_target_requires_integer_thirds(target: int) -> None:
         (_et17(4) - MINUTE_MS,),
         (_et17(4) + MINUTE_MS,),
         (_et17(9),),
-        (_et17(11),),
+        (_et17(12),),
         (_et17(5), _et17(4)),
         (_et17(4), _et17(4)),
         (float(_et17(4)),),
@@ -167,7 +212,7 @@ def test_target_requires_integer_thirds(target: int) -> None:
         "before-start",
         "not-ET17",
         "Saturday",
-        "at-end",
+        "after-end",
         "decreasing",
         "duplicate",
         "float",

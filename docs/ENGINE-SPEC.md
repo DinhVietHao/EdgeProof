@@ -2178,19 +2178,31 @@ propagate unchanged as `OSError` subclasses.
 
 Without a verified owner record, engine code does not access source data
 through `open_holdout` or parse or yield any locked-period price or volume.
+The IS reader's cut-row timestamp check and the IS extractor's opaque
+whole-file hashing are the permitted pre-approval reads described above.
+A record descriptor that turns out to refer to a source is closed without
+reading it. The owner is the only data-directory writer. Source changes by
+that writer after verification succeeds are outside the threat model.
+After authorization, the reader checks the entire source against the
+SHA256 digest for its basename before parsing any holdout row. It yields
+validated rows inside the holdout range. Verification writes no files.
 
 ### 17.5 Execution
 
-The caller supplies paired M1 observations, a half-open split and decisions
-in strictly increasing UTC time. Minute labels increase strictly, use the
-feed's minute grid and must be earlier than split end. Quotes before split
-start do not enter execution or marks. A quote at or after split end raises
+The caller supplies paired M1 observations, a half-open quote range and
+decisions in strictly increasing UTC time. Split start and end must both be
+Monday–Friday ET17 instants. Minute labels increase strictly, use the
+feed's minute grid and must be earlier than split end. Each present side
+of an injected pair must have the same timestamp as the pair label.
+Quotes before split start do not enter execution or marks. Invalid
+bounds, mismatched labels and quotes at or after split end raise
 `ValueError`. Execution and accounting do not open feed files.
 
 The split starts flat with zero cash. Holdings and targets are integer thirds
 from −3 through +3 of one native unit. Booleans are invalid. A decision time
-T must be a Monday–Friday ET17 instant inside the split. At T, the order delta
-is target minus current holding. A zero delta is logged as no order. A flip
+T must be a Monday–Friday ET17 instant from split start through split end.
+At T, the order delta is target minus current holding. A zero delta is
+logged as no order. A flip
 executes the full delta in a single order. A new decision cancels any still
 pending order as superseded. Under the weekday ET17 rule, the prior order
 reaches its expiry by the next eligible decision time, and expiry at that
@@ -2202,9 +2214,10 @@ whose bid and ask opens are both present, positive, on grid and uncrossed.
 Buys pay the ask and sells receive the bid. A zero spread is fillable and
 flagged. A fill records T, t, side, signed delta, bid, ask, price, the zero
 spread flag and the wait `t − T` in milliseconds. With no valid open the
-order expires at D and is logged with the holding unchanged. A pending
-order at split seal, including one whose window contains no scheduled
-minute before seal, is cancelled and logged at split end.
+order expires at D with reason `expired` and the holding unchanged,
+including when D equals split end. A decision at split end has no fill
+window. Log a nonzero delta with reason `split_end`, or record no order
+for a zero delta.
 
 Feed prices convert exactly as `Fraction(ticks, 10**feed_digits)` using
 the digits in §17.2. A fill changes cash by `−(delta_thirds / 3) × price`.
@@ -2224,15 +2237,15 @@ The split starts with no mark. At each checkpoint apply these phases in order.
 3. Accrue swap on the holding after all fills with labels earlier than C.
 4. Record NAV as cash plus `(holding_thirds / 3) × mark`. A flat holding's
    NAV is its cash even if no mark exists.
-5. At split end, cancel any pending order and seal the book.
-6. Otherwise evaluate the decision at C, if supplied. A fill labelled C
-   belongs to the following interval.
+5. Resolve any order whose deadline is C. At split end, log any decision
+   at C without a fill and seal the book.
+6. At an earlier checkpoint, evaluate the decision at C, if supplied. A
+   fill labelled C belongs to the following interval.
 
 A held checkpoint with no mark ever has unavailable NAV and is inconclusive.
 A held terminal book is inconclusive unless a valid paired close occurred
 after the previous checkpoint and at or before split end. Use split start
-as the first interval's lower bound. Sealing between ET17 instants applies
-the same pending-order and terminal mark rules without adding a checkpoint.
+as the first interval's lower bound.
 
 ### 17.7 Swap
 
@@ -2262,9 +2275,24 @@ and returns frozen per-instrument specs.
 | DEUIDXEUR | GER40.s |
 | BRENTCMDUSD | UKOUSD.s |
 
+The pinned broker rows are listed below. Read ratios in Sun–Sat order
+from `swap_sun`, `swap_mon`, `swap_tue`, `swap_wed`, `swap_thu`,
+`swap_fri` and `swap_sat`.
+
+| Symbol | Mode | Long | Short | Triple day | Contract | Point | Ratios Sun–Sat | Base/profit |
+| --- | --- | ---: | ---: | --- | ---: | ---: | --- | --- |
+| XAUUSD.s | POINTS | −66.91 | 29.44 | WED | 100 | 0.01 | 0,1,1,3,1,1,0 | XAU/USD |
+| XAGUSD.s | POINTS | −5.40 | 3.38 | WED | 5000 | 0.001 | 0,1,1,3,1,1,0 | XAG/USD |
+| EURUSD.s | POINTS | −5.91 | 1.59 | WED | 100000 | 0.00001 | 0,1,1,3,1,1,0 | EUR/USD |
+| GBPUSD.s | POINTS | −3.65 | −3.64 | WED | 100000 | 0.00001 | 0,1,1,3,1,1,0 | GBP/USD |
+| USDJPY.s | POINTS | 6.73 | −21.38 | WED | 100000 | 0.001 | 0,1,1,3,1,1,0 | USD/JPY |
+| AUDUSD.s | POINTS | 0.49 | −1.94 | WED | 100000 | 0.00001 | 0,1,1,3,1,1,0 | AUD/USD |
+| GER40.s | CURRENCY_SYMBOL | −4.0107 | 0.4266 | FRI | 1 | 0.01 | 0,1,1,1,1,3,0 | EUR/EUR |
+| UKOUSD.s | POINTS | 55.8963 | −112.6407 | FRI | 1000 | 0.001 | 0,1,1,1,1,3,0 | USD/USD |
+
 Each selected mode must be one of the two modes above. Rates, point and
 contract size parse from plain decimal strings to exact fractions. Point
-and contract size must be positive, and Monday–Friday ratios must be 0, 1
+and contract size must be positive. Each of the seven ratios must be 0, 1
 or 3. Invalid content or values raise `ValueError`. Operating-system I/O
 errors propagate unchanged.
 
@@ -2273,15 +2301,8 @@ errors propagate unchanged.
 Compute x1 and x2 in one pass with shared decisions, fill labels, expiries
 and marks. At x2 keep the mid fixed and double the half-spread. A buy pays
 `ask + (ask − bid) / 2` and a sell receives `bid − (ask − bid) / 2`.
-A nonpositive stressed fill price makes x2 inconclusive and its cash and
-NAV unavailable from that fill forward. Double negative swap amounts and
-apply nonnegative swap amounts at x1. Each scenario reports its own status
-and any reasons for an inconclusive result.
-The IS reader's cut-row timestamp check and the IS extractor's opaque
-whole-file hashing are the permitted pre-approval reads described above.
-A record descriptor that turns out to refer to a source is closed without
-reading it. The owner is the only data-directory writer. Source changes by
-that writer after verification succeeds are outside the threat model.
-After authorization, the reader checks the entire source against the
-SHA256 digest for its basename before parsing any holdout row. It yields
-validated rows inside the holdout range. Verification writes no files.
+A nonpositive stressed fill price makes x2 inconclusive. Its cash and NAV
+stay unavailable through split end, even if a later fill flattens the
+holding. x1 continues to value cash and NAV normally. Double negative
+swap amounts and apply nonnegative swap amounts at x1. Each scenario
+reports its own status and any reasons for an inconclusive result.
