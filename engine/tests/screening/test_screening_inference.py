@@ -7,6 +7,7 @@ from fractions import Fraction
 from itertools import repeat
 from random import Random
 from typing import cast
+from unittest.mock import Mock, call
 
 import pytest
 from engine.multiple_testing import HolmAdjustment
@@ -365,6 +366,54 @@ def test_block_vectors_match_strata_masks_fixed_edges_and_destination_times() ->
         for blocks, order in zip(strata, orders, strict=True):
             expected.extend(_destination_decisions(blocks, order))
         assert decisions == tuple(sorted(expected, key=lambda d: d.timestamp_ms))
+
+
+def test_same_quarter_partial_edges_keep_observed_targets_in_all_draws() -> None:
+    before_start, *leading = _month_ends(2017, 4, (0, 2, -1))
+    *trailing, at_split_end = _month_ends(2021, 4, (-2, 1, 3))
+    window = ScoreWindow(leading[0].timestamp_ms, at_split_end.timestamp_ms)
+    full_blocks = (
+        *_month_ends(2018, 4, (1, 0, -1)),
+        *_month_ends(2019, 4, (0, -1, 1)),
+        *_month_ends(2020, 4, (-1, 1, 0)),
+    )
+    records = (before_start, *leading, *full_blocks, *trailing, at_split_end)
+    plan = inference._null_plan(window, records)
+
+    assert inference._assignment_count(plan.strata) == 6  # Three distinct full Q4s.
+    fixed_targets = {
+        record.timestamp_ms: record.target_thirds
+        for record in (*leading, *trailing, at_split_end)
+    }
+    fingerprint = bytes.fromhex(_FINGERPRINT)
+    for draw in range(999):
+        decisions = inference._draw_decisions(plan, fingerprint, draw)
+        assert {
+            decision.timestamp_ms: decision.target_thirds
+            for decision in decisions
+            if decision.timestamp_ms in fixed_targets
+        } == fixed_targets, f"draw {draw}"
+
+
+def test_draw_random_rejects_digest_at_limit_and_advances_counter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # For n = 3 the all-ones SHA-256 digest is exactly the rejection limit.
+    rejected = b"\xff" * 32
+    accepted = (7).to_bytes(32, "big")
+    sha256 = Mock(
+        side_effect=[Mock(digest=lambda: rejected), Mock(digest=lambda: accepted)]
+    )
+    monkeypatch.setattr(inference, "sha256", sha256)
+    prefix = b"EdgeProof/B-99-1/null/v1\x00" + bytes.fromhex(_FINGERPRINT) + bytes(4)
+    random = inference._DrawRandom(prefix)
+
+    assert random.index(3) == 1
+    assert sha256.call_args_list == [
+        call(prefix + (0).to_bytes(8, "big")),
+        call(prefix + (1).to_bytes(8, "big")),
+    ]
+    assert random.counter == 2
 
 
 @pytest.mark.parametrize(
