@@ -2315,10 +2315,13 @@ from that instrument's own bid source. The D1 bar type carries no instrument
 identifier. The caller supplies the instrument's scheduled calendar through
 an inclusive last key. The rules recompute it with `session_calendar` from
 January 1 of the permitted start year through that last key. The last key
-and all session keys must be exact `date` values. UTC bounds, scheduled
-minute counts and session ordinals must be exact `int` values. Month-end
-flags must be exact `bool` values. These checks apply to calendar sessions
-and D1 bar sessions. Calendar sessions must match the recomputed schedule.
+must be an exact `date`. For calendar sessions and D1 bar sessions, the
+rules require an exact `ScheduledSession` with an exact `SessionBin`
+interval before checking their fields. Session keys must be exact `date`
+values. UTC bounds, scheduled minute counts and session ordinals must be
+exact `int` values. Month-end flags must be exact `bool` values. Invalid
+structure or field types raise `ValueError`. Calendar sessions must match
+the recomputed schedule.
 Bar sessions must match it by key, UTC bounds, scheduled minute count and
 month-end flag. Bars can have a different ordinal because their builder
 can start at a different key. The rules use the recomputed sessions after
@@ -2417,11 +2420,12 @@ digest, or the same outcome with identical fingerprint and payload,
 returns the original record without a write. A conflicting retry or a
 second reservation raises `ValueError`.
 
-Append takes a private payload snapshot by decoding its canonical bytes.
-Validation, hashing and writing use that snapshot. Append opens the file
-relative to the opened parent directory with
-`O_APPEND | O_CREAT | O_NOFOLLOW` and mode `0o644`. A symlink in the final
-path component raises `OSError`. Append acquires an exclusive `flock` on
+Append and verification open the file with `O_NOFOLLOW`. A symlink in the
+final path component raises `OSError` in both cases. Append takes a private
+payload snapshot by decoding its canonical bytes. Validation, hashing and
+writing use that snapshot. Append opens the file relative to the opened
+parent directory with `O_RDWR | O_APPEND | O_CREAT | O_NOFOLLOW` and mode
+`0o644`. Append acquires an exclusive `flock` on
 the file descriptor and verifies the entire file under the lock. It
 writes one complete record in a single write and treats a short write
 as an error. Before acknowledging a new record or an identical retry,
@@ -2431,13 +2435,19 @@ If either sync fails, append attempts to create `<ledger path>.sync-failed`
 with `O_CREAT | O_EXCL | O_NOFOLLOW` and mode `0o644`. The marker holds
 one canonical JSON line with `schema` set to
 `edgeproof-ledger-sync-failure-v1`, `stage` set to `file` or `directory`,
-integer `errno` and `utc` from the injected clock. Append attempts to sync
-the marker and the directory and propagates the original `OSError`.
-While the marker exists, append raises `ValueError` naming it before
-reading or writing the ledger. Recovery is manual. The owner restarts,
-verifies the ledger, then removes the marker.
+integer `errno` and `utc` from the injected clock. If append opens the marker,
+it attempts to sync it even if writing to it fails. Append then attempts
+to sync the parent directory even if opening, writing, syncing or closing
+the marker fails. It propagates the original sync `OSError` with an exception
+note naming each failed secondary step, including ledger and directory
+descriptor closes. Cleanup errors propagate when there is no active sync
+error. While the marker exists, append raises `ValueError` naming it before
+reading or writing the ledger. Append checks for the marker before opening
+the ledger and again after acquiring the lock. Recovery is manual. The
+owner restarts, verifies the ledger, then removes the marker.
 
-Verification reads the ledger independently of the marker. It requires a
+Verification opens the ledger with `O_RDONLY | O_NOFOLLOW` and reads under
+a shared `flock` independently of the marker. It requires a
 terminating LF and byte-for-byte canonical encoding on every line, the
 correct schema and keys, a valid event sequence and consistent family ID
 and hashes. An invalid or torn line raises `ValueError` naming its

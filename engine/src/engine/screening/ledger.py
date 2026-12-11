@@ -6,7 +6,8 @@ import hashlib
 import json
 import os
 import re
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -276,7 +277,9 @@ def verify_ledger(path: Path) -> VerifiedLedger:
     Raise ValueError with a 1-based line number for an invalid record. File
     and locking errors propagate as OSError.
     """
-    with path.open("rb") as stream:
+    with open(
+        path, "rb", opener=lambda name, flags: os.open(name, flags | os.O_NOFOLLOW)
+    ) as stream:
         fcntl.flock(stream, fcntl.LOCK_SH)
         return VerifiedLedger(tuple(_verify_lines(stream).records))
 
@@ -305,6 +308,14 @@ def _check_sync_failure(directory_fd: int, marker: Path) -> None:
     raise ValueError(f"ledger sync failure marker exists: {marker}")
 
 
+@contextmanager
+def _note_secondary_error(error: OSError, step: str) -> Iterator[None]:
+    try:
+        yield
+    except Exception as secondary:
+        error.add_note(f"{step}: {secondary}")
+
+
 def _mark_sync_failure(
     directory_fd: int,
     marker: Path,
@@ -312,25 +323,28 @@ def _mark_sync_failure(
     error: OSError,
     clock: Callable[[], str],
 ) -> None:
-    fd = os.open(
-        marker.name,
-        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-        0o644,
-        dir_fd=directory_fd,
-    )
-    try:
-        utc = clock()
-        _validate_utc(utc)
-        payload = {
-            "schema": _SYNC_FAILURE_SCHEMA,
-            "stage": stage,
-            "errno": error.errno if error.errno is not None else errno.EIO,
-            "utc": utc,
-        }
-        _write_line(fd, marker, payload)
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+    with _note_secondary_error(error, f"marker open {marker}"):
+        fd = os.open(
+            marker.name,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o644,
+            dir_fd=directory_fd,
+        )
+        with _note_secondary_error(error, f"marker write {marker}"):
+            utc = clock()
+            _validate_utc(utc)
+            payload = {
+                "schema": _SYNC_FAILURE_SCHEMA,
+                "stage": stage,
+                "errno": error.errno if error.errno is not None else errno.EIO,
+                "utc": utc,
+            }
+            _write_line(fd, marker, payload)
+        with _note_secondary_error(error, f"marker fsync {marker}"):
+            os.fsync(fd)
+        with _note_secondary_error(error, f"marker close {marker}"):
+            os.close(fd)
+    with _note_secondary_error(error, f"directory fsync {marker.parent}"):
         os.fsync(directory_fd)
 
 
@@ -349,11 +363,16 @@ def _sync_append(
         stage = "directory"
         os.fsync(directory_fd)
     except OSError as error:
-        try:
-            _mark_sync_failure(directory_fd, marker, stage, error, clock)
-        except Exception as marker_error:
-            error.add_note(f"could not persist ledger marker {marker}: {marker_error}")
+        _mark_sync_failure(directory_fd, marker, stage, error, clock)
         raise
+
+
+def _close_append_fd(fd: int, step: str, sync_error: OSError | None) -> None:
+    if sync_error is None:
+        os.close(fd)
+    else:
+        with _note_secondary_error(sync_error, step):
+            os.close(fd)
 
 
 def append_event(
@@ -367,8 +386,12 @@ def append_event(
     for a sync failure marker, invalid events, conflicts or invalid lines.
     Propagate OSError and attempt to mark any sync failure.
     """
-    directory_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-    try:
+    sync_error: OSError | None = None
+    with ExitStack() as opened:
+        directory_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        opened.callback(
+            lambda: _close_append_fd(directory_fd, "directory close", sync_error)
+        )
         marker = path.with_name(path.name + ".sync-failed")
         _check_sync_failure(directory_fd, marker)
         snapshot = LedgerEvent(
@@ -377,35 +400,35 @@ def append_event(
             event.slot_id,
             event.fingerprint,
         )
-        return _append_snapshot(directory_fd, path, marker, snapshot, clock)
-    finally:
-        os.close(directory_fd)
-
-
-def _append_snapshot(
-    directory_fd: int,
-    path: Path,
-    marker: Path,
-    event: LedgerEvent,
-    clock: Callable[[], str],
-) -> LedgerRecord:
-    fd = os.open(
-        path.name,
-        os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW,
-        0o644,
-        dir_fd=directory_fd,
-    )
-    try:
+        fd = os.open(
+            path.name,
+            os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW,
+            0o644,
+            dir_fd=directory_fd,
+        )
+        opened.callback(lambda: _close_append_fd(fd, "ledger close", sync_error))
         fcntl.flock(fd, fcntl.LOCK_EX)
         # A writer could have marked the ledger while this caller waited.
         _check_sync_failure(directory_fd, marker)
-        with os.fdopen(fd, "rb", closefd=False) as stream:
-            state = _verify_lines(stream)
-        record = _check_event(state, event)
-        if record is None:
-            record = _new_record(state, event, clock())
-            _write_line(fd, path, record)
-        _sync_append(fd, directory_fd, marker, clock)
+        record = _append_snapshot(fd, path, snapshot, clock)
+        try:
+            _sync_append(fd, directory_fd, marker, clock)
+        except OSError as error:
+            sync_error = error
+            raise
         return record
-    finally:
-        os.close(fd)
+
+
+def _append_snapshot(
+    fd: int,
+    path: Path,
+    event: LedgerEvent,
+    clock: Callable[[], str],
+) -> LedgerRecord:
+    with os.fdopen(fd, "rb", closefd=False) as stream:
+        state = _verify_lines(stream)
+    record = _check_event(state, event)
+    if record is None:
+        record = _new_record(state, event, clock())
+        _write_line(fd, path, record)
+    return record

@@ -6,8 +6,17 @@ from fractions import Fraction
 from typing import cast
 
 import pytest
-from engine.screening.clock import D1Bar, ScheduledSession, session_calendar
-from engine.screening.data import OHLC, Instrument
+from engine.screening import MINUTE_MS
+from engine.screening.clock import (
+    BarWindow,
+    D1Bar,
+    ScheduledSession,
+    SessionBin,
+    build_d1_bars,
+    is_scheduled,
+    session_calendar,
+)
+from engine.screening.data import OHLC, Instrument, M1Row
 from engine.screening.execution import Decision, Split
 from engine.screening.rules import Rule, RuleCalendar, evaluate_rule
 
@@ -285,3 +294,87 @@ def test_rule_rejects_inexact_bar_session_types(
     }[field]
     with pytest.raises(ValueError, match="D1 bar session"):
         evaluate_rule(Rule.R1, calendar, (_bar(invalid),), _only(current))
+
+
+class _UnexpectedSession:
+    def __eq__(self, other: object) -> bool:
+        raise AssertionError("calendar compared an invalid session")
+
+
+@pytest.fixture(params=["missing-interval", "wrong-session-type"])
+def malformed_session(
+    calendar: RuleCalendar, request: pytest.FixtureRequest
+) -> ScheduledSession:
+    if request.param == "missing-interval":
+        return replace(calendar.sessions[-1], interval=cast(SessionBin, None))
+    return cast(ScheduledSession, _UnexpectedSession())
+
+
+def test_calendar_rejects_malformed_session(
+    calendar: RuleCalendar, malformed_session: ScheduledSession
+) -> None:
+    sessions = (*calendar.sessions[:-1], malformed_session)
+    with pytest.raises(ValueError, match="invalid calendar for xauusd"):
+        RuleCalendar(_INSTRUMENT, calendar.last_key, sessions)
+
+
+def test_rule_rejects_malformed_bar_session(
+    calendar: RuleCalendar, malformed_session: ScheduledSession
+) -> None:
+    current = calendar.sessions[-1]
+    invalid = replace(_bar(current), session=malformed_session)
+    with pytest.raises(ValueError, match="invalid D1 bar session"):
+        evaluate_rule(Rule.R1, calendar, (invalid,), _only(current))
+
+
+@pytest.fixture(scope="module")
+def rebuilt_windows(
+    calendar: RuleCalendar,
+) -> tuple[tuple[D1Bar, ...], tuple[D1Bar, ...]]:
+    current = calendar.sessions[-1]
+    required_ordinals = {current.ordinal - lag for lag in (21, 63, 252)}
+    months = [session for session in calendar.sessions if session.is_month_end]
+    required_ordinals.update(session.ordinal for session in months[-10:])
+    rows: list[M1Row] = []
+    for ordinal in sorted(required_ordinals):
+        interval = calendar.sessions[ordinal].interval
+        ohlc = OHLC(ordinal, ordinal, ordinal, ordinal)
+        rows.extend(
+            M1Row(minute_ms, ohlc, Fraction(1))
+            for minute_ms in range(interval.open_ms, interval.close_ms, MINUTE_MS)
+            if is_scheduled(_INSTRUMENT, minute_ms)
+        )
+    window = BarWindow(_FIRST_KEY, calendar.last_key, current.interval.close_ms)
+    later = replace(window, first_key=date(2006, 2, 1))
+    anchored = build_d1_bars(_INSTRUMENT, rows, window).bars
+    shifted = build_d1_bars(_INSTRUMENT, rows, later).bars
+    assert shifted[-1].session.ordinal < anchored[-1].session.ordinal
+    return anchored, shifted
+
+
+@pytest.mark.parametrize(
+    ("rule", "lags"),
+    [(Rule.R1, (252,)), (Rule.R2, (21, 63, 252)), (Rule.R3, ())],
+)
+def test_later_d1_build_window_preserves_endpoints_and_decisions(
+    calendar: RuleCalendar,
+    month_ends: tuple[ScheduledSession, ...],
+    rebuilt_windows: tuple[tuple[D1Bar, ...], tuple[D1Bar, ...]],
+    rule: Rule,
+    lags: tuple[int, ...],
+) -> None:
+    anchored, shifted = rebuilt_windows
+    current = month_ends[-1]
+    split = _only(current)
+    expected_endpoints = (
+        tuple(calendar.sessions[current.ordinal - lag] for lag in lags)
+        if lags
+        else month_ends[-10:]
+    )
+    expected_keys = tuple(session.interval.key for session in expected_endpoints)
+    baseline = evaluate_rule(rule, calendar, anchored, split)
+    result = evaluate_rule(rule, calendar, shifted, split)
+    assert baseline.records[0].endpoint_keys == expected_keys
+    assert result.records[0].endpoint_keys == expected_keys
+    assert result.records == baseline.records
+    assert result.decisions == baseline.decisions == (Decision(split.end_ms, 3),)

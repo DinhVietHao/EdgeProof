@@ -10,6 +10,7 @@ from engine.screening.clock import (
     SCHEDULE_VERSION,
     D1Bar,
     ScheduledSession,
+    SessionBin,
     session_calendar,
 )
 from engine.screening.data import Instrument
@@ -89,10 +90,13 @@ def rule_definition(rule: Rule, instrument: Instrument) -> dict[str, object]:
     }
 
 
-def _has_session_field_types(session: ScheduledSession) -> bool:
+def _has_session_field_types(session: object) -> bool:
+    if type(session) is not ScheduledSession:
+        return False
     interval = session.interval
     return (
-        type(interval.key) is date
+        type(interval) is SessionBin
+        and type(interval.key) is date
         and type(interval.open_ms) is int
         and type(interval.close_ms) is int
         and type(session.scheduled_minutes) is int
@@ -117,8 +121,9 @@ class RuleCalendar:
                 f"invalid calendar for {self.instrument}: {self.last_key!r}"
             )
         expected = session_calendar(self.instrument, first_key, self.last_key)
-        if self.sessions != expected or not all(
-            _has_session_field_types(session) for session in self.sessions
+        if (
+            not all(_has_session_field_types(session) for session in self.sessions)
+            or self.sessions != expected
         ):
             raise ValueError(
                 f"invalid calendar for {self.instrument} from {first_key} through "
@@ -155,9 +160,9 @@ def _eligible_closes(calendar: RuleCalendar, bars: Iterable[D1Bar]) -> dict[date
     sessions = {session.interval.key: session for session in calendar.sessions}
     closes: dict[date, int] = {}
     previous_key = date.min
-    for bar in bars:
+    for index, bar in enumerate(bars):
         if not _has_session_field_types(bar.session):
-            raise ValueError(f"invalid D1 bar session fields: {bar.session!r}")
+            raise ValueError(f"invalid D1 bar session fields at index {index}")
         key = bar.session.interval.key
         scheduled = sessions.get(key)
         if scheduled is None or key <= previous_key:

@@ -8,8 +8,10 @@ import multiprocessing
 import os
 import random
 import stat
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
+from threading import Event
 from typing import cast
 from unittest.mock import patch
 
@@ -22,6 +24,7 @@ from engine.screening.ledger import (
 )
 
 _UTC = "2026-12-11T00:00:00Z"
+_WRITER_TIMEOUT_S = 5
 _FEEDS = (
     "xauusd",
     "xagusd",
@@ -295,6 +298,104 @@ def test_identical_retry_syncs_file_and_parent(path: Path) -> None:
     assert path.read_bytes() == before
 
 
+@pytest.mark.parametrize(
+    ("failed_closes", "close_errno", "fail_marker_io"),
+    [
+        pytest.param(("marker",), errno.EIO, False, id="marker"),
+        pytest.param(("ledger",), errno.ENOSPC, False, id="ledger"),
+        pytest.param(("directory",), errno.ENOSPC, False, id="directory"),
+        pytest.param(
+            ("ledger", "directory"), errno.ENOSPC, False, id="ledger-and-directory"
+        ),
+        pytest.param(
+            ("marker", "ledger", "directory"), errno.ENOSPC, True, id="all-secondary"
+        ),
+    ],
+)
+def test_sync_error_survives_failed_closes(
+    path: Path, failed_closes: tuple[str, ...], close_errno: int, fail_marker_io: bool
+) -> None:
+    marker = path.with_name(path.name + ".sync-failed")
+    steps = {path: "ledger", path.parent: "directory", marker: "marker"}
+    sync, close, write = os.fsync, os.close, os.write
+    original = OSError(errno.EIO, "injected ledger sync failure")
+    trace: list[str] = []
+
+    def sync_with_fault(fd: int) -> None:
+        step = steps[Path(os.readlink(f"/proc/self/fd/{fd}"))]
+        trace.append(f"{step} fsync")
+        if step == "ledger":
+            raise original
+        if fail_marker_io:
+            raise OSError(errno.ENOSPC, f"injected {step} fsync failure")
+        sync(fd)
+
+    def close_with_fault(fd: int) -> None:
+        step = steps[Path(os.readlink(f"/proc/self/fd/{fd}"))]
+        trace.append(f"{step} close")
+        close(fd)
+        if step in failed_closes:
+            raise OSError(close_errno, "injected close failure")
+
+    def write_with_fault(fd: int, data: bytes) -> int:
+        if fail_marker_io and Path(os.readlink(f"/proc/self/fd/{fd}")) == marker:
+            raise OSError(errno.ENOSPC, "injected marker write failure")
+        return write(fd, data)
+
+    with (
+        patch.object(os, "fsync", side_effect=sync_with_fault),
+        patch.object(os, "close", side_effect=close_with_fault),
+        patch.object(os, "write", side_effect=write_with_fault),
+        pytest.raises(OSError) as raised,
+    ):
+        append_event(path, _outcome(), clock=_clock)
+
+    assert raised.value is original
+    assert trace == [
+        "ledger fsync",
+        "marker fsync",
+        "marker close",
+        "directory fsync",
+        "ledger close",
+        "directory close",
+    ]
+    expected_notes = [f"{step} close" for step in failed_closes]
+    if fail_marker_io:
+        expected_notes.extend(("marker write", "marker fsync", "directory fsync"))
+    assert len(original.__notes__) == len(expected_notes)
+    for step in expected_notes:
+        assert any(step in note for note in original.__notes__)
+    assert marker.is_file()
+    before = path.read_bytes()
+    with pytest.raises(ValueError, match=r"ledger\.jsonl\.sync-failed"):
+        append_event(path, _outcome("R2.xauusd"), clock=_clock)
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("close_target", ["ledger", "directory"])
+def test_close_error_propagates_after_successful_sync(
+    path: Path, close_target: str
+) -> None:
+    close = os.close
+    target = path if close_target == "ledger" else path.parent
+    original = OSError(errno.ENOSPC, "injected standalone close failure")
+
+    def close_with_fault(fd: int) -> None:
+        closed_path = Path(os.readlink(f"/proc/self/fd/{fd}"))
+        close(fd)
+        if closed_path == target:
+            raise original
+
+    with (
+        patch.object(os, "close", side_effect=close_with_fault),
+        pytest.raises(OSError) as raised,
+    ):
+        append_event(path, _outcome(), clock=_clock)
+    assert raised.value is original
+    assert verify_ledger(path).records[-1]["slot_id"] == _outcome().slot_id
+    assert not path.with_name(path.name + ".sync-failed").exists()
+
+
 def test_append_snapshots_definition_before_clock_mutates_it(path: Path) -> None:
     event = _definition("R5.deuidxeur")
     definition = cast(dict[str, object], event.payload["definition"])
@@ -320,6 +421,61 @@ def test_append_rejects_final_symlink_without_creating_target(tmp_path: Path) ->
         append_event(alias, _reserve(), clock=_clock)
     assert raised.value.errno == errno.ELOOP
     assert not target.exists()
+
+
+def test_verify_rejects_final_symlink_to_valid_ledger(path: Path) -> None:
+    before = path.read_bytes()
+    alias = path.with_name("alias.jsonl")
+    alias.symlink_to(path)
+    with pytest.raises(OSError) as raised:
+        verify_ledger(alias)
+    assert raised.value.errno == errno.ELOOP
+    assert path.read_bytes() == before
+
+
+def test_waiting_writer_rechecks_sync_failure_marker(path: Path) -> None:
+    leader_locked, waiter_contended = Event(), Event()
+    lock, sync = fcntl.flock, os.fsync
+    original = OSError(errno.EIO, "injected leader sync failure")
+    leader_outcome = _outcome()
+    failed_sync = False
+
+    def leader_clock() -> str:
+        leader_locked.set()
+        assert waiter_contended.wait(_WRITER_TIMEOUT_S)
+        return _clock()
+
+    def lock_with_contention_probe(fd: int, operation: int) -> None:
+        if leader_locked.is_set() and operation == fcntl.LOCK_EX:
+            # Reaching flock proves the preflight check already passed.
+            with pytest.raises(BlockingIOError):
+                lock(fd, operation | fcntl.LOCK_NB)
+            waiter_contended.set()
+        lock(fd, operation)
+
+    def fail_leader_sync(fd: int) -> None:
+        nonlocal failed_sync
+        if not failed_sync and Path(os.readlink(f"/proc/self/fd/{fd}")) == path:
+            failed_sync = True
+            raise original
+        sync(fd)
+
+    with (
+        patch.object(fcntl, "flock", side_effect=lock_with_contention_probe),
+        patch.object(os, "fsync", side_effect=fail_leader_sync),
+        ThreadPoolExecutor(max_workers=2) as writers,
+    ):
+        leader = writers.submit(append_event, path, leader_outcome, clock=leader_clock)
+        assert leader_locked.wait(_WRITER_TIMEOUT_S)
+        waiter = writers.submit(append_event, path, _outcome("R2.xauusd"), clock=_clock)
+        with pytest.raises(OSError) as raised:
+            leader.result(timeout=_WRITER_TIMEOUT_S)
+        assert raised.value is original
+        with pytest.raises(ValueError, match=r"ledger\.jsonl\.sync-failed"):
+            waiter.result(timeout=_WRITER_TIMEOUT_S)
+
+    records = verify_ledger(path).records
+    assert [record["slot_id"] for record in records] == [None, leader_outcome.slot_id]
 
 
 def test_append_locks_ledger_before_read_until_after_sync(path: Path) -> None:
