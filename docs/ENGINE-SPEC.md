@@ -2654,13 +2654,18 @@ instrument's own bid and ask basenames. Numeric fields are integers.
 ```
 
 An outcome uses the ledger's canonical JSON encoding and has exactly these
-fields. Exact scores and probabilities are `str(Fraction)` strings.
-Parse them only when they match `^-?[0-9]+(/[1-9][0-9]*)?$` and are in
-their canonical lowest-terms form. Floating-point JSON values are invalid.
+fields. A present `x1.score` or `x2.score` is an exact lowercase hexadecimal
+fraction (D-184). Its string must fully match the ASCII pattern
+`(?:0x0/0x1|-?0x[1-9a-f][0-9a-f]*/0x[1-9a-f][0-9a-f]*)`.
+The denominator is explicit and positive, and the numerator and denominator
+have greatest common divisor 1. Zero is `0x0/0x1`. Format both components
+in base 16 and parse each with `int(component, 16)`. Probabilities use
+decimal `str(Fraction)` in canonical lowest terms, with syntax matching
+`^-?[0-9]+(/[1-9][0-9]*)?$`. Floating-point JSON values are invalid.
 
 | Field | Value |
 | --- | --- |
-| `schema`, `slot_id`, `rule`, `instrument` | `edgeproof-screen-outcome-v1` and the slot identity |
+| `schema`, `slot_id`, `rule`, `instrument` | `edgeproof-screen-outcome-v2` and the slot identity |
 | `provenance` | `commit`, `engine_version`, `python_version` |
 | `window` | `score_start_ms`, `split_start_ms`, `split_end_ms` in UTC ms |
 | `bars` | `total`, `eligible` |
@@ -2676,13 +2681,16 @@ Use null for absent `score`, `display`, `reason`, `assignments` and
 #### Report
 
 Verify the ledger and require a valid reservation at record 0. Read the
-defined-slot outcomes and strictly re-parse their payloads using the outcome
-schema above. Raise `ValueError` naming the slot for a malformed payload.
+defined-slot outcomes and strictly re-parse their payloads using
+`edgeproof-screen-outcome-v2`. Raise `ValueError` naming the slot for
+other outcome versions, including v1, or for a malformed payload.
 For each scenario, require a score exactly when status is `ok` and reason
 is null. An absent score requires a reason from §17.11 and a null display.
-The display of an exact score uses §17.11's six-decimal half-even rounding.
+Recompute the display from the reconstructed exact score using §17.11's
+six-decimal half-even rounding and require it to match the stored display.
 A nonempty issues array requires a null score and `upstream_inconclusive`.
-Require the null fields to match §17.12 and the recorded x1 status.
+Reject a stored `p` string longer than nine characters before decimal
+parsing. Require the null fields to match §17.12 and the recorded x1 status.
 An inconclusive x1 requires `observed_inconclusive`, p = 1 and null
 assignments and exceedances. With x1 `ok`, `small_orbit` requires integer
 assignments below 780, and `null_invalid` requires integer assignments

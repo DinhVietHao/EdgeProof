@@ -6,22 +6,26 @@ import os
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import replace
 from datetime import date
+from decimal import Decimal
 from fractions import Fraction
 from functools import cache
 from hashlib import sha256
+from itertools import pairwise
 from pathlib import Path
+from random import Random
 from stat import S_IMODE, S_ISDIR
 from typing import NoReturn, cast
 
 import pytest
-from engine.screening import HOLDOUT_START_MS, clock, data, runner
+from engine.screening import HOLDOUT_START_MS, MINUTE_MS, clock, data, runner
 from engine.screening.accounting import ScenarioResult, ScreeningResult
 from engine.screening.data import Instrument, M1Pair, M1Row
 from engine.screening.execution import Fill
-from engine.screening.inference import ScoreWindow
+from engine.screening.inference import ScenarioScore, ScoreWindow
 from engine.screening.ledger import (
     LedgerEvent,
     LedgerRecord,
+    _canonical,
     append_event,
     family_manifest,
     verify_ledger,
@@ -32,6 +36,9 @@ _HEADER = b"timestamp,open,high,low,close,volume\n"
 _CUT_TAIL = b"1640988000000,poison\nnot-a-timestamp\n"
 _FIRST = "R1.xauusd"
 _FINGERPRINT = "07947a96bffeee5723ea0f04fc4d4e2c44f241b1237248c337491a947b5c5445"
+_DECIMAL_DIGIT_LIMIT = 4300
+_LARGE_SCORE_SIGNAL_KEY = date(2006, 12, 29)
+_HALF_SPREAD_TICKS = 125
 
 
 def _instant() -> str:
@@ -110,7 +117,7 @@ def extracted(fixture_dir: Path) -> Path:
 
 def _frozen_outcome() -> dict[str, object]:
     return {
-        "schema": "edgeproof-screen-outcome-v1",
+        "schema": "edgeproof-screen-outcome-v2",
         "slot_id": "R1.xauusd",
         "rule": "R1",
         "instrument": "xauusd",
@@ -291,8 +298,112 @@ def test_extract_run_report_with_preflight_spy_and_frozen_vectors(
         report.read_bytes(), parse_float=_no_float, parse_constant=_no_float
     )
     assert summary["complete"] is True
+    assert summary["schema"] == "edgeproof-screen-report-v1"
     assert summary["ledger_head"] == records[-1]["record_hash"]
     assert len(summary["slots"]) == 39
+
+
+def _large_score_quotes() -> Iterator[tuple[int, int]]:
+    instrument = Instrument.XAUUSD
+    sessions = clock.session_calendar(instrument, date(2006, 1, 1), date(2021, 12, 31))
+    signal = next(
+        session
+        for session in sessions
+        if session.interval.key == _LARGE_SCORE_SIGNAL_KEY
+    )
+    lookback = sessions[signal.ordinal - 252]
+    mids = Random(99081).sample(range(650_000, 2_000_000), len(sessions))
+    # Make just two bars eligible, with positive R1 momentum at the first signal.
+    mids[lookback.ordinal], mids[signal.ordinal] = sorted(
+        (mids[lookback.ordinal], mids[signal.ordinal])
+    )
+    for session, mid in zip(sessions, mids, strict=True):
+        interval = session.interval
+        last_minute = interval.close_ms - MINUTE_MS
+        start = interval.open_ms if session in (lookback, signal) else last_minute
+        yield from (
+            (timestamp_ms, mid)
+            for timestamp_ms in range(start, interval.close_ms, MINUTE_MS)
+            if clock.is_scheduled(instrument, timestamp_ms)
+        )
+
+
+def _write_large_score_sources(root: Path) -> list[int]:
+    quotes = list(_large_score_quotes())
+    manifest = root / "dukascopy/MANIFEST.sha256"
+    digests = {
+        name: digest
+        for digest, name in (
+            line.split("  ") for line in manifest.read_text().splitlines()
+        )
+    }
+    for side, offset in (("bid", -_HALF_SPREAD_TICKS), ("ask", _HALF_SPREAD_TICKS)):
+        name = f"xauusd/xauusd-m1-{side}-2005-2025.csv"
+        rows = []
+        for timestamp_ms, mid_ticks in quotes:
+            whole, decimal = divmod(mid_ticks + offset, 1000)
+            price = f"{whole}.{decimal:03d}"
+            rows.append(f"{timestamp_ms},{price},{price},{price},{price},1\n")
+        body = _HEADER + "".join(rows).encode("ascii") + _CUT_TAIL
+        (manifest.parent / name).write_bytes(body)
+        digests[name] = sha256(body).hexdigest()
+    manifest.write_text(
+        "".join(f"{digest}  {name}\n" for name, digest in digests.items()),
+        encoding="ascii",
+    )
+    scoring_mids = {
+        clock.session_key(timestamp_ms): mid
+        for timestamp_ms, mid in quotes
+        if clock.session_key(timestamp_ms) >= _LARGE_SCORE_SIGNAL_KEY
+    }
+    return list(scoring_mids.values())
+
+
+@pytest.mark.usefixtures("real_calendar")
+def test_run_and_report_round_trip_large_exact_scores(fixture_dir: Path) -> None:
+    """Store and report scores whose exact components exceed the decimal limit."""
+    ledger, out = fixture_dir / "ledger.jsonl", fixture_dir / "report.json"
+    daily_mids = _write_large_score_sources(fixture_dir)
+    runner.extract(fixture_dir)
+    statuses = runner.run(fixture_dir, ledger, provenance=_PROVENANCE, clock=_instant)
+    assert statuses[_FIRST] == "recorded"
+    verified = verify_ledger(ledger)
+    outcome = verified.records[1]["payload"]
+    assert outcome["slot_id"] == _FIRST
+    assert outcome["schema"] == "edgeproof-screen-outcome-v2"
+    runner.report(ledger, out)
+    report = json.loads(out.read_bytes())
+    assert report["complete"] and report["ledger_head"] == verified.head
+    first = report["slots"][0]
+    assert first["slot_id"] == _FIRST and first["recorded"]
+    # One long fill pays the half-spread (twice for x2) on the first interval.
+    # The remaining intervals earn each midpoint change with no swap.
+    holding_returns = sum(
+        (
+            Fraction(mark - previous, previous)
+            for previous, mark in pairwise(daily_mids[1:])
+        ),
+        Fraction(),
+    )
+    for scenario, spread_multiple in (("x1", 1), ("x2", 2)):
+        fields = cast(dict[str, object], outcome[scenario])
+        assert fields["status"] == "ok"
+        score = fields["score"]
+        assert isinstance(score, str)
+        numerator, denominator = (int(component, 16) for component in score.split("/"))
+        fill_return = Fraction(-spread_multiple * _HALF_SPREAD_TICKS, daily_mids[0])
+        exact = (fill_return + holding_returns) / (len(daily_mids) - 1)
+        assert score == f"{exact.numerator:#x}/{exact.denominator:#x}"
+        numerator_digits = Decimal(abs(numerator)).adjusted() + 1
+        denominator_digits = Decimal(denominator).adjusted() + 1
+        assert numerator_digits > _DECIMAL_DIGIT_LIMIT
+        assert denominator_digits > _DECIMAL_DIGIT_LIMIT
+        expected_display = format(exact, ".6f")
+        assert first[scenario] == {"display": expected_display, "reason": None}
+        print(
+            f"{_FIRST} {scenario}: numerator={numerator_digits}, "
+            f"denominator={denominator_digits} decimal digits; report matched"
+        )
 
 
 def _unexpected(*args: object, **kwargs: object) -> NoReturn:
@@ -548,7 +659,7 @@ def _conclusive_outcome() -> dict[str, object]:
     payload = _frozen_outcome()
     status: dict[str, object] = {
         "status": "ok",
-        "score": "1/2",
+        "score": "0x1/0x2",
         "display": "0.500000",
         "reason": None,
         "issues": [],
@@ -594,7 +705,7 @@ def test_partial_report_uses_all_slots_and_never_overwrites(tmp_path: Path) -> N
 
 
 @pytest.mark.parametrize("bad", ["01", "2/2", "1.0", "1/01", "1/0", "-0", True])
-def test_report_rejects_noncanonical_fraction_with_slot(
+def test_report_rejects_noncanonical_probability_with_slot(
     tmp_path: Path, bad: object
 ) -> None:
     """Require the exact fraction grammar, lowest terms, and JSON string type."""
@@ -615,15 +726,116 @@ def test_report_rejects_noncanonical_fraction_with_slot(
     assert not out.exists()
 
 
-def _assert_report_rejects(tmp_path: Path, payload: dict[str, object]) -> None:
+def _assert_report_rejects(
+    tmp_path: Path, payload: dict[str, object], *, error: str = ""
+) -> None:
     ledger, out = tmp_path / "ledger.jsonl", tmp_path / "report.json"
     _reserved(ledger)
     append_event(
         ledger, LedgerEvent("outcome", payload, _FIRST, _FINGERPRINT), clock=_instant
     )
-    with pytest.raises(ValueError, match=r"R1\.xauusd"):
+    with pytest.raises(ValueError, match=rf"invalid outcome for R1\.xauusd: {error}"):
         runner.report(ledger, out)
     assert not out.exists()
+
+
+@pytest.mark.parametrize(
+    "score",
+    [
+        pytest.param("0xA/0x14", id="uppercase"),
+        pytest.param("+0x1/0x2", id="leading-plus"),
+        pytest.param("0x01/0x2", id="leading-numerator-zero"),
+        pytest.param("0x1/0x02", id="leading-denominator-zero"),
+        pytest.param("-0x0/0x1", id="negative-zero"),
+        pytest.param("0x0/0x2", id="noncanonical-zero"),
+        pytest.param("0x1/0x2\n", id="whitespace"),
+        pytest.param("0x1", id="missing-denominator"),
+        pytest.param("0x1/0x0", id="zero-denominator"),
+        pytest.param("0x1/-0x2", id="negative-denominator"),
+        pytest.param("1/3", id="decimal-v1"),
+    ],
+)
+def test_report_rejects_invalid_hex_score_with_slot(tmp_path: Path, score: str) -> None:
+    """Require the complete lowercase hexadecimal score grammar."""
+    payload = _conclusive_outcome()
+    fields = cast(dict[str, object], payload["x2"])
+    fields["score"] = score
+    if score == "0x1":
+        fields["display"] = "1.000000"
+    _assert_report_rejects(tmp_path, payload, error="invalid hexadecimal score")
+
+
+@pytest.mark.parametrize(
+    ("score", "error"),
+    [
+        pytest.param("0x3/0x4", "display differs", id="display-mismatch"),
+        pytest.param("0x2/0x4", "lowest terms", id="nonreduced"),
+    ],
+)
+def test_report_rejects_forged_score_in_valid_hash_chain(
+    tmp_path: Path, score: str, error: str
+) -> None:
+    """Verify record hashes independently of report score validation."""
+    ledger, out = tmp_path / "ledger.jsonl", tmp_path / "report.json"
+    _reserved(ledger)
+    reservation = ledger.read_bytes()
+    record = append_event(
+        ledger,
+        LedgerEvent("outcome", _conclusive_outcome(), _FIRST, _FINGERPRINT),
+        clock=_instant,
+    )
+    cast(dict[str, object], record["payload"]["x1"])["score"] = score
+    unsigned = {key: value for key, value in record.items() if key != "record_hash"}
+    record["record_hash"] = sha256(_canonical(unsigned)).hexdigest()
+    ledger.write_bytes(reservation + _canonical(record) + b"\n")
+    assert verify_ledger(ledger).head == record["record_hash"]
+    with pytest.raises(ValueError, match=rf"invalid outcome for R1\.xauusd: .*{error}"):
+        runner.report(ledger, out)
+    assert not out.exists()
+
+
+@pytest.mark.parametrize(
+    ("exact", "encoded", "display", "promoted"),
+    [
+        (Fraction(1, 4194304), "0x1/0x400000", "0.000000", True),
+        (Fraction(0), "0x0/0x1", "0.000000", False),
+        (Fraction(-1, 4194304), "-0x1/0x400000", "-0.000000", False),
+    ],
+)
+def test_report_promotes_only_strictly_positive_x2_at_rounded_zero(
+    tmp_path: Path, exact: Fraction, encoded: str, display: str, promoted: bool
+) -> None:
+    """Use exact x2 positivity when x1 passes Holm and display rounds to zero."""
+    ledger, out = tmp_path / "ledger.jsonl", tmp_path / "report.json"
+    _reserved(ledger)
+    payload = _conclusive_outcome()
+    payload["x2"] = fields = runner._score_payload(ScenarioScore(exact), ())
+    assert fields["score"] == encoded
+    append_event(
+        ledger, LedgerEvent("outcome", payload, _FIRST, _FINGERPRINT), clock=_instant
+    )
+    runner.report(ledger, out)
+    first = json.loads(out.read_bytes())["slots"][0]
+    assert first["reject"] is True
+    assert first["x2"] == {"display": display, "reason": None}
+    assert first["promoted"] is promoted
+
+
+def test_report_rejects_outcome_v1_with_slot(tmp_path: Path) -> None:
+    """Reject v1 even when both legacy score fields are null."""
+    payload = _frozen_outcome()
+    payload["schema"] = "edgeproof-screen-outcome-v1"
+    _assert_report_rejects(tmp_path, payload, error="wrong outcome schema")
+
+
+def test_report_rejects_overlong_probability_before_parsing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Enforce the probability length bound before calling Fraction."""
+    payload = _frozen_outcome()
+    cast(dict[str, object], payload["null"])["p"] = "10001/10007"
+    monkeypatch.setattr(runner, "Fraction", _unexpected)
+    _assert_report_rejects(tmp_path, payload, error="probability string is too long")
 
 
 @pytest.mark.parametrize(
