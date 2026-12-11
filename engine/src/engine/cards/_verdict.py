@@ -18,6 +18,7 @@ from engine.cards._baseline import CardBaselineResult, _score_returns, _scored_t
 from engine.cards._run import CardRun
 from engine.clock import build_h4, raw_to_et, session_dates_at
 from engine.data import Candles
+from engine.multiple_testing import exact_holm
 from engine.sim import StopIntent, TradeRecord
 
 _MIN_SAMPLE = 100
@@ -338,18 +339,18 @@ def _holm(
 
 
 def _holm_results(p_values: Sequence[_HolmPValue]) -> dict[str, HolmResult]:
+    adjustments = exact_holm([row[0] for row in p_values], _HOLM_ALPHA)
+    ranked = sorted(
+        zip(adjustments, p_values, strict=True), key=lambda row: row[0].rank
+    )
     results = {}
-    adjusted = Fraction()
-    for rank, (p_used, raw_p, forced, hypothesis_id) in enumerate(
-        sorted(p_values, key=lambda row: row[0]), start=1
-    ):
-        adjusted = max(adjusted, min(Fraction(1), (len(p_values) - rank + 1) * p_used))
-        status: VerdictStatus = "pass" if adjusted <= _HOLM_ALPHA else "fail"
+    for holm, (p_used, raw_p, forced, hypothesis_id) in ranked:
+        status: VerdictStatus = "pass" if holm.reject else "fail"
         results[hypothesis_id] = HolmResult(
             raw_p,
             float(p_used),
-            rank,
-            float(adjusted),
+            holm.rank,
+            float(holm.adjusted_p),
             "inconclusive" if forced else status,
         )
     return results

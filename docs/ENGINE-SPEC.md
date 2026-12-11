@@ -2037,8 +2037,8 @@ in place and decides the sentence on the failing checks. A JSON reason is
 ### 17.1 Scope and §1 mapping
 
 `engine.screening` provides the Dukascopy M1 adapter, ET17 D1 clock,
-holdout access boundary, monthly rules R1–R3 and screening ledger for
-position-based screening (D-168, D-171).
+holdout access boundary, monthly rules R1–R3, screening ledger, and
+score, null and family inference for position-based screening (D-168, D-171).
 The package keeps computation pure and confines I/O to entry points.
 It imports no project-internal code outside engine, adds no dependency
 and writes no cache. See [Dependency rules](ARCHITECTURE.md#dependency-rules).
@@ -2453,3 +2453,117 @@ correct schema and keys, a valid event sequence and consistent family ID
 and hashes. An invalid or torn line raises `ValueError` naming its
 1-based line number. Verification leaves the file as found. OS errors
 propagate.
+
+### 17.11 Score
+
+Let S be the ET17 close of the first scheduled month-end for which all
+required lookback ordinals are nonnegative on the instrument calendar
+recomputed in §17.9. R1 and R2 require a session ordinal of at least 252.
+R3 requires a zero-based scheduled month-end index of at least 9. Bar
+eligibility has no effect on S. The accounting split starts at the last
+Monday–Friday ET17 strictly before S. The caller supplies the IS end
+`1640988000000` in UTC epoch milliseconds. The accounting bounds must
+satisfy the `Split` rules in §17.5.
+
+Score each checkpoint C in `(S, end]` against its immediately preceding
+checkpoint, beginning with S as the predecessor. For one full native unit,
+the exact return is `(NAV_C − NAV_prev) / mid_prev` in both x1 and x2,
+using the native-currency NAV and the predecessor's mark as the denominator.
+A stale mark is valid. The score is the exact arithmetic mean of all
+interval returns, including flat intervals.
+
+Report `upstream_inconclusive` if the scenario is inconclusive or
+unavailable. Otherwise use `no_mark` if any predecessor has no mark,
+`short_sample` if there are fewer than 252 intervals, or `no_fill` if
+the observed split has no fills, in that order. Keep the score as a
+`Fraction`. Display it to six decimal places with one half-even rounding.
+
+### 17.12 Null
+
+Build a tape once from the §17.5 execution and §17.6–17.7 valuation rules.
+Capture the fill opportunity or its absence for each decision time,
+the marks and their availability, and the swap cash amount per side
+per checkpoint for one native unit. Replay x1 in one pass over the
+checkpoints for each target path. The theoretical null may stay flat
+throughout. An observed x1 that passes §17.11 supplies enough intervals
+and predecessor marks for every replay because these inputs are fixed.
+A replay is invalid when the equivalent x1 accounting scenario would
+be inconclusive.
+
+Group the scheduled candidates by calendar year and quarter using their
+ET month-end keys. A block contains all three months of a quarter only
+when each timestamp is in `[S, end)`. Targets of partial quarters stay
+fixed. A complete block's mask is the chronological tuple of three
+integers with 1 for `decided` and 0 otherwise. The stratum is the pair
+`(quarter, mask)` with quarter numbered 1 through 4. Within a stratum,
+list blocks chronologically as both sources and destinations. Destination
+slot k receives the permuted source block at index k, copying its decided
+targets to the destination's own timestamps. A non-decided month creates
+no decision and holds.
+
+Use the supplied fingerprint as a 64-character lowercase hexadecimal
+string decoded to 32 bytes. Any other fingerprint raises `ValueError`.
+For draw d from 0 through 998, start a counter at zero and visit strata
+in lexicographic `(quarter, mask)` order. Apply descending Fisher–Yates
+to the chronological list of source blocks. For i from the final index
+down to 1, draw j uniformly from 0 through i and swap indices i and j.
+For any n = i + 1, hash the concatenation of the byte string
+`b"EdgeProof/B\x2d99-1/null/v1\x00"`, the decoded fingerprint,
+the four-byte unsigned big-endian draw and the eight-byte unsigned
+big-endian counter with SHA-256. Increment the counter on every attempt.
+Read the digest as an unsigned big-endian integer v. If
+`v < (2**256 // n) * n`, use `j = v % n`. Otherwise draw again.
+The counter continues across strata. A singleton consumes no random values.
+
+For the fingerprint formed by bytes `00` through `1f`, use the following
+strata with zero-based source indices in chronological order.
+
+| Stratum | Block years | Target tuples in order |
+| --- | --- | --- |
+| Q1, (0,1,1) | 2018, 2020 | (–,−3,2), (–,3,−2) |
+| Q1, (1,0,1) | 2019, 2021 | (−3,–,1), (1,–,−2) |
+| Q2, (1,1,1) | 2017–2020 | (0,0,0), (1,0,−1), (2,0,−2), (3,0,−3) |
+| Q3, (0,1,0) | 2017–2019 | (–,0,–), (–,1,–), (–,2,–) |
+| Q4, (1,1,1) | 2017 | (0,−3,3) |
+
+In this fixture S is February 28, 2017 ET17 and end is December 31,
+2021 ET17. The January 2017 candidate is outside scoring. February and
+March 2017 targets are fixed at −1 and +1. The October 2021 and terminal
+December 2021 targets are fixed at +3 and −3, and November has no decision.
+The source indices assigned to destinations are as follows.
+
+| Draw | Q1, (0,1,1) | Q1, (1,0,1) | Q2 | Q3 | Q4 |
+| --- | --- | --- | --- | --- | --- |
+| 0 | 0,1 | 1,0 | 1,3,0,2 | 0,1,2 | 0 |
+| 1 | 1,0 | 0,1 | 0,2,1,3 | 1,2,0 | 0 |
+| 2 | 0,1 | 0,1 | 2,0,1,3 | 2,1,0 | 0 |
+| 3 | 1,0 | 0,1 | 0,1,3,2 | 1,2,0 | 0 |
+| 4 | 0,1 | 0,1 | 0,3,1,2 | 1,2,0 | 0 |
+| 998 | 1,0 | 1,0 | 2,0,3,1 | 1,0,2 | 0 |
+
+The exact number of distinct assignments is the product, over strata,
+of `n! / product(m_i!)` for n blocks and multiplicities m_i of identical
+target tuples. Use p = 1 and `observed_inconclusive` when the observed
+x1 score is unavailable. For an orbit below 780 use p = 1 and
+`small_orbit` without drawing. Otherwise perform 999 independent
+draws with replacement, including possible identities. Use p = 1 and
+`null_invalid` if any replay is invalid. On completion, count b null
+scores greater than or equal to the observed x1 score, including ties,
+and set p to the exact fraction `(1 + b) / 1000`.
+
+### 17.13 Multiple testing and promotion
+
+Use the neutral exact Holm adjustment shared with card verdicts (§14).
+For p-values in ascending order with declaration order at ties, take the
+running maximum of each rank's p-value multiplied by the number of
+hypotheses at or after that rank, capped at 1. Return adjusted values
+in the original order. Accept only `Fraction` probabilities in `[0, 1]`
+for p-values and caller-supplied alpha. Reject when adjusted p is at
+most alpha.
+
+For screening, adjust all 39 x1 p-values in §17.10 declaration order
+with alpha 1/20. A missing slot contributes p = 1 and any unknown slot
+raises `ValueError`. Promote a slot exactly when its x1 score is
+conclusive, family Holm rejects for that slot, and its x2 score is
+conclusive and strictly positive. These computations are pure and create
+no ledger events.
