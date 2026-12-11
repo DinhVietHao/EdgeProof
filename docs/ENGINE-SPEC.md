@@ -2038,7 +2038,8 @@ in place and decides the sentence on the failing checks. A JSON reason is
 
 `engine.screening` provides the Dukascopy M1 adapter, ET17 D1 clock,
 holdout access boundary, monthly rules R1–R3, screening ledger, and
-score, null and family inference for position-based screening (D-168, D-171).
+score, null and family inference for position-based screening (D-168, D-171),
+with a runner for extraction, evaluation and reporting (§17.14).
 The package keeps computation pure and confines I/O to entry points.
 It imports no project-internal code outside engine, adds no dependency
 and writes no cache. See [Dependency rules](ARCHITECTURE.md#dependency-rules).
@@ -2567,3 +2568,153 @@ raises `ValueError`. Promote a slot exactly when its x1 score is
 conclusive, family Holm rejects for that slot, and its x2 score is
 conclusive and strictly positive. These computations are pure and create
 no ledger events.
+
+### 17.14 Runner
+
+Run the commands with `uv run --locked --managed-python python -m
+engine.screening.runner` followed by `extract --data-dir D`, `run --data-dir D
+--ledger L`, or `report --ledger L --out O`. The Python API takes paths,
+and the evaluation API takes the ledger clock and code provenance. The
+runner never calls the holdout access functions, parses locked price or
+volume, or yields a minute open at or after the cut. The IS APIs may check
+the first cut-row timestamp and hash the source as opaque bytes under
+§17.4. The score split ends at the cut `1640988000000`.
+
+#### Extracts
+
+Only the data owner runs `extract`. The target layout is
+`D/is-extracts/<ins>/<ins>-m1-<side>-is-v1.csv` for the eight instruments
+used by R1–R3 and both bid and ask. If any destination or
+`D/is-extracts/IS-MANIFEST.sha256` exists, raise `ValueError` listing all
+such paths before writing anything. For each relative path in byte order,
+create its parent directories with mode `0o755` and call `extract_is`
+with the Dukascopy source path, instrument, `D/dukascopy/MANIFEST.sha256`,
+and destination. After all 16 extracts succeed, create `IS-MANIFEST.sha256`
+with `O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW`, mode `0o644`. Write it in
+one write, then sync the file and its directory. It contains exactly 16
+lines of the lowercase 64-character SHA256, two spaces and the relative
+extract path. The paths are in byte order. Every line ends in LF, including
+the last, and the file contains nothing else. On error, the owner manually
+removes any already-written extracts before attempting a new extraction.
+
+#### Evaluation order
+
+1. Validate the arguments. The CLI requires a clean Git worktree, using
+   `git status --porcelain --untracked-files=all` before opening inputs.
+   Provenance records the 40-character lowercase hexadecimal Git commit,
+   installed `engine` version, and Python language version.
+2. Parse the IS manifest strictly before hashing any extract. A format
+   error identifies the line. Hash the 16 extracts as opaque whole-file
+   bytes and compare them to the manifest, identifying the file on a
+   mismatch. Read the 16 corresponding source basename digests from
+   `D/dukascopy/MANIFEST.sha256` and load the pinned snapshot from
+   `D/swaps/edgeproof-swaps-20261210-1003-v2.tsv`. This stage parses no prices.
+3. Compute each defined slot's calendar, score window and fingerprint
+   before verifying the ledger or reading price rows. The calendar begins
+   at the instrument's permitted first key and ends at inclusive ET key
+   `2021-12-31`. The D1 window is in IS mode and observes bars as of
+   `1640988000000`, the final IS bar's close.
+4. Verify the ledger. A missing file is equivalent to an empty ledger.
+   If records exist, record 0 must be `family_reserved` and its canonical
+   payload must match the family manifest. Before reading price rows,
+   check every existing outcome's fingerprint against its slot and raise
+   `ValueError` identifying the slot on conflict. If the ledger is empty,
+   append `family_reserved` with the family manifest. The 20 R1–R3 slots
+   are defined in the manifest and need no `slot_defined` events.
+5. Visit the 20 defined slots in declaration order. Mark existing
+   outcomes `already_recorded` and skip evaluation for them. For each
+   other slot, stream the bid extract into `build_d1_bars`, then evaluate
+   its rule with the prepared calendar, bars and scoring split. Pass the
+   decisions to `account_screening` with the pinned swap spec and fresh
+   paired bid and ask IS streams. Calculate the observed scores. Build the
+   replay tape with the decided timestamps, the same swap spec and another
+   fresh pair of streams, and pass the tape, rule records, x1 score and
+   fingerprint to the block-null test. Keep each full M1 side as a stream.
+   Inconclusive scores and p = 1 null reasons are valid outcomes. The CLI
+   rechecks that the worktree is clean and the commit still matches the
+   provenance before immediately appending the outcome.
+
+#### Fingerprint and outcomes
+
+The fingerprint is the lowercase SHA256 of the ledger's canonical JSON
+bytes for the following object. Each digest map contains only the slot
+instrument's own bid and ask basenames. Numeric fields are integers.
+
+| Field | Value |
+| --- | --- |
+| `schema`, `slot_id` | `edgeproof-trial-fp-v1` and the slot ID |
+| `code` | `commit` and `engine_version` from provenance |
+| `data` | `cut_ms` = `1640988000000`, `source_sha256` and `is_extract_sha256` |
+| `slice` | `schedule_version` = `et17-sched-v1`, `rule_def_sha256` from the reservation, `first_key` as `YYYY-MM-DD`, and UTC ms fields `score_start_ms`, `split_start_ms`, `split_end_ms` |
+| `cost` | `version` = `edgeproof-screen-cost-v1`, `swap_sha256` = the pinned swap digest |
+| `null` | Fixed null configuration below |
+
+```json
+{"version":"edgeproof-screen-null-v1","domain":"EdgeProof/B-99-1/null/v1","draws":999,"min_orbit":780}
+```
+
+An outcome uses the ledger's canonical JSON encoding and has exactly these
+fields. Exact scores and probabilities are `str(Fraction)` strings.
+Parse them only when they match `^-?[0-9]+(/[1-9][0-9]*)?$` and are in
+their canonical lowest-terms form. Floating-point JSON values are invalid.
+
+| Field | Value |
+| --- | --- |
+| `schema`, `slot_id`, `rule`, `instrument` | `edgeproof-screen-outcome-v1` and the slot identity |
+| `provenance` | `commit`, `engine_version`, `python_version` |
+| `window` | `score_start_ms`, `split_start_ms`, `split_end_ms` in UTC ms |
+| `bars` | `total`, `eligible` |
+| `rule_records` | `decided`, `skipped_month_end`, `undefined_lookback` |
+| `execution` | `fills`, `zero_spread_fills`, `expired`, `split_end`, `no_orders`, `wait_ms_max` (null without fills) |
+| `x1`, `x2` | `status`, `score`, `display`, `reason`, `issues` (array of `reason` and `timestamp_ms` objects) |
+| `null` | `p`, `reason`, `assignments`, `exceedances` |
+| `caveats` | Array of the four caveat IDs below, in that order |
+
+Use null for absent `score`, `display`, `reason`, `assignments` and
+`exceedances`. Holm and promotion appear only in the report.
+
+#### Report
+
+Verify the ledger and require a valid reservation at record 0. Read the
+defined-slot outcomes and strictly re-parse their payloads using the outcome
+schema above. Raise `ValueError` naming the slot for a malformed payload.
+For each scenario, require a score exactly when status is `ok` and reason
+is null. An absent score requires a reason from §17.11 and a null display.
+The display of an exact score uses §17.11's six-decimal half-even rounding.
+A nonempty issues array requires a null score and `upstream_inconclusive`.
+Require the null fields to match §17.12 and the recorded x1 status.
+An inconclusive x1 requires `observed_inconclusive`, p = 1 and null
+assignments and exceedances. With x1 `ok`, `small_orbit` requires integer
+assignments below 780, and `null_invalid` requires integer assignments
+of at least 780. Both require p = 1 and null exceedances. A completed
+null requires x1 `ok`, a null reason, integer assignments of at least
+780, integer exceedances b from 0 through 999, and exact p = (1 + b) / 1000.
+Adjust p-values with family Holm over all 39 slots, supplying p = 1 for
+missing slots. Rebuild the observed scores from the recorded score fields
+and apply §17.13's promotion rule. The ledger is read-only in this command.
+
+Open O with `O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW`. An existing
+destination is an error. The file is canonical JSON followed by LF, with
+`schema` = `edgeproof-screen-report-v1`, `ledger_head` = the verified
+ledger head, `complete` = whether all 20 defined slots have an outcome,
+`slots` = all 39 slot objects in declaration order, and `caveats` = the
+object mapping the IDs below to their full texts. Each slot object contains
+`slot_id`, reservation `status` (`defined`, `declared` or `pending`),
+`recorded`, `x1` and `x2` (each with `display` and `reason`), `p`,
+`adjusted_p`, `reject` and `promoted`. An unrecorded slot has null display
+and reason for both scenarios and is not promoted.
+
+- `null_regime_drift` — The quarter-block null assumes target blocks are exchangeable across years within quarter-of-year and availability mask; regime drift across years can violate this.
+- `lookback_spans_quarters` — R1–R3 lookbacks span quarter boundaries, so block swaps change position persistence and carry and flip costs.
+- `mask_merges_skip_undefined` — The availability mask merges skipped month-ends and undefined lookbacks.
+- `orbit_size_not_exchangeability` — The 780-assignment floor measures orbit size, not exchangeability.
+
+#### Errors and resumption
+
+Evaluation writes nothing before ledger verification in step 4. Content,
+validation and conflict errors use `ValueError`. I/O errors propagate as
+`OSError` with the ledger fail-stop marker behavior in §17.10. Exceptions,
+including `KeyboardInterrupt`, propagate without replacement or retry.
+For a per-slot evaluation error, attach the note `slot <id>`. A failed slot
+does not append a partial outcome. Earlier outcomes remain in the ledger
+and a rerun checks their fingerprints before resuming the unrecorded slots.
