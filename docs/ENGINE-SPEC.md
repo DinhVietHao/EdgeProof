@@ -2659,7 +2659,11 @@ fraction (D-184). Its string must fully match the ASCII pattern
 `(?:0x0/0x1|-?0x[1-9a-f][0-9a-f]*/0x[1-9a-f][0-9a-f]*)`.
 The denominator is explicit and positive, and the numerator and denominator
 have greatest common divisor 1. Zero is `0x0/0x1`. Format both components
-in base 16 and parse each with `int(component, 16)`. Probabilities use
+in base 16 and parse each with `int(component, 16)`. A conclusive exact
+score must satisfy `abs(score) < 10**6` (D-184 addendum). The runner checks
+the Fraction before encoding it or computing its display. An out-of-domain
+score raises `ValueError` with the note `slot <id>` and the slot appends
+no outcome. Probabilities use
 decimal `str(Fraction)` in canonical lowest terms, with syntax matching
 `^-?[0-9]+(/[1-9][0-9]*)?$`. Floating-point JSON values are invalid.
 
@@ -2686,6 +2690,9 @@ defined-slot outcomes and strictly re-parse their payloads using
 other outcome versions, including v1, or for a malformed payload.
 For each scenario, require a score exactly when status is `ok` and reason
 is null. An absent score requires a reason from §17.11 and a null display.
+After hexadecimal decoding, require `abs(score) < 10**6` by exact Fraction
+comparison before comparing the display (D-184 addendum). An out-of-domain
+score raises `ValueError` naming the slot before any output file is created.
 Recompute the display from the reconstructed exact score using §17.11's
 six-decimal half-even rounding and require it to match the stored display.
 A nonempty issues array requires a null score and `upstream_inconclusive`.

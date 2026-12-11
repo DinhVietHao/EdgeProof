@@ -76,6 +76,7 @@ _SWAP_PATH = Path("swaps", "edgeproof-swaps-20261210-1003-v2.tsv")
 _LAST_KEY = session_key(HOLDOUT_START_MS - 1)
 _COMMIT = re.compile(r"[0-9a-f]{40}")
 _HEX_SCORE = re.compile(r"(?:0x0/0x1|-?0x[1-9a-f][0-9a-f]*/0x[1-9a-f][0-9a-f]*)")
+_SCORE_ABS_LIMIT = 10**6
 _DECIMAL_PROBABILITY = re.compile(r"-?[0-9]+(/[1-9][0-9]*)?")
 _MAX_PROBABILITY_LENGTH = 9
 _IS_LINE = re.compile(rb"([0-9a-f]{64})  ([^\r\n]+)\n")
@@ -386,6 +387,11 @@ def _paired(root: Path, instrument: Instrument) -> Iterator[M1Pair]:
     )
 
 
+def _check_score_domain(score: Fraction | None) -> None:
+    if score is not None and not abs(score) < _SCORE_ABS_LIMIT:
+        raise ValueError(f"exact score must satisfy abs(score) < {_SCORE_ABS_LIMIT}")
+
+
 def _encode_exact_score(score: Fraction) -> str:
     return f"{score.numerator:#x}/{score.denominator:#x}"
 
@@ -393,6 +399,7 @@ def _encode_exact_score(score: Fraction) -> str:
 def _score_payload(
     score: ScenarioScore, issues: tuple[Inconclusive, ...]
 ) -> dict[str, object]:
+    _check_score_domain(score.score)
     return {
         "status": score.status,
         "score": _encode_exact_score(score.score) if score.score is not None else None,
@@ -594,6 +601,7 @@ def _parse_score(value: object) -> ScenarioScore:
     fields = _object(value, ("status", "score", "display", "reason", "issues"))
     stored_score = fields["score"]
     score = _decode_exact_score(stored_score) if stored_score is not None else None
+    _check_score_domain(score)
     # ScenarioScore validates the reason and its consistency with the score.
     scenario = ScenarioScore(score, cast(ScoreReason | None, fields["reason"]))
     if fields["status"] != scenario.status or fields["display"] != scenario.display:

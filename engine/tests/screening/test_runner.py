@@ -21,7 +21,7 @@ from engine.screening import HOLDOUT_START_MS, MINUTE_MS, clock, data, runner
 from engine.screening.accounting import ScenarioResult, ScreeningResult
 from engine.screening.data import Instrument, M1Pair, M1Row
 from engine.screening.execution import Fill
-from engine.screening.inference import ScenarioScore, ScoreWindow
+from engine.screening.inference import ObservedScores, ScenarioScore, ScoreWindow
 from engine.screening.ledger import (
     LedgerEvent,
     LedgerRecord,
@@ -39,6 +39,19 @@ _FINGERPRINT = "07947a96bffeee5723ea0f04fc4d4e2c44f241b1237248c337491a947b5c5445
 _DECIMAL_DIGIT_LIMIT = 4300
 _LARGE_SCORE_SIGNAL_KEY = date(2006, 12, 29)
 _HALF_SPREAD_TICKS = 125
+_SCORE_DOMAIN_CASES = [
+    pytest.param(
+        10**6 - Fraction(1, 10**6), "999999.999999", True, id="positive-inside"
+    ),
+    pytest.param(
+        -(10**6) + Fraction(1, 10**6), "-999999.999999", True, id="negative-inside"
+    ),
+    pytest.param(Fraction(10**6), "1000000.000000", False, id="positive-limit"),
+    pytest.param(Fraction(-(10**6)), "-1000000.000000", False, id="negative-limit"),
+    pytest.param(
+        Fraction(10**5000), "1" + "0" * 5000 + ".000000", False, id="huge-integer"
+    ),
+]
 
 
 def _instant() -> str:
@@ -674,6 +687,62 @@ def _conclusive_outcome() -> dict[str, object]:
     return payload
 
 
+@pytest.mark.usefixtures("real_calendar")
+@pytest.mark.parametrize(("score", "display", "in_domain"), _SCORE_DOMAIN_CASES)
+def test_run_enforces_score_domain_before_appending(
+    extracted: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    score: Fraction,
+    display: str,
+    in_domain: bool,
+) -> None:
+    """Write in-domain scores and retain only the reservation on a slot failure."""
+    ledger = extracted / "ledger.jsonl"
+    observed = ObservedScores(ScenarioScore(None, "no_mark"), ScenarioScore(score))
+    monkeypatch.setattr(runner, "score_observed", lambda *_: observed)
+    if in_domain:
+        runner.run(extracted, ledger, provenance=_PROVENANCE, clock=_instant)
+        outcome = verify_ledger(ledger).records[1]
+        assert outcome["slot_id"] == _FIRST
+        fields = cast(dict[str, object], outcome["payload"]["x2"])
+        assert fields["display"] == display
+        assert fields["score"] == f"{score.numerator:#x}/{score.denominator:#x}"
+        return
+
+    with pytest.raises(ValueError, match=r"exact score must satisfy") as caught:
+        runner.run(extracted, ledger, provenance=_PROVENANCE, clock=_instant)
+    assert caught.value.__notes__ == [f"slot {_FIRST}"]
+    assert [record["event"] for record in verify_ledger(ledger).records] == [
+        "family_reserved"
+    ]
+
+
+@pytest.mark.parametrize(("score", "display", "in_domain"), _SCORE_DOMAIN_CASES)
+def test_report_enforces_score_domain_before_creating_output(
+    tmp_path: Path, score: Fraction, display: str, in_domain: bool
+) -> None:
+    """Validate exact scores independently of the writer in a verified chain."""
+    ledger, out = tmp_path / "ledger.jsonl", tmp_path / "report.json"
+    _reserved(ledger)
+    payload = _conclusive_outcome()
+    fields = cast(dict[str, object], payload["x1"])
+    fields.update(score=f"{score.numerator:#x}/{score.denominator:#x}", display=display)
+    append_event(
+        ledger, LedgerEvent("outcome", payload, _FIRST, _FINGERPRINT), clock=_instant
+    )
+    assert verify_ledger(ledger).records[-1]["payload"] == payload
+    if in_domain:
+        runner.report(ledger, out)
+        assert json.loads(out.read_bytes())["slots"][0]["x1"]["display"] == display
+        return
+
+    with pytest.raises(
+        ValueError, match=r"invalid outcome for R1\.xauusd: exact score must satisfy"
+    ):
+        runner.report(ledger, out)
+    assert not out.exists()
+
+
 def test_partial_report_uses_all_slots_and_never_overwrites(tmp_path: Path) -> None:
     """Report missing p-values as 1 and promote recorded scores from exact data."""
     ledger, out = tmp_path / "ledger.jsonl", tmp_path / "report.json"
@@ -833,9 +902,29 @@ def test_report_rejects_overlong_probability_before_parsing(
 ) -> None:
     """Enforce the probability length bound before calling Fraction."""
     payload = _frozen_outcome()
-    cast(dict[str, object], payload["null"])["p"] = "10001/10007"
+    cast(dict[str, object], payload["null"])["p"] = "1001/10007"
     monkeypatch.setattr(runner, "Fraction", _unexpected)
     _assert_report_rejects(tmp_path, payload, error="probability string is too long")
+
+
+def test_parse_probability_accepts_nine_character_fraction() -> None:
+    """Accept a canonical probability at the parser's length limit."""
+    assert runner._parse_probability("1001/1009") == Fraction(1001, 1009)
+
+
+def test_decode_exact_score_uses_explicit_hex_base(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Observe the conversion base for both canonical score components."""
+    conversions: list[tuple[str, int]] = []
+
+    def record_int(component: str, base: int) -> int:
+        conversions.append((component, base))
+        return int(component, base)
+
+    monkeypatch.setattr(runner, "int", record_int, raising=False)
+    assert runner._decode_exact_score("-0xa/0xf1") == Fraction(-10, 241)
+    assert conversions == [("0xf1", 16), ("-0xa", 16)]
 
 
 @pytest.mark.parametrize(
