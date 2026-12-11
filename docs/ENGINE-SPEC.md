@@ -2678,6 +2678,17 @@ Use null for absent `score`, `display`, `reason`, `assignments` and
 Verify the ledger and require a valid reservation at record 0. Read the
 defined-slot outcomes and strictly re-parse their payloads using the outcome
 schema above. Raise `ValueError` naming the slot for a malformed payload.
+For each scenario, require a score exactly when status is `ok` and reason
+is null. An absent score requires a reason from §17.11 and a null display.
+The display of an exact score uses §17.11's six-decimal half-even rounding.
+A nonempty issues array requires a null score and `upstream_inconclusive`.
+Require the null fields to match §17.12 and the recorded x1 status.
+An inconclusive x1 requires `observed_inconclusive`, p = 1 and null
+assignments and exceedances. With x1 `ok`, `small_orbit` requires integer
+assignments below 780, and `null_invalid` requires integer assignments
+of at least 780. Both require p = 1 and null exceedances. A completed
+null requires x1 `ok`, a null reason, integer assignments of at least
+780, integer exceedances b from 0 through 999, and exact p = (1 + b) / 1000.
 Adjust p-values with family Holm over all 39 slots, supplying p = 1 for
 missing slots. Rebuild the observed scores from the recorded score fields
 and apply §17.13's promotion rule. The ledger is read-only in this command.

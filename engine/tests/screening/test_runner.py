@@ -4,7 +4,9 @@ import ast
 import json
 import os
 from collections.abc import Callable, Iterable, Iterator
+from dataclasses import replace
 from datetime import date
+from fractions import Fraction
 from functools import cache
 from hashlib import sha256
 from pathlib import Path
@@ -13,7 +15,9 @@ from typing import NoReturn, cast
 
 import pytest
 from engine.screening import HOLDOUT_START_MS, clock, data, runner
+from engine.screening.accounting import ScenarioResult, ScreeningResult
 from engine.screening.data import Instrument, M1Pair, M1Row
+from engine.screening.execution import Fill
 from engine.screening.inference import ScoreWindow
 from engine.screening.ledger import (
     LedgerEvent,
@@ -540,10 +544,7 @@ def _reserved(path: Path) -> None:
     )
 
 
-def test_partial_report_uses_all_slots_and_never_overwrites(tmp_path: Path) -> None:
-    """Report missing p-values as 1 and promote recorded scores from exact data."""
-    ledger, out = tmp_path / "ledger.jsonl", tmp_path / "report.json"
-    _reserved(ledger)
+def _conclusive_outcome() -> dict[str, object]:
     payload = _frozen_outcome()
     status: dict[str, object] = {
         "status": "ok",
@@ -552,13 +553,21 @@ def test_partial_report_uses_all_slots_and_never_overwrites(tmp_path: Path) -> N
         "reason": None,
         "issues": [],
     }
-    payload.update(x1=status, x2=status)
+    payload.update(x1=status, x2=status.copy())
     payload["null"] = {
         "p": "1/1000",
         "reason": None,
         "assignments": 780,
         "exceedances": 0,
     }
+    return payload
+
+
+def test_partial_report_uses_all_slots_and_never_overwrites(tmp_path: Path) -> None:
+    """Report missing p-values as 1 and promote recorded scores from exact data."""
+    ledger, out = tmp_path / "ledger.jsonl", tmp_path / "report.json"
+    _reserved(ledger)
+    payload = _conclusive_outcome()
     append_event(
         ledger, LedgerEvent("outcome", payload, _FIRST, _FINGERPRINT), clock=_instant
     )
@@ -584,7 +593,7 @@ def test_partial_report_uses_all_slots_and_never_overwrites(tmp_path: Path) -> N
     assert out.read_bytes() == raw and ledger.read_bytes() == before
 
 
-@pytest.mark.parametrize("bad", ["01", "2/2", "1.0", "1/01", "-0", True])
+@pytest.mark.parametrize("bad", ["01", "2/2", "1.0", "1/01", "1/0", "-0", True])
 def test_report_rejects_noncanonical_fraction_with_slot(
     tmp_path: Path, bad: object
 ) -> None:
@@ -604,6 +613,169 @@ def test_report_rejects_noncanonical_fraction_with_slot(
     with pytest.raises(ValueError, match=rf"invalid outcome for {_FIRST}:"):
         runner.report(ledger, out)
     assert not out.exists()
+
+
+def _assert_report_rejects(tmp_path: Path, payload: dict[str, object]) -> None:
+    ledger, out = tmp_path / "ledger.jsonl", tmp_path / "report.json"
+    _reserved(ledger)
+    append_event(
+        ledger, LedgerEvent("outcome", payload, _FIRST, _FINGERPRINT), clock=_instant
+    )
+    with pytest.raises(ValueError, match=r"R1\.xauusd"):
+        runner.report(ledger, out)
+    assert not out.exists()
+
+
+@pytest.mark.parametrize(
+    ("changes", "x1_inconclusive"),
+    [
+        pytest.param({"exceedances": 999}, False, id="p-mismatch"),
+        pytest.param(
+            {"assignments": 0, "exceedances": 1000}, False, id="impossible-draw"
+        ),
+        pytest.param({"assignments": 779}, False, id="completed-small-orbit"),
+        pytest.param({"p": "1", "exceedances": 1000}, False, id="too-many-draws"),
+        pytest.param({"p": "-1/1000"}, False, id="negative-p"),
+        pytest.param({}, True, id="completed-with-inconclusive-x1"),
+        pytest.param(
+            {
+                "p": "1",
+                "reason": "observed_inconclusive",
+                "assignments": None,
+                "exceedances": None,
+            },
+            False,
+            id="observed-inconclusive-with-ok-x1",
+        ),
+        pytest.param(
+            {"p": "1", "reason": "small_orbit", "exceedances": None},
+            False,
+            id="small-orbit-at-floor",
+        ),
+        pytest.param(
+            {
+                "p": "1",
+                "reason": "null_invalid",
+                "assignments": 779,
+                "exceedances": None,
+            },
+            False,
+            id="invalid-replay-below-floor",
+        ),
+    ],
+)
+def test_report_rejects_inconsistent_null(
+    tmp_path: Path, changes: dict[str, object], x1_inconclusive: bool
+) -> None:
+    """Reject probabilities, draw counts, and reasons inconsistent with x1."""
+    payload = _conclusive_outcome()
+    cast(dict[str, object], payload["null"]).update(changes)
+    if x1_inconclusive:
+        payload["x1"] = _frozen_outcome()["x1"]
+    _assert_report_rejects(tmp_path, payload)
+
+
+@pytest.mark.parametrize(
+    ("scenario", "changes"),
+    [
+        pytest.param("x1", {}, id="x1-positive-score-with-issue"),
+        pytest.param("x2", {}, id="x2-positive-score-with-issue"),
+        pytest.param(
+            "x2",
+            {
+                "status": "inconclusive",
+                "score": None,
+                "display": None,
+                "reason": "no_mark",
+            },
+            id="issue-with-wrong-reason",
+        ),
+    ],
+)
+def test_report_rejects_score_inconsistent_with_issues(
+    tmp_path: Path, scenario: str, changes: dict[str, object]
+) -> None:
+    """Require an upstream-inconclusive score whenever accounting has issues."""
+    payload = _conclusive_outcome()
+    fields = cast(dict[str, object], payload[scenario])
+    fields.update(changes)
+    fields["issues"] = [
+        {"reason": "missing_terminal_mark", "timestamp_ms": HOLDOUT_START_MS}
+    ]
+    _assert_report_rejects(tmp_path, payload)
+
+
+@pytest.mark.parametrize(
+    ("reason", "assignments", "exceedances", "inconclusive"),
+    [
+        ("observed_inconclusive", None, None, True),
+        ("small_orbit", 779, None, False),
+        ("null_invalid", 780, None, False),
+        (None, 780, 999, False),
+    ],
+)
+def test_report_accepts_valid_null_with_p_one(
+    tmp_path: Path,
+    reason: str | None,
+    assignments: int | None,
+    exceedances: int | None,
+    inconclusive: bool,
+) -> None:
+    """Accept the producer's inconclusive and completed p = 1 cases."""
+    ledger, out = tmp_path / "ledger.jsonl", tmp_path / "report.json"
+    _reserved(ledger)
+    payload = _conclusive_outcome()
+    if inconclusive:
+        payload["x1"] = _frozen_outcome()["x1"]
+    payload["null"] = {
+        "p": "1",
+        "reason": reason,
+        "assignments": assignments,
+        "exceedances": exceedances,
+    }
+    append_event(
+        ledger, LedgerEvent("outcome", payload, _FIRST, _FINGERPRINT), clock=_instant
+    )
+    runner.report(ledger, out)
+    assert json.loads(out.read_bytes())["slots"][0]["p"] == "1"
+
+
+def test_report_opens_output_with_nofollow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Check the flags on the report destination's actual open call."""
+    ledger, out = tmp_path / "ledger.jsonl", tmp_path / "report.json"
+    _reserved(ledger)
+    original_open = os.open
+    output_flags = []
+
+    def spy(path: Path, flags: int, mode: int = 0o777) -> int:
+        if path == out:
+            output_flags.append(flags)
+        return original_open(path, flags, mode)
+
+    monkeypatch.setattr(os, "open", spy)
+    runner.report(ledger, out)
+    assert len(output_flags) == 1
+    assert output_flags[0] & os.O_NOFOLLOW
+
+
+def test_report_ends_in_exactly_one_lf(tmp_path: Path) -> None:
+    """Require a single LF after the closing JSON brace."""
+    ledger, out = tmp_path / "ledger.jsonl", tmp_path / "report.json"
+    _reserved(ledger)
+    runner.report(ledger, out)
+    assert out.read_bytes().endswith(b"}\n")
+
+
+def test_execution_payload_records_longest_fill_wait() -> None:
+    """Store the longest wait when fills have different waits in milliseconds."""
+    price = Fraction(1)
+    first = Fill(0, 60_000, "buy", 1, price, price, price, True, 60_000)
+    second = replace(first, timestamp_ms=120_000, wait_ms=120_000)
+    scenario = ScenarioResult(Fraction(0), ())
+    result = ScreeningResult("USD", 2, (first, second), (), (), (), scenario, scenario)
+    assert runner._execution_payload(result)["wait_ms_max"] == 120_000
 
 
 def test_report_requires_reservation(tmp_path: Path) -> None:

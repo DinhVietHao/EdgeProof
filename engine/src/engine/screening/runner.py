@@ -579,6 +579,8 @@ def _parse_score(value: object) -> ScenarioScore:
     issues = fields["issues"]
     if type(issues) is not list:
         raise ValueError("score issues must be an array")
+    if issues and scenario.reason != "upstream_inconclusive":
+        raise ValueError("score issues require an upstream_inconclusive score")
     for value in issues:
         issue = _object(value, ("reason", "timestamp_ms"))
         if issue["reason"] not in (
@@ -591,28 +593,39 @@ def _parse_score(value: object) -> ScenarioScore:
     return scenario
 
 
-def _parse_null(value: object) -> Fraction:
+def _parse_null(value: object, x1: ScenarioScore) -> Fraction:
     fields = _object(value, ("p", "reason", "assignments", "exceedances"))
     p = _fraction(fields["p"])
     reason = fields["reason"]
-    if not 0 <= p <= 1 or reason not in (
+    if reason not in (
         None,
         "observed_inconclusive",
         "small_orbit",
         "null_invalid",
     ):
-        raise ValueError(f"invalid null probability or reason {p!r}, {reason!r}")
-    assignments = fields["assignments"]
-    if reason == "observed_inconclusive":
-        if assignments is not None:
-            raise ValueError("inconclusive observed score must have null assignments")
-    else:
-        _nonnegative(assignments, "null assignments")
-    exceedances = fields["exceedances"]
-    if reason is None:
-        _nonnegative(exceedances, "null exceedances")
-    elif p != 1 or exceedances is not None:
+        raise ValueError(f"invalid null reason {reason!r}")
+    if (x1.score is None) != (reason == "observed_inconclusive"):
+        raise ValueError("null reason does not match x1 score status")
+    exceedances_value = fields["exceedances"]
+    if reason is not None and (p != 1 or exceedances_value is not None):
         raise ValueError("null reason requires p = 1 and null exceedances")
+    assignments_value = fields["assignments"]
+    if reason == "observed_inconclusive":
+        if assignments_value is not None:
+            raise ValueError("inconclusive observed score must have null assignments")
+        return p
+
+    assignments = _nonnegative(assignments_value, "null assignments")
+    if (assignments < _MIN_ORBIT) != (reason == "small_orbit"):
+        raise ValueError(
+            f"null assignments {assignments} do not match reason {reason!r}"
+        )
+    if reason is None:
+        exceedances = _nonnegative(exceedances_value, "null exceedances")
+        if exceedances > _DRAWS or p != Fraction(1 + exceedances, 1 + _DRAWS):
+            raise ValueError(
+                f"invalid completed null p {p} with {exceedances} exceedances"
+            )
     return p
 
 
@@ -683,7 +696,7 @@ def _parse_outcome(
     _check_counts(fields["rule_records"], _RULE_COUNTS)
     _check_execution(fields["execution"])
     scores = ObservedScores(_parse_score(fields["x1"]), _parse_score(fields["x2"]))
-    return scores, _parse_null(fields["null"])
+    return scores, _parse_null(fields["null"], scores.x1)
 
 
 def _score_summary(score: ScenarioScore | None) -> dict[str, str | None]:
