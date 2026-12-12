@@ -2478,6 +2478,54 @@ and hashes. An invalid or torn line raises `ValueError` naming its
 1-based line number. Verification leaves the file as found. OS errors
 propagate.
 
+#### Family v2 ledger (D-194, D-187)
+
+Family `edgeproof-screen-family-v2` has a separate manifest with exactly one
+defined slot. The slot grammar is `<rule>.<portfolio id>`. The manifest
+accepts only `R2.fx7xau`. The portfolio ID must differ from every registered
+feed ID. The ordered portfolio members are audusd, eurusd, gbpusd, nzdusd,
+usdcad, usdchf, usdjpy and xauusd.
+
+The `family_reserved` payload has `slots` and exactly four version pins.
+`rule_def_version` is `edgeproof-rule-def-v2`, `null_version` is
+`edgeproof-screen-null-v2`, `cost_version` is `edgeproof-screen-cost-v1`
+and `schedule_version` is `et17-sched-v1`. The slot carries `slot_id`,
+`status`, `definition` and its canonical `sha256`. There is no separate
+`slot_defined` event for this initially defined slot.
+
+The definition has exactly the following fields.
+
+| Field | Value |
+| --- | --- |
+| `schema` | `edgeproof-rule-def-v2` |
+| `slot`, `rule` | `R2.fx7xau` and `R2` |
+| `lookbacks` | Session lags `[21,63,252]` |
+| `target` | `sum(signs)/3`, the exact R2 target from §17.9 |
+| `members` | Distinct registered feed IDs in the fixed portfolio order |
+| `weighting` | `equal`, with weights implied by the member count |
+| `schedule_version` | `et17-sched-v1` |
+| `first_key` | The first common lookback-ready month-end, as `YYYY-MM-DD` |
+| `null` | Reference `edgeproof-screen-null-v2` |
+
+Check field types exactly both when building the definition and when
+accepting a reservation. Booleans are invalid as integers.
+
+The caller injects the v2 ledger path. Use a separate file for each family.
+The v2 file uses the same `edgeproof-ledger-v1` envelope, canonical JSON,
+hash chain, locks and sync protocol. Record 0 must reserve the expected
+family, and every record must carry record 0's family ID. Both families
+reject foreign-family records with an error naming the sequence and family.
+Record 0 selects the definition schema and null contract for the file.
+
+The v2 entry point validates the proposed event and clock before opening or
+creating the file. A slot event requires an existing ledger. Validate the
+stored chain and any conflicting retry under the lock before writing. A
+content error raises `ValueError` naming the relevant slot or field and
+creates no file. An I/O error propagates as `OSError`, including the shared
+sync-failure behavior above. The checks detect corruption, family mixing,
+schema confusion, and hash-valid records with invalid definitions or null
+values. A consistent full-chain rewrite requires external anchoring to detect.
+
 ### 17.11 Score
 
 Let S be the ET17 close of the first scheduled month-end for which all
@@ -2501,6 +2549,16 @@ unavailable. Otherwise use `no_mark` if any predecessor has no mark,
 `short_sample` if there are fewer than 252 intervals, or `no_fill` if
 the observed split has no fills, in that order. Keep the score as a
 `Fraction`. Display it to six decimal places with one half-even rounding.
+
+#### Family v2 calendar (D-194)
+
+Build each member's ET17 schedule through the last IS key, starting all
+calendars on January 1 of the latest permitted member start year. The shared
+start must be in 2006 or later. M1 requires identical ordered scheduled
+month-end keys across the eight calendars. M2 selects the first of those
+keys whose zero-based session ordinal is at least 252 on every calendar.
+The definition's `first_key` must equal that key. Both checks use scheduled
+sessions and require no prices.
 
 ### 17.12 Null
 
@@ -2575,6 +2633,15 @@ draws with replacement, including possible identities. Use p = 1 and
 scores greater than or equal to the observed x1 score, including ties,
 and set p to the exact fraction `(1 + b) / 1000`.
 
+#### Family v2 null contract (D-194)
+
+The v2 fingerprint uses a `null` object with `version` equal to
+`edgeproof-screen-null-v2`, `domain` equal to
+`EdgeProof/screen-family-v2/null`, integer `draws` equal to 9999 and
+integer `min_orbit` equal to 780. Draw indices range from 0 through 9998.
+On completion the exact p is `(1 + b) / 10000` for an integer b from 0
+through 9999 inclusive. The stored p for b = 9999 is `"1"`.
+
 ### 17.13 Multiple testing and promotion
 
 Use the neutral exact Holm adjustment shared with card verdicts (§14).
@@ -2591,6 +2658,13 @@ raises `ValueError`. Promote a slot exactly when its x1 score is
 conclusive, family Holm rejects for that slot, and its x2 score is
 conclusive and strictly positive. These computations are pure and create
 no ledger events.
+
+#### Family v2 disclosure (D-194, D-187)
+
+Derive the cumulative slot count from both manifests and assert that the
+frozen family v1 manifest still has 39 slots. The cumulative count is 40,
+the v2 Holm family size is 1 and alpha is exactly 1/20. Use only the v2
+slots for the v2 adjustment.
 
 ### 17.14 Runner
 
@@ -2756,3 +2830,22 @@ including `KeyboardInterrupt`, propagate without replacement or retry.
 For a per-slot evaluation error, attach the note `slot <id>`. A failed slot
 does not append a partial outcome. Earlier outcomes remain in the ledger
 and a rerun checks their fingerprints before resuming the unrecorded slots.
+
+#### Family v2 stored null values (D-194)
+
+Validate v2 outcomes by the reserved family. The null portion has exactly
+`config`, `p`, `reason`, `assignments` and `exceedances`. The
+`config` object must equal the v2 fingerprint null configuration with
+exact field types. Outcome schema pinning, portfolio evaluation and report
+rendering are separate from this contract.
+
+The v2 p parser rejects strings longer than ten characters before conversion.
+It accepts ASCII decimal probabilities in `[0, 1]` in canonical
+`str(Fraction)` form using the decimal grammar above. It rejects floating
+point p, assignment counts and exceedance counts. For x1 `ok`, a completed
+null has a null reason, integer assignments of at least 780 and the exact
+p and integer b from §17.12. The branches `small_orbit` and `null_invalid`
+require p = 1 and null exceedances. `small_orbit` has a nonnegative integer
+assignment count below 780 and `null_invalid` has an integer count of at
+least 780. An inconclusive x1 requires `observed_inconclusive`, p = 1 and
+null assignments and exceedances.

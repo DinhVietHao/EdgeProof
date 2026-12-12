@@ -52,6 +52,7 @@ from engine.screening.inference import (
     score_window,
 )
 from engine.screening.ledger import (
+    FAMILY_V1_OUTCOME_SCHEMA,
     LedgerEvent,
     LedgerRecord,
     VerifiedLedger,
@@ -80,7 +81,7 @@ _SCORE_ABS_LIMIT = 10**6
 _DECIMAL_PROBABILITY = re.compile(r"-?[0-9]+(/[1-9][0-9]*)?")
 _MAX_PROBABILITY_LENGTH = 9
 _IS_LINE = re.compile(rb"([0-9a-f]{64})  ([^\r\n]+)\n")
-_OUTCOME_SCHEMA = "edgeproof-screen-outcome-v2"
+_OUTCOME_SCHEMA = FAMILY_V1_OUTCOME_SCHEMA
 _DRAWS = 999
 _MIN_ORBIT = 780
 _CAVEATS = (
