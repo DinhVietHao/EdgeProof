@@ -75,9 +75,12 @@ _SOURCE_MANIFEST = Path("dukascopy", "MANIFEST.sha256")
 _SWAP_PATH = Path("swaps", "edgeproof-swaps-20261210-1003-v2.tsv")
 _LAST_KEY = session_key(HOLDOUT_START_MS - 1)
 _COMMIT = re.compile(r"[0-9a-f]{40}")
-_FRAC = re.compile(r"-?[0-9]+(/[1-9][0-9]*)?")
+_HEX_SCORE = re.compile(r"(?:0x0/0x1|-?0x[1-9a-f][0-9a-f]*/0x[1-9a-f][0-9a-f]*)")
+_SCORE_ABS_LIMIT = 10**6
+_DECIMAL_PROBABILITY = re.compile(r"-?[0-9]+(/[1-9][0-9]*)?")
+_MAX_PROBABILITY_LENGTH = 9
 _IS_LINE = re.compile(rb"([0-9a-f]{64})  ([^\r\n]+)\n")
-_OUTCOME_SCHEMA = "edgeproof-screen-outcome-v1"
+_OUTCOME_SCHEMA = "edgeproof-screen-outcome-v2"
 _DRAWS = 999
 _MIN_ORBIT = 780
 _CAVEATS = (
@@ -384,12 +387,22 @@ def _paired(root: Path, instrument: Instrument) -> Iterator[M1Pair]:
     )
 
 
+def _check_score_domain(score: Fraction | None) -> None:
+    if score is not None and not abs(score) < _SCORE_ABS_LIMIT:
+        raise ValueError(f"exact score must satisfy abs(score) < {_SCORE_ABS_LIMIT}")
+
+
+def _encode_exact_score(score: Fraction) -> str:
+    return f"{score.numerator:#x}/{score.denominator:#x}"
+
+
 def _score_payload(
     score: ScenarioScore, issues: tuple[Inconclusive, ...]
 ) -> dict[str, object]:
+    _check_score_domain(score.score)
     return {
         "status": score.status,
-        "score": str(score.score) if score.score is not None else None,
+        "score": _encode_exact_score(score.score) if score.score is not None else None,
         "display": score.display,
         "reason": score.reason,
         "issues": [asdict(issue) for issue in issues],
@@ -560,18 +573,35 @@ def _nonnegative(value: object, field: str) -> int:
     return value
 
 
-def _fraction(value: object) -> Fraction:
-    if type(value) is not str or _FRAC.fullmatch(value) is None:
-        raise ValueError(f"invalid exact fraction {value!r}")
+def _decode_exact_score(value: object) -> Fraction:
+    if type(value) is not str or _HEX_SCORE.fullmatch(value) is None:
+        raise ValueError("invalid hexadecimal score")
+    numerator, denominator = value.split("/")
+    denominator_int = int(denominator, 16)
+    exact = Fraction(int(numerator, 16), denominator_int)
+    if exact.denominator != denominator_int:
+        raise ValueError("hexadecimal score must be in lowest terms")
+    return exact
+
+
+def _parse_probability(value: object) -> Fraction:
+    if type(value) is not str:
+        raise ValueError("probability must be a decimal fraction string")
+    if len(value) > _MAX_PROBABILITY_LENGTH:
+        raise ValueError("probability string is too long")
+    if _DECIMAL_PROBABILITY.fullmatch(value) is None:
+        raise ValueError(f"invalid decimal probability {value!r}")
     exact = Fraction(value)
     if str(exact) != value:
-        raise ValueError(f"noncanonical exact fraction {value!r}")
+        raise ValueError(f"noncanonical decimal probability {value!r}")
     return exact
 
 
 def _parse_score(value: object) -> ScenarioScore:
     fields = _object(value, ("status", "score", "display", "reason", "issues"))
-    score = _fraction(fields["score"]) if fields["score"] is not None else None
+    stored_score = fields["score"]
+    score = _decode_exact_score(stored_score) if stored_score is not None else None
+    _check_score_domain(score)
     # ScenarioScore validates the reason and its consistency with the score.
     scenario = ScenarioScore(score, cast(ScoreReason | None, fields["reason"]))
     if fields["status"] != scenario.status or fields["display"] != scenario.display:
@@ -595,7 +625,7 @@ def _parse_score(value: object) -> ScenarioScore:
 
 def _parse_null(value: object, x1: ScenarioScore) -> Fraction:
     fields = _object(value, ("p", "reason", "assignments", "exceedances"))
-    p = _fraction(fields["p"])
+    p = _parse_probability(fields["p"])
     reason = fields["reason"]
     if reason not in (
         None,
