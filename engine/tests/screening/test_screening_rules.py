@@ -18,7 +18,15 @@ from engine.screening.clock import (
 )
 from engine.screening.data import OHLC, Instrument, M1Row
 from engine.screening.execution import Decision, Split
-from engine.screening.rules import Rule, RuleCalendar, evaluate_rule
+from engine.screening.rules import (
+    Rule,
+    RuleCalendar,
+    _candidate,
+    _eligible_closes,
+    _endpoint_keys,
+    evaluate_rule,
+    permitted_first_key,
+)
 
 _INSTRUMENT = Instrument.XAUUSD
 _FIRST_KEY = date(2006, 1, 1)
@@ -49,6 +57,27 @@ def _bar(session: ScheduledSession, close: int = _LARGE_CLOSE) -> D1Bar:
 
 def _only(session: ScheduledSession) -> Split:
     return Split(session.interval.open_ms, session.interval.close_ms)
+
+
+@pytest.mark.parametrize(
+    "instrument", (Instrument.NZDUSD, Instrument.USDCAD, Instrument.USDCHF)
+)
+def test_fx3_calendar_anchors_lookback_at_2005(instrument: Instrument) -> None:
+    first_key, month_end_key = date(2005, 1, 1), date(2005, 1, 31)
+    assert permitted_first_key(instrument) == first_key
+    sessions = session_calendar(instrument, first_key, month_end_key)
+    calendar = RuleCalendar(instrument, month_end_key, sessions)
+    assert calendar.sessions[0].interval.key == date(2005, 1, 3)
+    month_end = calendar.sessions[-1]
+    assert month_end.is_month_end
+    bar = _bar(month_end)
+    # Exercise the lookback without activating a family v1 slot for this feed.
+    endpoints = _endpoint_keys(Rule.R1, calendar.sessions, (month_end,), 0)
+    assert endpoints == (None,)
+    closes = _eligible_closes(calendar, (bar,))
+    candidate = _candidate(f"R1.{instrument}", Rule.R1, month_end, endpoints, closes)
+    assert candidate.status == "undefined_lookback"
+    assert candidate.target_thirds is None
 
 
 def _nearby_bars(

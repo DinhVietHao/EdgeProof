@@ -40,6 +40,25 @@ def _rows(start_ms: int, count: int) -> Iterator[M1Row]:
         yield M1Row(start_ms + index * MINUTE_MS, ohlc, Fraction(1, 7))
 
 
+@pytest.mark.parametrize(
+    "instrument", (Instrument.NZDUSD, Instrument.USDCAD, Instrument.USDCHF)
+)
+def test_fx3_d1_calendar_has_continuous_et17_fx_week(instrument: Instrument) -> None:
+    # January in New York is UTC−05:00.
+    sunday_open = _ms("2005-01-02T22:00:00")
+    friday_close = _ms("2005-01-07T22:00:00")
+    sessions = session_calendar(instrument, date(2005, 1, 2), date(2005, 1, 8))
+    assert SCHEDULE_VERSION == "et17-sched-v1"
+    assert len(sessions) == 5
+    assert sessions[0].interval.open_ms == sunday_open
+    assert sessions[-1].interval.close_ms == friday_close
+    assert [session.scheduled_minutes for session in sessions] == [_FX_MINUTES] * 5
+    assert not clock.is_scheduled(instrument, sunday_open - MINUTE_MS)
+    assert clock.is_scheduled(instrument, sunday_open)
+    assert clock.is_scheduled(instrument, friday_close - MINUTE_MS)
+    assert not clock.is_scheduled(instrument, friday_close)
+
+
 @pytest.mark.parametrize(("count", "eligible"), [(_FLOOR_MINUTES, True), (1295, False)])
 def test_exact_eligibility_floor(count: int, eligible: bool) -> None:
     interval = session_bin(_TUESDAY)

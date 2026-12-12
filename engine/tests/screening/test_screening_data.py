@@ -4,10 +4,13 @@ from fractions import Fraction
 from hashlib import sha256
 from os import environ
 from pathlib import Path
+from re import escape
+from typing import cast
 
 import pytest
-from engine.screening import HOLDOUT_START_MS, MINUTE_MS, data
+from engine.screening import HOLDOUT_START_MS, MINUTE_MS, data, ledger, runner
 from engine.screening.data import (
+    FX3_SOURCE_MANIFESTS,
     OHLC,
     Instrument,
     M1Row,
@@ -24,6 +27,7 @@ from engine.screening.data import (
 _HEADER = b"timestamp,open,high,low,close,volume\n"
 _FIRST_FEED_MS = 946_684_800_000
 _VALUES = b"1.001,1.002,1,1.001,0.000000001"
+_FX3 = (Instrument.NZDUSD, Instrument.USDCAD, Instrument.USDCHF)
 
 _SWAP_TEST_HEADER = (
     "name path description currency_base currency_profit currency_margin digits "
@@ -32,6 +36,27 @@ _SWAP_TEST_HEADER = (
     "swap_wed swap_thu swap_fri swap_sat bid ask trade_calc_mode_name swap_mode_name "
     "swap_rollover3days_name"
 ).split()
+
+
+_PINNED_SWAP_FIELDS = (
+    "name currency_base currency_profit swap_long swap_short "
+    "trade_contract_size point swap_rollover3days swap_rollover3days_name "
+    "swap_mode swap_mode_name swap_sun swap_mon swap_tue swap_wed swap_thu "
+    "swap_fri swap_sat"
+).split()
+_PINNED_SWAP_ROWS = """\
+XAUUSD.s XAU USD -66.91 29.44 100 0.01 3 WEDNESDAY 1 POINTS 0 1 1 3 1 1 0
+XAGUSD.s XAG USD -5.40 3.38 5000 0.001 3 WEDNESDAY 1 POINTS 0 1 1 3 1 1 0
+EURUSD.s EUR USD -5.91 1.59 100000 0.00001 3 WEDNESDAY 1 POINTS 0 1 1 3 1 1 0
+GBPUSD.s GBP USD -3.65 -3.64 100000 0.00001 3 WEDNESDAY 1 POINTS 0 1 1 3 1 1 0
+USDJPY.s USD JPY 6.73 -21.38 100000 0.001 3 WEDNESDAY 1 POINTS 0 1 1 3 1 1 0
+AUDUSD.s AUD USD 0.49 -1.94 100000 0.00001 3 WEDNESDAY 1 POINTS 0 1 1 3 1 1 0
+GER40.s EUR EUR -4.0107 0.4266 1 0.01 5 FRIDAY 2 CURRENCY_SYMBOL 0 1 1 1 1 3 0
+UKOUSD.s USD USD 55.8963 -112.6407 1000 0.001 5 FRIDAY 1 POINTS 0 1 1 1 1 3 0
+NZDUSD.s NZD USD -3.40 1.27 100000 0.00001 3 WEDNESDAY 1 POINTS 0 1 1 3 1 1 0
+USDCAD.s USD CAD 2.38 -8.02 100000 0.00001 3 WEDNESDAY 1 POINTS 0 1 1 3 1 1 0
+USDCHF.s USD CHF 6.17 -13.86 100000 0.00001 3 WEDNESDAY 1 POINTS 0 1 1 3 1 1 0
+"""
 
 
 def _snapshot_lines() -> list[str]:
@@ -52,7 +77,10 @@ def _snapshot_lines() -> list[str]:
         "AUDUSD.s",
         "GER40.s",
         "UKOUSD.s",
-        *(f"unused-{n}" for n in range(1476)),
+        "NZDUSD.s",
+        "USDCAD.s",
+        "USDCHF.s",
+        *(f"unused-{n}" for n in range(1473)),
     ]
     rows = [
         "\t".join(
@@ -92,6 +120,16 @@ def _snapshot_lines() -> list[str]:
     return [*metadata, "\t".join(_SWAP_TEST_HEADER), *rows]
 
 
+def _pinned_swap_lines() -> list[str]:
+    lines = _snapshot_lines()
+    for index, pinned in enumerate(_PINNED_SWAP_ROWS.splitlines(), 7):
+        fields = dict(zip(_SWAP_TEST_HEADER, lines[index].split("\t"), strict=True))
+        fields.update(zip(_PINNED_SWAP_FIELDS, pinned.split(), strict=True))
+        fields["swap_mode_name"] = f"SYMBOL_SWAP_MODE_{fields['swap_mode_name']}"
+        lines[index] = "\t".join(fields.values())
+    return lines
+
+
 def _write_swap_fixture(
     path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -121,6 +159,89 @@ def test_swap_snapshot_selects_mapped_symbols_and_parses_exact_decimals(
         Fraction(1, 100),
         Fraction(100),
         (1, 1, 3, 1, 1),
+    )
+
+
+@pytest.mark.parametrize(
+    ("instrument", "profit", "rates"),
+    [
+        (Instrument.NZDUSD, "USD", (Fraction(-17, 5), Fraction(127, 100))),
+        (Instrument.USDCAD, "CAD", (Fraction(119, 50), Fraction(-401, 50))),
+        (Instrument.USDCHF, "CHF", (Fraction(617, 100), Fraction(-693, 50))),
+    ],
+)
+def test_fx3_swap_loader_returns_pinned_specs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    instrument: Instrument,
+    profit: str,
+    rates: tuple[Fraction, Fraction],
+) -> None:
+    path = tmp_path / "fx3-swaps.tsv"
+    _write_swap_fixture(path, monkeypatch, _pinned_swap_lines())
+    assert load_swap_snapshot(path)[instrument] == SwapSpec(
+        instrument,
+        profit,
+        SwapMode.POINTS,
+        *rates,
+        Fraction(1, 100_000),
+        Fraction(100_000),
+        (1, 1, 3, 1, 1),
+    )
+
+
+def test_family_v1_matches_develop_baseline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manifest = ledger.family_manifest()
+    assert ledger.FAMILY_ID == "edgeproof-screen-family-v1"
+    assert ledger._digest(manifest) == (
+        "72be026bfd22d5b30bb9123383ead7a6e5e8a15241f71810ea1d0393d3b13d61"
+    )
+    slots = cast(list[dict[str, object]], manifest["slots"])
+    assert [slot["sha256"] for slot in slots if slot["status"] == "defined"] == [
+        "04ccee471756772283b7ee1c6c5f8e2dbba2b5df2d13e9ff9164f2226fade41f",
+        "020bed484635f475d810963ee8f4121cc329bb6c89713b6c82408d9a3f01244b",
+        "8e224530a3a3897bcbc469e20a54913b906fdcf1f4d11926eecb54494fc39256",
+        "9003e3a42b710557033dae22728cf3e16b60a6bf308d304ba9cfb4c35329aac9",
+        "653a21668e88cc0f0342bfe048ef84817e0a79ba217ed276000d5b24143e7e6f",
+        "79a4ed0c794fcb571a25490fb031ebc09fed71571541a4ae2c8a0404e57a68af",
+        "02a4881ef2685eff2c34f63db175898d021158eb0d0caccec866c5d5edcd304d",
+        "3c71ae8aa06bf7caf71ab18cb0726335011b1e1f6e7fb390487752143454a8af",
+        "9e808eaf89d43a3a8cd6abf13e0cc225c599064ac22e699e704790df525f44dd",
+        "68143cb42c9ccbf645f8040814e2194b2d967386486132b4cc593683ecd90c81",
+        "fb664fed27a23af855619b136d10bbb67a2168b42d062e5e26171727ed2274ae",
+        "7b0dd65827c1ad7567e7f3ea07ce45478d3e2f3121144db85e5723e1e9575b86",
+        "d2719dd4797a013c21af99db00bc19ccf7517f78dcd60589107295ba8977d9ca",
+        "f01e38c9e496ff87f3fad2bcca362546e7f342d3abece708ef3610b03d78715f",
+        "7d2de883bf46f3d5ca5045a19be45c8c934c545ce7bc01305c1ea7dd9b1e6b1d",
+        "8785e363ef00470dd0cb119783d26f4a838d97c34ff5ae53738bab08be158aea",
+        "7bc67e03e6961ed30701883024cecf7a862bea5c248b628f08bc1b4bded71663",
+        "d53396445f1fe95e7eca78d5028dcf2a93c37900d989b46f9e69589df48bbdaa",
+        "0f9d16d50acc3b3ec6cbe994311bc8a19a51c9d01f7a9259225976e47e4e3cdf",
+        "c46e06e7de67041694458dc1972a3bd8887abd674dac3d7a9d9db17078b44ff4",
+    ]
+    original_feeds = (
+        Instrument.AUDUSD,
+        Instrument.BRENTCMDUSD,
+        Instrument.DEUIDXEUR,
+        Instrument.EURUSD,
+        Instrument.GBPUSD,
+        Instrument.USDJPY,
+        Instrument.XAGUSD,
+        Instrument.XAUUSD,
+    )
+    assert [relative.as_posix() for relative, _, _ in runner._feeds()] == [
+        f"{feed}/{feed}-m1-{side}-is-v1.csv"
+        for feed in original_feeds
+        for side in ("ask", "bid")
+    ]
+    path = tmp_path / "v1-swaps.tsv"
+    _write_swap_fixture(path, monkeypatch, _pinned_swap_lines())
+    specs = load_swap_snapshot(path)
+    spec_bytes = "".join(f"{specs[feed]!r}\n" for feed in original_feeds).encode()
+    assert sha256(spec_bytes).hexdigest() == (
+        "55b69bd40b2f9954b082c510219bad91d6a569102136d80bf8a546f538a4d4d8"
     )
 
 
@@ -258,6 +379,69 @@ def test_pinned_owner_swap_snapshot_metadata() -> None:
 
 def _line(timestamp_ms: int, values: bytes = _VALUES, end: bytes = b"\n") -> bytes:
     return str(timestamp_ms).encode() + b"," + values + end
+
+
+@pytest.mark.parametrize("instrument", _FX3)
+def test_fx3_csv_accepts_normalized_five_digit_prices(
+    tmp_path: Path, instrument: Instrument
+) -> None:
+    source = source_path(tmp_path, instrument, "bid")
+    assert source == (
+        tmp_path / "dukascopy" / instrument / f"{instrument}-m1-bid-2005-2025.csv"
+    )
+    source.parent.mkdir(parents=True)
+    source.write_bytes(
+        _HEADER + _line(_FIRST_FEED_MS, b"1.234500,1.23451,0.70000,01.23450,1")
+    )
+    (row,) = read_is(source, instrument)
+    assert row.ohlc == OHLC(123450, 123451, 70000, 123450)
+    assert Fraction(row.ohlc.close_ticks, 10**instrument.digits) == Fraction("1.23450")
+
+
+@pytest.mark.parametrize("instrument", _FX3)
+def test_fx3_csv_rejects_six_digit_price_with_file_and_row(
+    tmp_path: Path, instrument: Instrument
+) -> None:
+    source = source_path(tmp_path, instrument, "ask")
+    source.parent.mkdir(parents=True)
+    source.write_bytes(_HEADER + _line(_FIRST_FEED_MS, b"1.234501,1.3,0.7,1.2,1"))
+    with pytest.raises(
+        ValueError,
+        match=rf"{escape(str(source))}: data row 1:.*1\.234501.*on the feed grid",
+    ):
+        tuple(read_is(source, instrument))
+
+
+@pytest.mark.parametrize("instrument", _FX3)
+def test_fx3_extract_checks_separate_pin_before_parsing(
+    tmp_path: Path, instrument: Instrument
+) -> None:
+    source = source_path(tmp_path, instrument, "bid")
+    source.parent.mkdir(parents=True)
+    prefix = _HEADER + _line(_FIRST_FEED_MS)
+    body = prefix + _line(HOLDOUT_START_MS, b"unparsed")
+    source.write_bytes(body)
+    manifest = tmp_path / "dukascopy/MANIFEST-fx3.sha256"
+    relative = source.relative_to(manifest.parent).as_posix()
+    manifest.write_text(f"{sha256(body).hexdigest()}  {relative}\n", encoding="ascii")
+    registered_manifest = tmp_path / FX3_SOURCE_MANIFESTS[instrument]
+    destination = tmp_path / "extract.csv"
+    assert extract_is(source, instrument, registered_manifest, destination) == (
+        sha256(prefix).hexdigest()
+    )
+    assert destination.read_bytes() == prefix
+
+    invalid_body = b"invalid header\nnot-an-M1-row\n"
+    source.write_bytes(invalid_body)
+    mismatch = tmp_path / "mismatch.csv"
+    actual_digest, pinned_digest = (
+        sha256(invalid_body).hexdigest(),
+        sha256(body).hexdigest(),
+    )
+    expected = f"{source}: sha256 {actual_digest} != {pinned_digest}"
+    with pytest.raises(ValueError, match=escape(expected)):
+        extract_is(source, instrument, registered_manifest, mismatch)
+    assert not mismatch.exists()
 
 
 def _manifest(directory: Path, source: Path, content: bytes) -> Path:
