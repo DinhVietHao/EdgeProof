@@ -91,14 +91,13 @@ def _write_swaps(path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 def fixture_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """Write synthetic sources and matching source manifest and swap data."""
     lines = []
-    for instrument in Instrument:
-        directory = tmp_path / "dukascopy" / instrument
-        directory.mkdir(parents=True)
-        for side in ("bid", "ask"):
-            name = f"{instrument}-m1-{side}-2005-2025.csv"
-            body = _prefix(side) + _CUT_TAIL
-            (directory / name).write_bytes(body)
-            lines.append(f"{sha256(body).hexdigest()}  {instrument}/{name}\n")
+    for _, instrument, side in runner._feeds():
+        source = data.source_path(tmp_path, instrument, side)
+        source.parent.mkdir(parents=True, exist_ok=True)
+        body = _prefix(side) + _CUT_TAIL
+        source.write_bytes(body)
+        relative = source.relative_to(tmp_path / "dukascopy").as_posix()
+        lines.append(f"{sha256(body).hexdigest()}  {relative}\n")
     (tmp_path / "dukascopy/MANIFEST.sha256").write_text(
         "".join(lines), encoding="ascii"
     )
@@ -610,7 +609,10 @@ def test_extract_uses_explicit_modes_and_syncs_manifest_then_directory(
         os.umask(old_umask)
     root = fixture_dir / "is-extracts"
     assert S_IMODE(root.stat().st_mode) == 0o755
-    assert all(S_IMODE((root / ins).stat().st_mode) == 0o755 for ins in Instrument)
+    assert all(
+        S_IMODE((root / relative.parent).stat().st_mode) == 0o755
+        for relative, _, _ in runner._feeds()
+    )
     assert S_IMODE((root / "IS-MANIFEST.sha256").stat().st_mode) == 0o644
     assert calls == ["write", "file", "directory"]
 

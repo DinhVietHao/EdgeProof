@@ -7,6 +7,7 @@ from enum import StrEnum
 from fractions import Fraction
 from hashlib import sha256
 from pathlib import Path
+from types import MappingProxyType
 from typing import BinaryIO, Final, Literal
 
 from engine.screening import FEED_MINUTE_OPENS_MS, HOLDOUT_START_MS, MINUTE_MS
@@ -52,11 +53,31 @@ class Instrument(StrEnum):
     AUDUSD = "audusd"
     DEUIDXEUR = "deuidxeur"
     BRENTCMDUSD = "brentcmdusd"
+    NZDUSD = "nzdusd"
+    USDCAD = "usdcad"
+    USDCHF = "usdchf"
 
     @property
     def digits(self) -> int:
         """Return the feed's number of decimal price digits."""
-        return 5 if self in (self.EURUSD, self.GBPUSD, self.AUDUSD) else 3
+        five_digit_feeds = (
+            self.EURUSD,
+            self.GBPUSD,
+            self.AUDUSD,
+            self.NZDUSD,
+            self.USDCAD,
+            self.USDCHF,
+        )
+        return 5 if self in five_digit_feeds else 3
+
+
+# Paths relative to the injected data directory for callers of extract_is.
+FX3_SOURCE_MANIFESTS: Final = MappingProxyType(
+    dict.fromkeys(
+        (Instrument.NZDUSD, Instrument.USDCAD, Instrument.USDCHF),
+        Path("dukascopy", "MANIFEST-fx3.sha256"),
+    )
+)
 
 
 _SWAP_SYMBOLS = {
@@ -68,6 +89,9 @@ _SWAP_SYMBOLS = {
     "AUDUSD.s": Instrument.AUDUSD,
     "GER40.s": Instrument.DEUIDXEUR,
     "UKOUSD.s": Instrument.BRENTCMDUSD,
+    "NZDUSD.s": Instrument.NZDUSD,
+    "USDCAD.s": Instrument.USDCAD,
+    "USDCHF.s": Instrument.USDCHF,
 }
 
 
