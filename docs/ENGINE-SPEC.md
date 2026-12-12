@@ -2060,12 +2060,12 @@ subclasses, `bool`, `float` and timestamps outside the feed domain. It filters
 the requested range in integer milliseconds before converting row timestamps
 to ET session keys.
 
-Prices are positive integer ticks on the feed's exact grid. EURUSD, GBPUSD
-and AUDUSD have five price digits. XAUUSD, XAGUSD, USDJPY, DEUIDXEUR and
-BRENTCMDUSD have three. Volume is an exact nonnegative fraction. Numeric
-fields use plain decimal notation. Empty fields, booleans, nonfinite
-values, exponents, off-grid prices and duplicate or decreasing timestamps
-are errors. Before exact conversion, strip leading integer zeros except
+Prices are positive integer ticks on the feed's exact grid. EURUSD, GBPUSD,
+AUDUSD, NZDUSD, USDCAD and USDCHF have five price digits. XAUUSD, XAGUSD,
+USDJPY, DEUIDXEUR and BRENTCMDUSD have three. Volume is an exact nonnegative
+fraction. Numeric fields use plain decimal notation. Empty fields, booleans,
+nonfinite values, exponents, off-grid prices and duplicate or decreasing
+timestamps are errors. Before exact conversion, strip leading integer zeros except
 one, trailing fractional zeros and a decimal point with no remaining
 fractional digits. The normalized field may contain at most 64 characters.
 A zero inserted for computation in a fraction-only field does not count
@@ -2096,7 +2096,7 @@ when its open lands in the applicable half-open local window.
 
 | Instruments | Zone | Schedule |
 | --- | --- | --- |
-| EURUSD, GBPUSD, USDJPY, AUDUSD | `America/New_York` | Sunday 17:00 to Friday 17:00 |
+| EURUSD, GBPUSD, USDJPY, AUDUSD, NZDUSD, USDCAD, USDCHF | `America/New_York` | Sunday 17:00 to Friday 17:00 |
 | XAUUSD, XAGUSD | `America/New_York` | Sunday 17:00 to Friday 17:00, excluding 17:00 to 18:00 each day |
 | DEUIDXEUR | `Europe/Berlin` | Monday to Friday, 01:00 to 22:00 each day |
 | BRENTCMDUSD | `Europe/London` | Monday to Friday, 01:00 to 23:00 each day |
@@ -2131,11 +2131,26 @@ mode a bin straddling the cut raises an error.
 
 The IS reader streams the source and stops after checking the timestamp
 of the first row at or after the cut. Its price and volume fields and
-later rows are never parsed. The IS extractor hashes the entire source as
-opaque bytes and checks its SHA256 against `MANIFEST.sha256` before parsing
-any rows. It writes the exact
-source byte prefix (header and rows with opens before the cut) to the
-caller-provided output and returns its SHA256.
+later rows are never parsed. The IS extractor requires the manifest basename
+`MANIFEST.sha256` for each of the original eight instruments and
+`MANIFEST-fx3.sha256` for NZDUSD, USDCAD and USDCHF. Before opening or hashing
+any file, it raises `ValueError` on a mismatch and names the instrument and
+both the supplied and expected basenames.
+
+For `MANIFEST-fx3.sha256`, it checks the entire manifest before hashing the
+source, using the existing source-manifest line format, which accepts uppercase
+hexadecimal digests and CRLF. The manifest must contain exactly one entry for
+each of the six relative paths `<ins>/<ins>-m1-<bid|ask>-2005-2025.csv` for
+`nzdusd`, `usdcad` and `usdchf`. Missing, duplicate (regardless of digest) and
+extra entries, including other-directory, `../`, absolute and v1 paths, raise
+`ValueError` naming the manifest and the offending path. `MANIFEST.sha256`
+continues to use the existing reader.
+
+The extractor hashes the entire source as opaque bytes and checks its SHA256
+against the selected digest before parsing the header or rows. It writes the
+exact source byte prefix (header and rows with opens before the cut) to the
+caller-provided output and returns its SHA256. Invalid content raises
+`ValueError`, `OSError` propagates unchanged, and errors leave no new output.
 
 `open_holdout` first verifies an owner-written JSON record at
 `<data_dir>/locks/holdout-unlock-v1.json` by default. The record must be a
@@ -2263,7 +2278,7 @@ currency, with no currency conversion.
 The swap loader takes an injected PU Prime snapshot path. It verifies
 SHA256 `4830850bc0eabf4ebec87edd3834e6b2c1832dea89fc30ffe5d19e06a2c15fe1`
 before parsing the ISO-8859-1, CRLF TSV. Six metadata rows precede the header
-and 1,484 symbol records. The loader selects the eight feed-to-broker mappings
+and 1,484 symbol records. The loader selects the eleven feed-to-broker mappings
 and returns frozen per-instrument specs.
 
 | Feed | Broker |
@@ -2276,6 +2291,9 @@ and returns frozen per-instrument specs.
 | AUDUSD | AUDUSD.s |
 | DEUIDXEUR | GER40.s |
 | BRENTCMDUSD | UKOUSD.s |
+| NZDUSD | NZDUSD.s |
+| USDCAD | USDCAD.s |
+| USDCHF | USDCHF.s |
 
 The pinned broker rows are listed below. Read ratios in Sun–Sat order
 from `swap_sun`, `swap_mon`, `swap_tue`, `swap_wed`, `swap_thu`,
@@ -2291,6 +2309,9 @@ from `swap_sun`, `swap_mon`, `swap_tue`, `swap_wed`, `swap_thu`,
 | AUDUSD.s | POINTS | 0.49 | −1.94 | WED | 100000 | 0.00001 | 0,1,1,3,1,1,0 | AUD/USD |
 | GER40.s | CURRENCY_SYMBOL | −4.0107 | 0.4266 | FRI | 1 | 0.01 | 0,1,1,1,1,3,0 | EUR/EUR |
 | UKOUSD.s | POINTS | 55.8963 | −112.6407 | FRI | 1000 | 0.001 | 0,1,1,1,1,3,0 | USD/USD |
+| NZDUSD.s | POINTS | −3.40 | 1.27 | WED | 100000 | 0.00001 | 0,1,1,3,1,1,0 | NZD/USD |
+| USDCAD.s | POINTS | 2.38 | −8.02 | WED | 100000 | 0.00001 | 0,1,1,3,1,1,0 | USD/CAD |
+| USDCHF.s | POINTS | 6.17 | −13.86 | WED | 100000 | 0.00001 | 0,1,1,3,1,1,0 | USD/CHF |
 
 Each selected mode must be one of the two modes above. Rates, point and
 contract size parse from plain decimal strings to exact fractions. Point
@@ -2332,11 +2353,13 @@ non-increasing bar key, or an eligible bar without an integer close raises
 
 | Instruments | Permitted start year |
 | --- | ---: |
-| EURUSD, GBPUSD, USDJPY, AUDUSD | 2005 |
+| EURUSD, GBPUSD, USDJPY, AUDUSD, NZDUSD, USDCAD, USDCHF | 2005 |
 | XAUUSD | 2006 |
 | XAGUSD | 2008 |
 | DEUIDXEUR | 2014 |
 | BRENTCMDUSD | 2018 |
+
+Family v1 (§17.10 and §17.14) uses only the original eight instruments.
 
 The rules use the validated `Split` bounds of §17.5. A candidate is each
 scheduled month-end whose ET17 close T is within `start <= T <= end`.

@@ -7,6 +7,7 @@ from enum import StrEnum
 from fractions import Fraction
 from hashlib import sha256
 from pathlib import Path
+from types import MappingProxyType
 from typing import BinaryIO, Final, Literal
 
 from engine.screening import FEED_MINUTE_OPENS_MS, HOLDOUT_START_MS, MINUTE_MS
@@ -52,11 +53,31 @@ class Instrument(StrEnum):
     AUDUSD = "audusd"
     DEUIDXEUR = "deuidxeur"
     BRENTCMDUSD = "brentcmdusd"
+    NZDUSD = "nzdusd"
+    USDCAD = "usdcad"
+    USDCHF = "usdchf"
 
     @property
     def digits(self) -> int:
         """Return the feed's number of decimal price digits."""
-        return 5 if self in (self.EURUSD, self.GBPUSD, self.AUDUSD) else 3
+        five_digit_feeds = (
+            self.EURUSD,
+            self.GBPUSD,
+            self.AUDUSD,
+            self.NZDUSD,
+            self.USDCAD,
+            self.USDCHF,
+        )
+        return 5 if self in five_digit_feeds else 3
+
+
+# Paths relative to the injected data directory for callers of extract_is.
+FX3_SOURCE_MANIFESTS: Final = MappingProxyType(
+    dict.fromkeys(
+        (Instrument.NZDUSD, Instrument.USDCAD, Instrument.USDCHF),
+        Path("dukascopy", "MANIFEST-fx3.sha256"),
+    )
+)
 
 
 _SWAP_SYMBOLS = {
@@ -68,6 +89,9 @@ _SWAP_SYMBOLS = {
     "AUDUSD.s": Instrument.AUDUSD,
     "GER40.s": Instrument.DEUIDXEUR,
     "UKOUSD.s": Instrument.BRENTCMDUSD,
+    "NZDUSD.s": Instrument.NZDUSD,
+    "USDCAD.s": Instrument.USDCAD,
+    "USDCHF.s": Instrument.USDCHF,
 }
 
 
@@ -428,6 +452,34 @@ def _manifest_digest(manifest: Path, source: Path) -> str:
     return matches[0]
 
 
+def _fx3_manifest_digest(manifest: Path, source: Path) -> str:
+    expected_paths = {
+        source_path(Path(), instrument, side).relative_to("dukascopy").as_posix()
+        for instrument in FX3_SOURCE_MANIFESTS
+        for side in ("bid", "ask")
+    }
+    digests: dict[str, str] = {}
+    for line in manifest.read_text(encoding="utf-8").splitlines():
+        match = _MANIFEST_LINE.fullmatch(line)
+        if match is None:
+            raise ValueError(f"{manifest}: invalid sha256 entry {line!r}")
+        digest, name = match.groups()
+        if name not in expected_paths:
+            raise ValueError(f"{manifest}: unexpected sha256 entry for {name}")
+        if name in digests:
+            raise ValueError(f"{manifest}: duplicate sha256 entry for {name}")
+        digests[name] = digest
+    if missing := expected_paths - digests.keys():
+        raise ValueError(
+            f"{manifest}: missing sha256 entries for {', '.join(sorted(missing))}"
+        )
+
+    name = source.resolve().relative_to(manifest.parent.resolve()).as_posix()
+    if name not in digests:
+        raise ValueError(f"{manifest}: no sha256 entry for {name}")
+    return digests[name]
+
+
 def _verify_source(stream: BinaryIO, source: Path, expected_sha256: str) -> None:
     # Hash opaque bytes on the same file descriptor the parser will use.
     digest = sha256()
@@ -444,10 +496,20 @@ def extract_is(
 ) -> str:
     """Verify the source, write its exact IS byte prefix and return its sha256.
 
-    The destination must be new. Raise ValueError on invalid source contents
-    or manifest entry, and OSError if the extract cannot be written.
+    The destination must be new. Raise ValueError on a wrong manifest basename,
+    invalid manifest contents or invalid source contents. Propagate OSError.
     """
-    expected_sha256 = _manifest_digest(manifest, source)
+    fx3_manifest = FX3_SOURCE_MANIFESTS.get(instrument)
+    expected_name = fx3_manifest.name if fx3_manifest else "MANIFEST.sha256"
+    if manifest.name != expected_name:
+        raise ValueError(
+            f"{instrument}: got manifest {manifest.name}, expected {expected_name}"
+        )
+    expected_sha256 = (
+        _fx3_manifest_digest(manifest, source)
+        if fx3_manifest
+        else _manifest_digest(manifest, source)
+    )
     with source.open("rb") as stream:
         _verify_source(stream, source, expected_sha256)
         header = _read_header(source, stream)
