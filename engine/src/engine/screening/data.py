@@ -452,6 +452,34 @@ def _manifest_digest(manifest: Path, source: Path) -> str:
     return matches[0]
 
 
+def _fx3_manifest_digest(manifest: Path, source: Path) -> str:
+    expected_paths = {
+        source_path(Path(), instrument, side).relative_to("dukascopy").as_posix()
+        for instrument in FX3_SOURCE_MANIFESTS
+        for side in ("bid", "ask")
+    }
+    digests: dict[str, str] = {}
+    for line in manifest.read_text(encoding="utf-8").splitlines():
+        match = _MANIFEST_LINE.fullmatch(line)
+        if match is None:
+            raise ValueError(f"{manifest}: invalid sha256 entry {line!r}")
+        digest, name = match.groups()
+        if name not in expected_paths:
+            raise ValueError(f"{manifest}: unexpected sha256 entry for {name}")
+        if name in digests:
+            raise ValueError(f"{manifest}: duplicate sha256 entry for {name}")
+        digests[name] = digest
+    if missing := expected_paths - digests.keys():
+        raise ValueError(
+            f"{manifest}: missing sha256 entries for {', '.join(sorted(missing))}"
+        )
+
+    name = source.resolve().relative_to(manifest.parent.resolve()).as_posix()
+    if name not in digests:
+        raise ValueError(f"{manifest}: no sha256 entry for {name}")
+    return digests[name]
+
+
 def _verify_source(stream: BinaryIO, source: Path, expected_sha256: str) -> None:
     # Hash opaque bytes on the same file descriptor the parser will use.
     digest = sha256()
@@ -468,10 +496,20 @@ def extract_is(
 ) -> str:
     """Verify the source, write its exact IS byte prefix and return its sha256.
 
-    The destination must be new. Raise ValueError on invalid source contents
-    or manifest entry, and OSError if the extract cannot be written.
+    The destination must be new. Raise ValueError on a wrong manifest basename,
+    invalid manifest contents or invalid source contents. Propagate OSError.
     """
-    expected_sha256 = _manifest_digest(manifest, source)
+    fx3_manifest = FX3_SOURCE_MANIFESTS.get(instrument)
+    expected_name = fx3_manifest.name if fx3_manifest else "MANIFEST.sha256"
+    if manifest.name != expected_name:
+        raise ValueError(
+            f"{instrument}: got manifest {manifest.name}, expected {expected_name}"
+        )
+    expected_sha256 = (
+        _fx3_manifest_digest(manifest, source)
+        if fx3_manifest
+        else _manifest_digest(manifest, source)
+    )
     with source.open("rb") as stream:
         _verify_source(stream, source, expected_sha256)
         header = _read_header(source, stream)

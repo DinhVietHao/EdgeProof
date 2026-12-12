@@ -2131,12 +2131,26 @@ mode a bin straddling the cut raises an error.
 
 The IS reader streams the source and stops after checking the timestamp
 of the first row at or after the cut. Its price and volume fields and
-later rows are never parsed. The IS extractor hashes the entire source as
-opaque bytes and checks its SHA256 against `MANIFEST.sha256` before parsing
-any rows. It writes the exact
-source byte prefix (header and rows with opens before the cut) to the
-caller-provided output and returns its SHA256. NZDUSD, USDCAD and USDCHF
-sources are checked against `MANIFEST-fx3.sha256`.
+later rows are never parsed. The IS extractor requires the manifest basename
+`MANIFEST.sha256` for each of the original eight instruments and
+`MANIFEST-fx3.sha256` for NZDUSD, USDCAD and USDCHF. Before opening or hashing
+any file, it raises `ValueError` on a mismatch and names the instrument and
+both the supplied and expected basenames.
+
+For `MANIFEST-fx3.sha256`, it checks the entire manifest before hashing the
+source, using the existing source-manifest line format, which accepts uppercase
+hexadecimal digests and CRLF. The manifest must contain exactly one entry for
+each of the six relative paths `<ins>/<ins>-m1-<bid|ask>-2005-2025.csv` for
+`nzdusd`, `usdcad` and `usdchf`. Missing, duplicate (regardless of digest) and
+extra entries, including other-directory, `../`, absolute and v1 paths, raise
+`ValueError` naming the manifest and the offending path. `MANIFEST.sha256`
+continues to use the existing reader.
+
+The extractor hashes the entire source as opaque bytes and checks its SHA256
+against the selected digest before parsing the header or rows. It writes the
+exact source byte prefix (header and rows with opens before the cut) to the
+caller-provided output and returns its SHA256. Invalid content raises
+`ValueError`, `OSError` propagates unchanged, and errors leave no new output.
 
 `open_holdout` first verifies an owner-written JSON record at
 `<data_dir>/locks/holdout-unlock-v1.json` by default. The record must be a

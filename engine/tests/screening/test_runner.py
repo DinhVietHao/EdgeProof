@@ -609,10 +609,18 @@ def test_extract_uses_explicit_modes_and_syncs_manifest_then_directory(
         os.umask(old_umask)
     root = fixture_dir / "is-extracts"
     assert S_IMODE(root.stat().st_mode) == 0o755
-    assert all(
-        S_IMODE((root / relative.parent).stat().st_mode) == 0o755
-        for relative, _, _ in runner._feeds()
-    )
+    instruments = [
+        "audusd",
+        "brentcmdusd",
+        "deuidxeur",
+        "eurusd",
+        "gbpusd",
+        "usdjpy",
+        "xagusd",
+        "xauusd",
+    ]
+    for instrument in instruments:
+        assert S_IMODE((root / instrument).stat().st_mode) == 0o755
     assert S_IMODE((root / "IS-MANIFEST.sha256").stat().st_mode) == 0o644
     assert calls == ["write", "file", "directory"]
 

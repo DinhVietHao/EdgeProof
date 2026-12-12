@@ -28,6 +28,11 @@ _HEADER = b"timestamp,open,high,low,close,volume\n"
 _FIRST_FEED_MS = 946_684_800_000
 _VALUES = b"1.001,1.002,1,1.001,0.000000001"
 _FX3 = (Instrument.NZDUSD, Instrument.USDCAD, Instrument.USDCHF)
+_FX3_MANIFEST_PATHS = tuple(
+    f"{instrument}/{instrument}-m1-{side}-2005-2025.csv"
+    for instrument in ("nzdusd", "usdcad", "usdchf")
+    for side in ("bid", "ask")
+)
 
 _SWAP_TEST_HEADER = (
     "name path description currency_base currency_profit currency_margin digits "
@@ -188,6 +193,19 @@ def test_fx3_swap_loader_returns_pinned_specs(
         Fraction(100_000),
         (1, 1, 3, 1, 1),
     )
+
+
+def test_fx3_swap_loader_preserves_weekday_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lines = _pinned_swap_lines()
+    index = next(i for i, line in enumerate(lines) if line.startswith("USDCHF.s\t"))
+    fields = dict(zip(_SWAP_TEST_HEADER, lines[index].split("\t"), strict=True))
+    fields["swap_mon"] = "0"
+    lines[index] = "\t".join(fields.values())
+    path = tmp_path / "fx3-swaps.tsv"
+    _write_swap_fixture(path, monkeypatch, lines)
+    assert load_swap_snapshot(path)[Instrument.USDCHF].weekday_ratios == (0, 1, 3, 1, 1)
 
 
 def test_family_v1_matches_develop_baseline(
@@ -423,7 +441,14 @@ def test_fx3_extract_checks_separate_pin_before_parsing(
     source.write_bytes(body)
     manifest = tmp_path / "dukascopy/MANIFEST-fx3.sha256"
     relative = source.relative_to(manifest.parent).as_posix()
-    manifest.write_text(f"{sha256(body).hexdigest()}  {relative}\n", encoding="ascii")
+    entries = dict.fromkeys(_FX3_MANIFEST_PATHS, sha256(b"").hexdigest())
+    assert relative in entries
+    entries[relative] = sha256(body).hexdigest().upper()
+    manifest.write_bytes(
+        "".join(f"{digest}  {name}\r\n" for name, digest in entries.items()).encode(
+            "ascii"
+        )
+    )
     registered_manifest = tmp_path / FX3_SOURCE_MANIFESTS[instrument]
     destination = tmp_path / "extract.csv"
     assert extract_is(source, instrument, registered_manifest, destination) == (
@@ -436,12 +461,71 @@ def test_fx3_extract_checks_separate_pin_before_parsing(
     mismatch = tmp_path / "mismatch.csv"
     actual_digest, pinned_digest = (
         sha256(invalid_body).hexdigest(),
-        sha256(body).hexdigest(),
+        sha256(body).hexdigest().upper(),
     )
     expected = f"{source}: sha256 {actual_digest} != {pinned_digest}"
     with pytest.raises(ValueError, match=escape(expected)):
         extract_is(source, instrument, registered_manifest, mismatch)
     assert not mismatch.exists()
+
+
+@pytest.mark.parametrize(
+    ("instrument", "given", "expected"),
+    [
+        (Instrument.NZDUSD, "MANIFEST.sha256", "MANIFEST-fx3.sha256"),
+        (Instrument.EURUSD, "MANIFEST-fx3.sha256", "MANIFEST.sha256"),
+    ],
+    ids=["fx3-with-v1", "v1-with-fx3"],
+)
+def test_extract_rejects_wrong_manifest_basename_before_io(
+    tmp_path: Path, instrument: Instrument, given: str, expected: str
+) -> None:
+    source = source_path(tmp_path, instrument, "bid")
+    manifest = tmp_path / "dukascopy" / given
+    destination = tmp_path / "extract.csv"
+    message = f"{instrument}: got manifest {given}, expected {expected}"
+    with pytest.raises(ValueError, match=escape(message)):
+        extract_is(source, instrument, manifest, destination)
+    assert not destination.exists()
+
+
+@pytest.mark.parametrize(
+    ("problem", "offending_path"),
+    [
+        pytest.param("missing", _FX3_MANIFEST_PATHS[-1], id="missing"),
+        pytest.param("duplicate", _FX3_MANIFEST_PATHS[-1], id="duplicate-same"),
+        pytest.param("different", _FX3_MANIFEST_PATHS[-1], id="duplicate-different"),
+        pytest.param(
+            "extra", "other/nzdusd-m1-bid-2005-2025.csv", id="other-directory"
+        ),
+        pytest.param("extra", "../dukascopy/" + _FX3_MANIFEST_PATHS[0], id="parent"),
+        pytest.param("extra", "/dukascopy/" + _FX3_MANIFEST_PATHS[0], id="absolute"),
+        pytest.param("extra", "eurusd/eurusd-m1-bid-2005-2025.csv", id="v1"),
+    ],
+)
+def test_fx3_extract_rejects_invalid_manifest_membership(
+    tmp_path: Path, problem: str, offending_path: str
+) -> None:
+    source = source_path(tmp_path, Instrument.NZDUSD, "bid")
+    source.parent.mkdir(parents=True)
+    source.write_bytes(b"invalid header and mismatched digest\n")
+    manifest = tmp_path / "dukascopy/MANIFEST-fx3.sha256"
+    digest = sha256(b"").hexdigest()
+    lines = [f"{digest}  {name}\n" for name in _FX3_MANIFEST_PATHS]
+    if problem == "missing":
+        lines.remove(f"{digest}  {offending_path}\n")
+    else:
+        extra_digest = (
+            sha256(b"different").hexdigest() if problem == "different" else digest
+        )
+        lines.append(f"{extra_digest}  {offending_path}\n")
+    manifest.write_text("".join(lines), encoding="ascii")
+    destination = tmp_path / "extract.csv"
+    with pytest.raises(
+        ValueError, match=rf"{escape(manifest.name)}: .*{escape(offending_path)}"
+    ):
+        extract_is(source, Instrument.NZDUSD, manifest, destination)
+    assert not destination.exists()
 
 
 def _manifest(directory: Path, source: Path, content: bytes) -> Path:
