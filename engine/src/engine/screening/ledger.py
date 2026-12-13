@@ -21,7 +21,6 @@ from engine.screening.family_v2 import (
     RULE_DEF_VERSION_V2,
     SLOT_ID_V2,
     _validate_definition,
-    _validate_null,
     rule_definition_v2,
 )
 from engine.screening.rules import Rule, rule_definition, rule_instruments
@@ -252,10 +251,14 @@ def _check_reservation(state: _LedgerState, event: LedgerEvent) -> None:
 def _check_v2_reservation(payload: dict[str, object]) -> None:
     pins = asdict(FAMILY_V2_MANIFEST)
     pins.pop("slots")
-    if {key: value for key, value in payload.items() if key != "slots"} != pins:
-        raise ValueError(
-            "family v2 reservation contract versions differ from the manifest"
-        )
+    unexpected = payload.keys() - pins.keys() - {"slots"}
+    if unexpected:
+        raise ValueError(f"family v2 unexpected contract field {min(unexpected)!r}")
+    for name, expected in pins.items():
+        if name not in payload:
+            raise ValueError(f"family v2 missing contract field {name}")
+        if payload[name] != expected:
+            raise ValueError(f"family v2 invalid {name}: {payload[name]!r}")
     slots = payload.get("slots")
     if type(slots) is not list or len(slots) != 1:
         raise ValueError("family v2 reservation slots must contain exactly one slot")
@@ -272,18 +275,6 @@ def _check_v2_reservation(payload: dict[str, object]) -> None:
         raise ValueError(f"invalid definition SHA256 for {SLOT_ID_V2}")
 
 
-def _has_v2_null_config(payload: dict[str, object]) -> bool:
-    null = payload.get("null")
-    if null == NULL_VERSION_V2:
-        return True
-    if type(null) is not dict:
-        return False
-    if null.get("version") == NULL_VERSION_V2:
-        return True
-    config = null.get("config")
-    return type(config) is dict and config.get("version") == NULL_VERSION_V2
-
-
 def _check_definition(event: LedgerEvent, slot: str) -> None:
     if slot not in _DEFERRED or event.fingerprint is not None:
         raise ValueError(f"invalid slot_defined for {slot!r} or non-null fingerprint")
@@ -294,12 +285,6 @@ def _check_definition(event: LedgerEvent, slot: str) -> None:
         or event.payload["sha256"] != _digest(definition)
     ):
         raise ValueError(f"invalid definition or SHA256 for {slot!r}")
-    if definition.get("schema") == RULE_DEF_VERSION_V2 or _has_v2_null_config(
-        definition
-    ):
-        raise ValueError(
-            f"invalid family v1 definition schema or null config for {slot!r}"
-        )
 
 
 def _check_outcome(state: _LedgerState, event: LedgerEvent, slot: str) -> None:
@@ -307,8 +292,6 @@ def _check_outcome(state: _LedgerState, event: LedgerEvent, slot: str) -> None:
         raise ValueError(f"outcome requires a defined slot, got {slot!r}")
     if not _hash_valid(event.fingerprint):
         raise ValueError(f"invalid outcome fingerprint {event.fingerprint!r}")
-    if _has_v2_null_config(event.payload):
-        raise ValueError(f"invalid family v1 outcome null config for {slot!r}")
 
 
 def _check_v2_slot_event(event: LedgerEvent) -> None:
@@ -318,15 +301,6 @@ def _check_v2_slot_event(event: LedgerEvent) -> None:
         )
     if not _hash_valid(event.fingerprint):
         raise ValueError(f"invalid outcome fingerprint for {SLOT_ID_V2}")
-    if event.payload.get("schema") == FAMILY_V1_OUTCOME_SCHEMA:
-        raise ValueError(f"invalid family v2 outcome schema for {SLOT_ID_V2}")
-    x1 = event.payload.get("x1")
-    if type(x1) is not dict:
-        raise ValueError(f"invalid x1 object for {SLOT_ID_V2}")
-    try:
-        _validate_null(event.payload.get("null"), x1.get("status"))
-    except ValueError as error:
-        raise ValueError(f"invalid outcome for {SLOT_ID_V2}: {error}") from error
 
 
 def _check_event(state: _LedgerState, event: LedgerEvent) -> LedgerRecord | None:
@@ -359,8 +333,15 @@ def _check_event(state: _LedgerState, event: LedgerEvent) -> LedgerRecord | None
 
 
 def _check_chain(raw: dict[str, object], state: _LedgerState) -> None:
-    if raw["schema"] != _SCHEMA:
-        raise ValueError("invalid ledger schema")
+    if raw["schema"] != _SCHEMA or raw["family_id"] != state.family_id:
+        error = ValueError("invalid ledger schema or family ID")
+        if raw["family_id"] != state.family_id:
+            # Preserve the v1 message while identifying the foreign record.
+            error.add_note(
+                f"seq {raw['seq']!r} family {raw['family_id']!r} differs from "
+                f"{state.family_id!r}"
+            )
+        raise error
     if type(raw["seq"]) is not int or raw["seq"] != len(state.records):
         raise ValueError(f"invalid ledger sequence {raw['seq']!r}")
     if raw["prev_hash"] != state.prev_hash:
@@ -376,11 +357,6 @@ def _parse_line(line: bytes, state: _LedgerState) -> LedgerRecord:
     raw = json.loads(line.decode("utf-8"))
     if type(raw) is not dict or raw.keys() != _RECORD_FIELDS:
         raise ValueError("ledger record fields differ from the v1 schema")
-    if raw["family_id"] != state.family_id:
-        raise ValueError(
-            f"seq {raw['seq']!r} family {raw['family_id']!r} differs from "
-            f"{state.family_id!r}"
-        )
     try:
         canonical = _canonical(raw)
     except ValueError as error:
@@ -401,13 +377,20 @@ def _parse_line(line: bytes, state: _LedgerState) -> LedgerRecord:
     return record
 
 
+def _line_error(number: int, exc: Exception) -> ValueError:
+    error = ValueError(f"ledger line {number}: {exc}")
+    for note in getattr(exc, "__notes__", ()):
+        error.add_note(note)
+    return error
+
+
 def _verify_lines(lines: Iterable[bytes], family_id: str) -> _LedgerState:
     state = _LedgerState(family_id)
     for number, line in enumerate(lines, start=1):
         try:
             state.add(_parse_line(line, state))
         except (ValueError, RecursionError) as exc:
-            raise ValueError(f"ledger line {number}: {exc}") from exc
+            raise _line_error(number, exc) from exc
     return state
 
 

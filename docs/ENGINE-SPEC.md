@@ -2442,7 +2442,8 @@ slot, a fingerprint and an object payload. Each defined slot can record one
 outcome. Retrying the same slot definition with identical definition and
 digest, or the same outcome with identical fingerprint and payload,
 returns the original record without a write. A conflicting retry or a
-second reservation raises `ValueError`.
+second reservation raises `ValueError`. This includes an identical second
+reservation in family v2.
 
 Append and verification open the file with `O_NOFOLLOW`. A symlink in the
 final path component raises `OSError` in both cases. Append takes a private
@@ -2515,16 +2516,24 @@ The v2 file uses the same `edgeproof-ledger-v1` envelope, canonical JSON,
 hash chain, locks and sync protocol. Record 0 must reserve the expected
 family, and every record must carry record 0's family ID. Both families
 reject foreign-family records with an error naming the sequence and family.
-Record 0 selects the definition schema and null contract for the file.
+Check canonical JSON values and encoding before the schema and family.
+The v1 ledger treats definition contents and outcome objects as opaque
+after the existing envelope, slot, digest and fingerprint checks. The v1
+report parser validates outcome semantics.
+
+A v2 outcome requires an object payload, a defined slot and a valid
+fingerprint. The ledger imposes no outcome field names or key sets.
+Reservation errors identify a missing or extra contract field or the
+first mismatched version pin.
 
 The v2 entry point validates the proposed event and clock before opening or
 creating the file. A slot event requires an existing ledger. Validate the
 stored chain and any conflicting retry under the lock before writing. A
 content error raises `ValueError` naming the relevant slot or field and
 creates no file. An I/O error propagates as `OSError`, including the shared
-sync-failure behavior above. The checks detect corruption, family mixing,
-schema confusion, and hash-valid records with invalid definitions or null
-values. A consistent full-chain rewrite requires external anchoring to detect.
+sync-failure behavior above. The checks detect corruption, family mixing
+and hash-valid reservations with invalid definitions. A consistent
+full-chain rewrite requires external anchoring to detect.
 
 ### 17.11 Score
 
@@ -2557,8 +2566,8 @@ calendars on January 1 of the latest permitted member start year. The shared
 start must be in 2006 or later. M1 requires identical ordered scheduled
 month-end keys across the eight calendars. M2 selects the first of those
 keys whose zero-based session ordinal is at least 252 on every calendar.
-The definition's `first_key` must equal that key. Both checks use scheduled
-sessions and require no prices.
+At construction, read and append, both the computed M2 key and the stored
+`first_key` must equal 2006-12-29. Use scheduled sessions without prices.
 
 ### 17.12 Null
 
@@ -2831,21 +2840,23 @@ For a per-slot evaluation error, attach the note `slot <id>`. A failed slot
 does not append a partial outcome. Earlier outcomes remain in the ledger
 and a rerun checks their fingerprints before resuming the unrecorded slots.
 
-#### Family v2 stored null values (D-194)
+#### Family v2 null validation (D-194)
 
-Validate v2 outcomes by the reserved family. The null portion has exactly
-`config`, `p`, `reason`, `assignments` and `exceedances`. The
-`config` object must equal the v2 fingerprint null configuration with
-exact field types. Outcome schema pinning, portfolio evaluation and report
-rendering are separate from this contract.
+Select the probability parser and null configuration from the family ID
+in record 0's envelope. Ignore payload fields for this selection. Validate
+observed status, reason, p, exceedance count b, orbit size and null
+configuration as explicit inputs. The configuration must match §17.12
+with exact field types. The v2 outcome schema and its wiring to this
+validation belong to a later contract.
 
 The v2 p parser rejects strings longer than ten characters before conversion.
 It accepts ASCII decimal probabilities in `[0, 1]` in canonical
 `str(Fraction)` form using the decimal grammar above. It rejects floating
-point p, assignment counts and exceedance counts. For x1 `ok`, a completed
-null has a null reason, integer assignments of at least 780 and the exact
-p and integer b from §17.12. The branches `small_orbit` and `null_invalid`
+point p, assignment counts and exceedance counts. For a conclusive
+observation, a completed null has a null reason, integer assignments of at
+least 780 and the exact p and integer b from §17.12.
+The branches `small_orbit` and `null_invalid`
 require p = 1 and null exceedances. `small_orbit` has a nonnegative integer
 assignment count below 780 and `null_invalid` has an integer count of at
-least 780. An inconclusive x1 requires `observed_inconclusive`, p = 1 and
-null assignments and exceedances.
+least 780. An inconclusive observation requires `observed_inconclusive`,
+p = 1 and null assignments and exceedances.

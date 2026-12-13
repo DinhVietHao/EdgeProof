@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import cast
 
 import pytest
+from engine.screening import family_v2, runner
 from engine.screening.data import Instrument
 from engine.screening.family_v2 import (
     FAMILY_ID_V2,
@@ -294,22 +295,22 @@ def test_v2_checks_event_clock_and_family_before_open(
         ({"p": 0.5}, "probability|JSON"),
     ],
 )
-def test_hash_valid_null_is_checked_on_read_and_append(
-    v2_path: Path,
+def test_parser_rejects_invalid_null_inputs(
     changes: dict[str, object],
     match: str,
 ) -> None:
-    event = _outcome()
-    record = append_event_v2(v2_path, event, clock=_clock)
-    before = v2_path.read_bytes()
-    first_line = before.splitlines(keepends=True)[0]
-    _object(event.payload["null"]).update(changes)
+    values = _object(_outcome().payload["null"]) | changes
     with pytest.raises(ValueError, match=match):
-        append_event_v2(v2_path, event, clock=_clock)
-    assert v2_path.read_bytes() == before
-    v2_path.write_bytes(first_line + _stored(record, payload=event.payload))
-    with pytest.raises(ValueError, match=match):
-        verify_ledger_v2(v2_path)
+        family_v2.parse_null_v2(
+            family_v2.NullInputs(
+                observed_status="ok",
+                reason=values["reason"],
+                p=values["p"],
+                b=values["exceedances"],
+                orbit=values["assignments"],
+                null_config=values["config"],
+            )
+        )
 
 
 @pytest.mark.parametrize(
@@ -328,6 +329,19 @@ def test_p_one_branches_round_trip(
     b: int | None,
     status: str,
 ) -> None:
+    assert (
+        family_v2.parse_null_v2(
+            family_v2.NullInputs(
+                observed_status=status,
+                reason=reason,
+                p="1",
+                b=b,
+                orbit=assignments,
+                null_config=null_config_v2(),
+            )
+        )
+        == 1
+    )
     event = _outcome()
     _object(event.payload["x1"])["status"] = status
     _object(event.payload["null"]).update(
@@ -372,42 +386,137 @@ def test_both_families_reject_hash_valid_foreign_records(
         verify_ledger_v2(v2_path)
 
 
-def test_v1_rejects_v2_definition_and_null_config(tmp_path: Path) -> None:
+@pytest.mark.parametrize("definition_event", [True, False])
+def test_v1_preserves_opaque_payloads(tmp_path: Path, definition_event: bool) -> None:
     path = tmp_path / "legacy.jsonl"
     genesis = append_event(
         path, LedgerEvent("family_reserved", family_manifest()), clock=_clock
     )
-    definition = _slots(family_manifest_v2())[0]["definition"]
-    legacy_slot = "R5.deuidxeur"
-    approved = {"rule": "R5"}
-    record = append_event(
+    event = replace(_outcome(), slot_id="R2.xauusd")
+    if definition_event:
+        definition = _slots(family_manifest_v2())[0]["definition"]
+        payload = {"definition": definition, "sha256": _digest(definition)}
+        event = LedgerEvent("slot_defined", payload, "R5.deuidxeur")
+    stored = append_event(path, event, clock=_clock)
+    assert path.read_bytes() == _stored(genesis) + _stored(
+        stored, payload=event.payload
+    )
+    assert verify_ledger(path).records[-1] == stored
+    assert append_event(path, event, clock=_clock) == stored
+
+
+@pytest.mark.parametrize(
+    ("prefix", "payload", "message"),
+    [
+        (b" ", {}, "ledger record is not canonically encoded"),
+        (b"", {"counter": 1.5}, "invalid JSON value 1.5"),
+        (b"", {}, "invalid ledger schema or family ID"),
+    ],
+)
+def test_v1_failure_order(
+    tmp_path: Path, prefix: bytes, payload: dict[str, object], message: str
+) -> None:
+    path = tmp_path / "legacy.jsonl"
+    genesis = append_event(
+        path, LedgerEvent("family_reserved", family_manifest()), clock=_clock
+    )
+    event = LedgerEvent("outcome", {}, "R2.xauusd", _FP)
+    record = append_event(path, event, clock=_clock)
+    path.write_bytes(
+        _stored(genesis)
+        + prefix
+        + _stored(record, family_id=FAMILY_ID_V2, payload=payload)
+    )
+    with pytest.raises(ValueError) as read:
+        verify_ledger(path)
+    with pytest.raises(ValueError) as append:
+        append_event(path, event, clock=_clock)
+    assert str(read.value) == str(append.value) == f"ledger line 2: {message}"
+
+
+def test_v2_object_outcome_needs_no_layout(v2_path: Path) -> None:
+    event = replace(_outcome(), payload={"family_id": FAMILY_ID})
+    stored = append_event_v2(v2_path, event, clock=_clock)
+    assert verify_ledger_v2(v2_path).records[-1] == stored
+    assert append_event_v2(v2_path, event, clock=_clock) == stored
+
+
+def test_selector_uses_only_record_zero_envelope(v2_path: Path, tmp_path: Path) -> None:
+    append_event_v2(v2_path, _outcome(), clock=_clock)
+    verified = verify_ledger_v2(v2_path)
+    verified.records[0]["payload"]["family_id"] = FAMILY_ID
+    parser, config = runner.probability_contract(verified)
+    assert parser("9999/10000") == Fraction(9999, 10000)
+    assert config == null_config_v2()
+    path = tmp_path / "legacy.jsonl"
+    append_event(path, LedgerEvent("family_reserved", family_manifest()), clock=_clock)
+    append_event(
         path,
-        LedgerEvent(
-            "slot_defined",
-            {"definition": approved, "sha256": _digest(approved)},
-            legacy_slot,
-        ),
+        LedgerEvent("outcome", {"family_id": FAMILY_ID_V2}, "R2.xauusd", _FP),
         clock=_clock,
     )
-    payload = {"definition": definition, "sha256": _digest(definition)}
-    with pytest.raises(ValueError, match="definition schema"):
-        append_event(
-            path, LedgerEvent("slot_defined", payload, legacy_slot), clock=_clock
-        )
-    path.write_bytes(_stored(genesis) + _stored(record, payload=payload))
-    with pytest.raises(ValueError, match="definition schema"):
-        verify_ledger(path)
+    parser, config = runner.probability_contract(verify_ledger(path))
+    assert parser is _parse_probability
+    assert config["draws"] == 999
 
-    path.write_bytes(_stored(genesis))
-    event = replace(_outcome(), slot_id="R2.xauusd")
-    legacy = append_event(
-        path, replace(event, payload={"value": "legacy"}), clock=_clock
-    )
-    with pytest.raises(ValueError, match="null config"):
-        append_event(path, event, clock=_clock)
-    path.write_bytes(_stored(genesis) + _stored(legacy, payload=event.payload))
-    with pytest.raises(ValueError, match="null config"):
-        verify_ledger(path)
+
+def test_identical_second_reservation_fails(v2_path: Path) -> None:
+    before = v2_path.read_bytes()
+    with pytest.raises(ValueError, match="seq 0"):
+        append_event_v2(v2_path, _reservation(), clock=_clock)
+    assert v2_path.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("cost_version", "bad"), ("null_version", None), ("outcome_version", "extra")],
+)
+def test_invalid_pin_names_field(v2_path: Path, field: str, value: str | None) -> None:
+    genesis = verify_ledger_v2(v2_path).records[0]
+    event = _reservation()
+    if value is None:
+        del event.payload[field]
+    else:
+        event.payload[field] = value
+    v2_path.write_bytes(_stored(genesis, payload=event.payload))
+    with pytest.raises(ValueError, match=field):
+        verify_ledger_v2(v2_path)
+    v2_path.unlink()
+    with pytest.raises(ValueError, match=field):
+        append_event_v2(v2_path, event, clock=_clock)
+    assert not v2_path.exists()
+
+
+def test_drifted_calendar_cannot_move_pin(
+    v2_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    genesis = verify_ledger_v2(v2_path).records[0]
+    event = _reservation()
+    slot = _slots(event.payload)[0]
+    definition = _object(slot["definition"])
+    shifted = {
+        member: tuple(
+            replace(session, ordinal=index)
+            for index, session in enumerate(sessions[8:])
+        )
+        for member, sessions in v2_calendars().items()
+    }
+    key = joint_first_key(shifted)
+    assert key == date(2007, 1, 31)
+    monkeypatch.setattr(family_v2, "_scheduled_first_key", lambda: key)
+    with pytest.raises(ValueError, match="first_key"):
+        family_manifest_v2()
+    definition["first_key"] = key.isoformat()
+    slot["sha256"] = _digest(definition)
+    v2_path.write_bytes(_stored(genesis, payload=event.payload))
+    with pytest.raises(ValueError, match="first_key"):
+        verify_ledger_v2(v2_path)
+    with pytest.raises(ValueError, match="first_key"):
+        append_event_v2(v2_path, _outcome(), clock=_clock)
+    v2_path.unlink()
+    with pytest.raises(ValueError, match="first_key"):
+        append_event_v2(v2_path, event, clock=_clock)
+    assert not v2_path.exists()
 
 
 def test_v2_propagates_io_errors(tmp_path: Path) -> None:

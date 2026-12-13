@@ -2,6 +2,7 @@
 
 import re
 from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import date
 from fractions import Fraction
 from functools import cache
@@ -165,7 +166,11 @@ def _validate_definition(value: object) -> None:
         raise ValueError(f"{SLOT_ID_V2} lookbacks require exact integers")
     _validate_members(fields["members"])
     first_key = fields["first_key"]
-    if type(first_key) is not str or first_key != _scheduled_first_key().isoformat():
+    if (
+        type(first_key) is not str
+        or first_key != _FIRST_KEY.isoformat()
+        or _scheduled_first_key() != _FIRST_KEY
+    ):
         raise ValueError(f"{SLOT_ID_V2} invalid first_key: {first_key!r}")
 
 
@@ -190,16 +195,31 @@ def completed_probability(exceedances: object) -> Fraction:
     return Fraction(1 + exceedances, 1 + _DRAWS)
 
 
-def _expected_probability(fields: dict[str, object], x1_status: object) -> Fraction:
-    reason = fields["reason"]
+@dataclass(frozen=True, slots=True)
+class NullInputs:
+    """Semantic inputs for v2 p validation, with orbit and b measured in counts."""
+
+    observed_status: object
+    reason: object
+    p: object
+    b: object
+    orbit: object
+    null_config: object
+
+
+def _expected_probability(inputs: NullInputs) -> Fraction:
+    reason = inputs.reason
+    observed_status = inputs.observed_status
     if reason not in (None, "observed_inconclusive", "small_orbit", "null_invalid"):
         raise ValueError(f"invalid null reason: {reason!r}")
-    if x1_status not in ("ok", "inconclusive") or (x1_status == "inconclusive") != (
-        reason == "observed_inconclusive"
-    ):
-        raise ValueError(f"null reason does not match x1.status: {x1_status!r}")
-    assignments = fields["assignments"]
-    exceedances = fields["exceedances"]
+    if observed_status not in ("ok", "inconclusive") or (
+        observed_status == "inconclusive"
+    ) != (reason == "observed_inconclusive"):
+        raise ValueError(
+            f"null reason does not match observed status: {observed_status!r}"
+        )
+    assignments = inputs.orbit
+    exceedances = inputs.b
     if reason == "observed_inconclusive":
         if assignments is not None or exceedances is not None:
             raise ValueError(
@@ -219,15 +239,14 @@ def _expected_probability(fields: dict[str, object], x1_status: object) -> Fract
     return Fraction(1)
 
 
-def _validate_null(value: object, x1_status: object) -> None:
-    fields = _require_fields(
-        value, {"config", "p", "reason", "assignments", "exceedances"}, "null"
-    )
+def parse_null_v2(inputs: NullInputs) -> Fraction:
+    """Return exact p or raise ValueError for inconsistent v2 null inputs."""
     config = null_config_v2()
-    actual = _require_fields(fields["config"], set(config), "null config")
+    actual = _require_fields(inputs.null_config, set(config), "null config")
     for name, expected in config.items():
         if type(actual[name]) is not type(expected) or actual[name] != expected:
             raise ValueError(f"invalid null config {name}: {actual[name]!r}")
-    expected_p = _expected_probability(fields, x1_status)
-    if parse_probability_v2(fields["p"]) != expected_p:
-        raise ValueError(f"null p {fields['p']!r} does not match {expected_p}")
+    expected_p = _expected_probability(inputs)
+    if parse_probability_v2(inputs.p) != expected_p:
+        raise ValueError(f"null p {inputs.p!r} does not match {expected_p}")
+    return expected_p
