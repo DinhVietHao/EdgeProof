@@ -4,6 +4,7 @@ from dataclasses import replace
 from datetime import date
 from fractions import Fraction
 from itertools import pairwise
+from typing import cast
 from unittest.mock import patch
 
 import pytest
@@ -340,3 +341,122 @@ def test_completed_ties_and_draw_count(members: tuple[Member, ...]) -> None:
     assert draws == list(range(9999))
     assert result.b == 1
     assert parse_null_v2(result) == Fraction(1, 5000)
+
+
+def _book(
+    m: Member, records: tuple[RuleRecord, ...], quotes: tuple[M1Pair, ...]
+) -> Member:
+    decisions = [
+        Decision(r.timestamp_ms, r.target_thirds)
+        for r in records
+        if r.target_thirds is not None
+    ]
+    result = account_screening(_WINDOW.split, m.swap, decisions, quotes)
+    return replace(m, records=records, minutes=quotes, result=result)
+
+
+@pytest.mark.parametrize("bad", [True, Fraction(1), 4])
+def test_no_order_target_thirds(
+    members: tuple[Member, ...], bad: int | Fraction
+) -> None:
+    """Validate a repeated decision even when it creates no order."""
+    m = members[4]
+    records = tuple(replace(r, target_thirds=1) for r in m.records)
+    cad = _book(m, records, tuple(m.minutes))
+    *events, last = cad.result.no_orders
+    events.append(replace(last, target_thirds=cast(int, bad)))
+    invalid = replace(cad, result=replace(cad.result, no_orders=tuple(events)))
+    with pytest.raises(ValueError, match="usdcad.*target_thirds"):
+        score_portfolio((*members[:4], invalid, *members[5:]))
+
+
+def test_checkpoint_boolean_holding(members: tuple[Member, ...]) -> None:
+    """False at the initial flat checkpoint must not pass as zero."""
+    m, *rest = members
+    first, *points = m.result.checkpoints
+    assert first.holding_thirds == 0
+    invalid = _points(m, (replace(first, holding_thirds=False), *points))
+    with pytest.raises(ValueError, match="audusd.*checkpoint holding_thirds"):
+        score_portfolio([invalid, *rest])
+
+
+def test_observed_stale_usd_base(members: tuple[Member, ...]) -> None:
+    """Translate the stale interval's swap at the mark carried into NAV."""
+    m = members[4]
+    quotes = tuple(m.minutes)
+    cad = _book(m, m.records, quotes[:10] + quotes[11:])
+    points = cad.result.checkpoints
+    stale = points[10]
+    assert stale.stale and stale.mark == points[9].mark != points[-1].mark
+    assert stale.x1.nav != points[9].x1.nav
+    assert stale.x2.nav != points[9].x2.nav
+    inputs = (*members[:4], cad, *members[5:])
+    observed = score_portfolio(inputs)
+    assert portfolio._member_score(cad, "x1").score == _expected(cad, False)
+    assert portfolio._member_score(cad, "x2").score == _expected(cad, True)
+    assert observed.x1.score == sum(_expected(m, False) for m in inputs) / 8
+    assert observed.x2.score == sum(_expected(m, True) for m in inputs) / 8
+
+
+def test_stale_terminal_status(members: tuple[Member, ...]) -> None:
+    """Respect an inconclusive held book even with complete cash and NAV."""
+    m, *rest = members
+    held = _book(m, m.records, tuple(m.minutes)[:-1])
+    result = held.result
+    assert result.holding_thirds and result.checkpoints[-1].stale
+    assert result.x1.status == "inconclusive" and result.x1.final_cash is not None
+    assert all(p.x1.nav is not None for p in result.checkpoints)
+    score = score_portfolio([held, *rest]).x1
+    assert (score.reason, score.member) == ("upstream_inconclusive", "audusd")
+
+
+def test_singleton_preserves_counter() -> None:
+    """The second stratum starts with SHA-256 counters zero and one."""
+    rows = tuple(row[:4] + row[10:19] for row in map(_vector_records, range(8)))
+    plan = portfolio._plan(rows)
+    assert [len(group) for group in plan.strata] == [1, 3]
+    # §17 draw 0: digest 0 mod 3 = 2, digest 1 mod 2 = 0.
+    paths = portfolio._draw(plan, bytes.fromhex(_FP), 0)
+    for row, path in zip(rows, paths, strict=True):
+        assert [path[r.timestamp_ms] for r in row[6::3]] == [1, 0, 2]
+
+
+def test_partial_quarters_fixed(members: tuple[Member, ...]) -> None:
+    """Only complete quarters enter the strata, excluding both fixed edges."""
+    plan = portfolio._plan(tuple(m.records for m in members))
+    assert {len(block.times) for group in plan.strata for block in group} == {3}
+    for m, fixed in zip(members, plan.fixed, strict=True):
+        edges = (m.records[0], *m.records[-3:])
+        assert fixed == {r.timestamp_ms: r.target_thirds for r in edges}
+
+
+def _cutoff_target(key: date) -> int | None:
+    # One exceptional target per stratum gives 13 × 12 × 5 assignments.
+    if key.month == 3 and 2007 <= key.year <= 2019:
+        return int(key.year == 2007)
+    if key.month == 6 and 2007 <= key.year <= 2018:
+        return int(key.year == 2008)
+    if key.month == 9 and 2017 <= key.year <= 2021:
+        return int(key.year != 2021)
+    return None
+
+
+def test_orbit_780_replays(members: tuple[Member, ...]) -> None:
+    """The exact cutoff reaches replay and draw zero leaves CAD held at seal."""
+    inputs = []
+    for m in members:
+        cad = m.swap.instrument.value == "usdcad"
+        records = tuple(
+            _record(
+                m.swap.instrument.value,
+                r.month_end_key,
+                _cutoff_target(r.month_end_key) if cad else None,
+            )
+            for r in m.records
+        )
+        quotes = tuple(m.minutes)
+        inputs.append(_book(m, records, quotes[:-1] if cad else quotes))
+    assert inputs[4].result.holding_thirds == 0
+    result = joint_null(inputs, "0" * 64)
+    assert (result.orbit, result.reason, result.b) == (780, "null_invalid", None)
+    assert parse_null_v2(result) == 1

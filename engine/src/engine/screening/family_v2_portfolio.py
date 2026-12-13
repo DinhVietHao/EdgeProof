@@ -129,6 +129,8 @@ def _check_result(member: Member, start: int) -> tuple[int, ...]:
             f"{member.swap.profit_currency!r}, {result.profit_currency!r}"
         )
     _thirds(result.holding_thirds, f"{name} holding_thirds")
+    for decision in result.no_orders:
+        _thirds(decision.target_thirds, f"{name} no_orders target_thirds")
     times = tuple(point.timestamp_ms for point in result.checkpoints)
     if not times or times[0] != start:
         raise ValueError(f"{name} start checkpoint {times[:1]!r}")
