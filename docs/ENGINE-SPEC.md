@@ -2570,6 +2570,41 @@ keys whose zero-based session ordinal is at least 252 on every calendar.
 At construction, read and append, both the computed M2 key and the stored
 `first_key` must equal 2006-12-29. Use scheduled sessions without prices.
 
+#### Family v2 portfolio score (D-198)
+
+Take the members, their order and the first key from the validated §17.10
+definition. Use the same S, checkpoints and end as above. In each of x1
+and x2, compute the exact native change ΔNAV = NAV_C − NAV_prev. Use
+the §17.7 profit currency and the following returns.
+
+| Members | Profit | Return |
+| --- | --- | --- |
+| audusd, eurusd, gbpusd, nzdusd, xauusd | USD | ΔNAV / mid_prev |
+| usdcad, usdchf, usdjpy | CAD, CHF, JPY respectively | ΔNAV / mid_C |
+
+For a USD base, translate native profit to USD on a notional of one USD
+at the mark used for NAV_C. Stale marks remain valid. At each checkpoint
+sum the eight returns in portfolio order and divide by eight. The score
+is the arithmetic mean over (S, end], equivalently the mean of the eight
+member means. Use exact fractions throughout, including flat intervals.
+Round once for display to six decimal places, half even.
+
+Apply §17.8 separately to x1 and x2. Check `upstream_inconclusive`,
+`no_mark` and `short_sample` in that order using the conditions above.
+For the first applicable reason report the first affected member in
+portfolio order. Use `no_fill` only if no member has a fill.
+
+These in-process checks detect wiring errors. Require exactly the ordered
+members, matching swap profit currencies, identical checkpoint timestamps,
+S, end and scheduled month-end keys. Holdings and decided targets are
+integers from −3 to 3 in thirds. Reject booleans. Derive each complete
+quarter's eight three-bit masks from the member records. On a violation
+raise `ValueError` with the member ID and field in the message, including
+the quarter for stratum errors. Bind the null configuration as below.
+These checks cannot detect wrong prices or an incorrect but internally
+consistent swap file. Those checks rely on the manifests and §17.7
+SHA-256. Stored-result parsing belongs to PR 4.
+
 ### 17.12 Null
 
 Build a tape once from the §17.5 execution and §17.6–17.7 valuation rules.
@@ -2651,6 +2686,61 @@ The v2 fingerprint uses a `null` object with `version` equal to
 integer `min_orbit` equal to 780. Draw indices range from 0 through 9998.
 On completion the exact p is `(1 + b) / 10000` for an integer b from 0
 through 9999 inclusive. The stored p for b = 9999 is `"1"`.
+
+#### Family v2 joint null (D-198)
+
+Keep partial quarters fixed. Group complete quarters in [S, end) by
+`(quarter, (mask_audusd, …, mask_xauusd))`. Sort lexicographically by
+quarter, then by the masks in definition order, each chronological with
+0 before 1. A destination receives one entire source block across all
+eight members at its own timestamps. A non-decided month holds. In the
+orbit product above, count two blocks as identical only when their
+ordered tuples of eight target tuples agree.
+
+Use the fixed v2 null configuration for the domain, draw count and
+minimum orbit. For each draw 0 through 9998 use the descending
+Fisher–Yates procedure and rejection rule above, with one counter
+continuing across strata. Hash the ASCII domain
+`EdgeProof/screen-family-v2/null` followed by one NUL byte, the decoded
+32-byte fingerprint, the unsigned four-byte big-endian draw and the
+unsigned eight-byte big-endian counter.
+
+Use the §17.11 portfolio x1 observation. If unavailable return
+`observed_inconclusive`. Below 780 assignments return `small_orbit`
+without draws. Build one unchanged v1 tape per member. Replay x1 with
+the v2 denominators and no fill requirement. Stop at the first invalid
+member replay with `null_invalid`. Each such inconclusive branch gives
+p = 1. Otherwise count every joint score at least as large as observed,
+including ties, in b and return (1 + b) / 10000.
+
+For fingerprint bytes `00` through `1f`, use these complete blocks.
+The December 2006 target is fixed at −3 for all members. In each stratum
+let k be the zero-based chronological source index. Mask 111 gives
+targets (1, 0, k) and 011 gives (hold, 0, k). The orbit is 864.
+
+| Stratum | Years | audusd | eurusd | Each remaining member |
+| --- | --- | --- | --- | --- |
+| A, Q1 | 2007–2009 | 011 | 111 | 111 |
+| B, Q1 | 2010–2012 | 111 | 011 | 111 |
+| C, Q2 | 2013–2016 | 011 | 011 | 111 |
+
+Each digit gives the source index at the next chronological destination.
+
+| Draw | A | B | C |
+| --- | --- | --- | --- |
+| 0 | 102 | 102 | 2130 |
+| 1 | 210 | 012 | 1032 |
+| 2 | 120 | 012 | 3210 |
+| 3 | 021 | 120 | 3120 |
+| 4 | 201 | 201 | 1023 |
+| 9998 | 102 | 012 | 1032 |
+
+The full synthetic fixture counts weekday ET17 boundaries from S through
+2021-12-31 inclusive and subtracts one, giving 3915 intervals. For
+zero-based member i and checkpoint j, use midpoint ticks
+`100001 + 10000*i + j` on the member's three- or five-digit grid, with
+bid and ask one tick either side one hour before the checkpoint.
+At zero-based month-end m from S use target thirds `(m + i) % 7 − 3`.
 
 ### 17.13 Multiple testing and promotion
 
