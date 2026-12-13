@@ -8,14 +8,25 @@ import os
 import re
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import datetime
+from fractions import Fraction
 from pathlib import Path
-from typing import Literal, TypedDict, cast
+from typing import Final, Literal, TypedDict, cast
 
+from engine.screening.clock import SCHEDULE_VERSION
+from engine.screening.family_v2 import (
+    FAMILY_ID_V2,
+    NULL_VERSION_V2,
+    RULE_DEF_VERSION_V2,
+    SLOT_ID_V2,
+    _validate_definition,
+    rule_definition_v2,
+)
 from engine.screening.rules import Rule, rule_definition, rule_instruments
 
 FAMILY_ID = "edgeproof-screen-family-v1"
+FAMILY_V1_OUTCOME_SCHEMA = "edgeproof-screen-outcome-v2"
 _SCHEMA = "edgeproof-ledger-v1"
 _SYNC_FAILURE_SCHEMA = "edgeproof-ledger-sync-failure-v1"
 _HASH_LENGTH = 64
@@ -58,7 +69,7 @@ class _UnsignedRecord(TypedDict):
 
 
 class LedgerRecord(_UnsignedRecord):
-    """A v1 ledger record with its lowercase SHA256 digest."""
+    """A record in the v1 envelope with its lowercase SHA256 digest."""
 
     record_hash: str
 
@@ -137,6 +148,50 @@ def family_manifest() -> dict[str, object]:
     return {"slots": slots}
 
 
+@dataclass(frozen=True, slots=True)
+class _ManifestV2:
+    slots: tuple[str, ...]
+    rule_def_version: str
+    null_version: str
+    cost_version: str
+    schedule_version: str
+
+
+FAMILY_V2_MANIFEST: Final = _ManifestV2(
+    slots=(SLOT_ID_V2,),
+    rule_def_version=RULE_DEF_VERSION_V2,
+    null_version=NULL_VERSION_V2,
+    cost_version="edgeproof-screen-cost-v1",
+    schedule_version=SCHEDULE_VERSION,
+)
+
+
+def family_manifest_v2() -> dict[str, object]:
+    """Return the v2 reservation payload, raising ValueError on a schedule mismatch."""
+    definition = rule_definition_v2()
+    return {
+        **asdict(FAMILY_V2_MANIFEST),
+        "slots": [
+            {
+                "slot_id": slot,
+                "status": "defined",
+                "definition": definition,
+                "sha256": _digest(definition),
+            }
+            for slot in FAMILY_V2_MANIFEST.slots
+        ],
+    }
+
+
+def family_v2_disclosure() -> tuple[int, int, Fraction]:
+    """Return cumulative slots, v2 Holm size and alpha, checking the frozen v1 count."""
+    v1_slots = cast(list[object], family_manifest()["slots"])
+    v1_size = len(v1_slots)
+    assert v1_size == 39, "v1 must reserve 39 slots"
+    v2_size = len(FAMILY_V2_MANIFEST.slots)
+    return v1_size + v2_size, v2_size, Fraction(1, 20)
+
+
 _INITIAL_DEFINED = frozenset(
     f"{rule}.{instrument}" for rule in Rule for instrument in rule_instruments(rule)
 )
@@ -149,9 +204,14 @@ _DEFERRED = frozenset(
 
 @dataclass(slots=True)
 class _LedgerState:
+    expected_family_id: str
     records: list[LedgerRecord] = field(default_factory=list)
     definitions: dict[str, LedgerRecord] = field(default_factory=dict)
     outcomes: dict[str, LedgerRecord] = field(default_factory=dict)
+
+    @property
+    def family_id(self) -> str:
+        return self.records[0]["family_id"] if self.records else self.expected_family_id
 
     @property
     def prev_hash(self) -> str:
@@ -181,8 +241,38 @@ def _validate_utc(value: object) -> None:
 def _check_reservation(state: _LedgerState, event: LedgerEvent) -> None:
     if state.records or event.slot_id is not None or event.fingerprint is not None:
         raise ValueError("family_reserved requires seq 0 and null slot and fingerprint")
+    if state.family_id == FAMILY_ID_V2:
+        _check_v2_reservation(event.payload)
+        return
     if _canonical(event.payload) != _canonical(family_manifest()):
         raise ValueError("family_reserved payload differs from the v1 manifest")
+
+
+def _check_v2_reservation(payload: dict[str, object]) -> None:
+    pins = asdict(FAMILY_V2_MANIFEST)
+    pins.pop("slots")
+    unexpected = payload.keys() - pins.keys() - {"slots"}
+    if unexpected:
+        raise ValueError(f"family v2 unexpected contract field {min(unexpected)!r}")
+    for name, expected in pins.items():
+        if name not in payload:
+            raise ValueError(f"family v2 missing contract field {name}")
+        if payload[name] != expected:
+            raise ValueError(f"family v2 invalid {name}: {payload[name]!r}")
+    slots = payload.get("slots")
+    if type(slots) is not list or len(slots) != 1:
+        raise ValueError("family v2 reservation slots must contain exactly one slot")
+    slot = slots[0]
+    if (
+        type(slot) is not dict
+        or slot.keys() != {"slot_id", "status", "definition", "sha256"}
+        or slot["slot_id"] != SLOT_ID_V2
+        or slot["status"] != "defined"
+    ):
+        raise ValueError(f"family v2 reservation requires defined slot {SLOT_ID_V2}")
+    _validate_definition(slot["definition"])
+    if slot["sha256"] != _digest(slot["definition"]):
+        raise ValueError(f"invalid definition SHA256 for {SLOT_ID_V2}")
 
 
 def _check_definition(event: LedgerEvent, slot: str) -> None:
@@ -204,6 +294,15 @@ def _check_outcome(state: _LedgerState, event: LedgerEvent, slot: str) -> None:
         raise ValueError(f"invalid outcome fingerprint {event.fingerprint!r}")
 
 
+def _check_v2_slot_event(event: LedgerEvent) -> None:
+    if event.slot_id != SLOT_ID_V2 or event.event != "outcome":
+        raise ValueError(
+            f"invalid family v2 event {event.event!r} for slot {event.slot_id!r}"
+        )
+    if not _hash_valid(event.fingerprint):
+        raise ValueError(f"invalid outcome fingerprint for {SLOT_ID_V2}")
+
+
 def _check_event(state: _LedgerState, event: LedgerEvent) -> LedgerRecord | None:
     if type(event.payload) is not dict:
         raise ValueError(f"ledger payload must be an object, got {event.payload!r}")
@@ -215,7 +314,10 @@ def _check_event(state: _LedgerState, event: LedgerEvent) -> LedgerRecord | None
     if not state.records or type(event.slot_id) is not str:
         raise ValueError("slot events require a slot ID and a reserved family")
     slot = event.slot_id
-    if event.event == "slot_defined":
+    if state.family_id == FAMILY_ID_V2:
+        _check_v2_slot_event(event)
+        existing = state.outcomes.get(slot)
+    elif event.event == "slot_defined":
         _check_definition(event, slot)
         existing = state.definitions.get(slot)
     else:
@@ -230,9 +332,22 @@ def _check_event(state: _LedgerState, event: LedgerEvent) -> LedgerRecord | None
     return existing
 
 
+def _schema_or_family_error(raw: dict[str, object], family_id: str) -> ValueError:
+    error = ValueError("invalid ledger schema or family ID")
+    if raw["family_id"] == family_id:
+        return error
+    detail = (
+        f"seq {raw['seq']!r} family {raw['family_id']!r} differs from {family_id!r}"
+    )
+    if family_id == FAMILY_ID_V2:
+        return ValueError(detail)
+    error.add_note(detail)
+    return error
+
+
 def _check_chain(raw: dict[str, object], state: _LedgerState) -> None:
-    if raw["schema"] != _SCHEMA or raw["family_id"] != FAMILY_ID:
-        raise ValueError("invalid ledger schema or family ID")
+    if raw["schema"] != _SCHEMA or raw["family_id"] != state.family_id:
+        raise _schema_or_family_error(raw, state.family_id)
     if type(raw["seq"]) is not int or raw["seq"] != len(state.records):
         raise ValueError(f"invalid ledger sequence {raw['seq']!r}")
     if raw["prev_hash"] != state.prev_hash:
@@ -248,7 +363,14 @@ def _parse_line(line: bytes, state: _LedgerState) -> LedgerRecord:
     raw = json.loads(line.decode("utf-8"))
     if type(raw) is not dict or raw.keys() != _RECORD_FIELDS:
         raise ValueError("ledger record fields differ from the v1 schema")
-    if _canonical(raw) + b"\n" != line:
+    try:
+        canonical = _canonical(raw)
+    except ValueError as error:
+        if state.family_id == FAMILY_ID_V2:
+            subject = raw["slot_id"] or "family v2 reservation"
+            raise ValueError(f"invalid record for {subject}: {error}") from error
+        raise
+    if canonical + b"\n" != line:
         raise ValueError("ledger record is not canonically encoded")
     _check_chain(raw, state)
     _validate_utc(raw["utc"])
@@ -261,13 +383,20 @@ def _parse_line(line: bytes, state: _LedgerState) -> LedgerRecord:
     return record
 
 
-def _verify_lines(lines: Iterable[bytes]) -> _LedgerState:
-    state = _LedgerState()
+def _line_error(number: int, exc: Exception) -> ValueError:
+    error = ValueError(f"ledger line {number}: {exc}")
+    for note in getattr(exc, "__notes__", ()):
+        error.add_note(note)
+    return error
+
+
+def _verify_lines(lines: Iterable[bytes], family_id: str) -> _LedgerState:
+    state = _LedgerState(family_id)
     for number, line in enumerate(lines, start=1):
         try:
             state.add(_parse_line(line, state))
         except (ValueError, RecursionError) as exc:
-            raise ValueError(f"ledger line {number}: {exc}") from exc
+            raise _line_error(number, exc) from exc
     return state
 
 
@@ -277,11 +406,23 @@ def verify_ledger(path: Path) -> VerifiedLedger:
     Raise ValueError with a 1-based line number for an invalid record. File
     and locking errors propagate as OSError.
     """
+    return _verify_ledger(path, FAMILY_ID)
+
+
+def verify_ledger_v2(path: Path) -> VerifiedLedger:
+    """Read a v2 ledger at the injected path under a shared lock.
+
+    Raise ValueError for invalid records and propagate OSError from I/O.
+    """
+    return _verify_ledger(path, FAMILY_ID_V2)
+
+
+def _verify_ledger(path: Path, family_id: str) -> VerifiedLedger:
     with open(
         path, "rb", opener=lambda name, flags: os.open(name, flags | os.O_NOFOLLOW)
     ) as stream:
         fcntl.flock(stream, fcntl.LOCK_SH)
-        return VerifiedLedger(tuple(_verify_lines(stream).records))
+        return VerifiedLedger(tuple(_verify_lines(stream, family_id).records))
 
 
 def _new_record(state: _LedgerState, event: LedgerEvent, utc: str) -> LedgerRecord:
@@ -291,7 +432,7 @@ def _new_record(state: _LedgerState, event: LedgerEvent, utc: str) -> LedgerReco
         seq=len(state.records),
         event=event.event,
         utc=utc,
-        family_id=FAMILY_ID,
+        family_id=state.family_id,
         slot_id=event.slot_id,
         fingerprint=event.fingerprint,
         prev_hash=state.prev_hash,
@@ -386,6 +527,50 @@ def append_event(
     for a sync failure marker, invalid events, conflicts or invalid lines.
     Propagate OSError and attempt to mark any sync failure.
     """
+    return _append_event(path, event, clock, FAMILY_ID)
+
+
+def append_event_v2(
+    path: Path, event: LedgerEvent, *, clock: Callable[[], str]
+) -> LedgerRecord:
+    """Validate a v2 event and UTC clock before opening the injected ledger path.
+
+    Verify existing records under the append lock before writing. Raise
+    ValueError for invalid content and propagate OSError from I/O.
+    """
+    if type(event.payload) is not dict:
+        raise ValueError(f"invalid payload object for {event.slot_id or 'family v2'}")
+    try:
+        snapshot = _snapshot_event(event)
+    except ValueError as error:
+        raise ValueError(
+            f"invalid payload for {event.slot_id or 'family v2'}: {error}"
+        ) from error
+    if snapshot.event == "family_reserved":
+        _check_reservation(_LedgerState(FAMILY_ID_V2), snapshot)
+    else:
+        _check_v2_slot_event(snapshot)
+    utc = clock()
+    _validate_utc(utc)
+    return _append_event(path, snapshot, clock, FAMILY_ID_V2, utc)
+
+
+def _snapshot_event(event: LedgerEvent) -> LedgerEvent:
+    return LedgerEvent(
+        event.event,
+        json.loads(_canonical(event.payload)),
+        event.slot_id,
+        event.fingerprint,
+    )
+
+
+def _append_event(
+    path: Path,
+    event: LedgerEvent,
+    clock: Callable[[], str],
+    family_id: str,
+    prepared_utc: str | None = None,
+) -> LedgerRecord:
     sync_error: OSError | None = None
     with ExitStack() as opened:
         directory_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
@@ -394,15 +579,14 @@ def append_event(
         )
         marker = path.with_name(path.name + ".sync-failed")
         _check_sync_failure(directory_fd, marker)
-        snapshot = LedgerEvent(
-            event.event,
-            json.loads(_canonical(event.payload)),
-            event.slot_id,
-            event.fingerprint,
-        )
+        snapshot = _snapshot_event(event) if prepared_utc is None else event
+        flags = os.O_RDWR | os.O_APPEND | os.O_NOFOLLOW
+        # A v2 slot event requires a reservation, so it cannot create a ledger.
+        if family_id == FAMILY_ID or event.event == "family_reserved":
+            flags |= os.O_CREAT
         fd = os.open(
             path.name,
-            os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW,
+            flags,
             0o644,
             dir_fd=directory_fd,
         )
@@ -410,7 +594,8 @@ def append_event(
         fcntl.flock(fd, fcntl.LOCK_EX)
         # A writer could have marked the ledger while this caller waited.
         _check_sync_failure(directory_fd, marker)
-        record = _append_snapshot(fd, path, snapshot, clock)
+        record_clock = clock if prepared_utc is None else lambda: prepared_utc
+        record = _append_snapshot(fd, path, snapshot, record_clock, family_id)
         try:
             _sync_append(fd, directory_fd, marker, clock)
         except OSError as error:
@@ -424,9 +609,10 @@ def _append_snapshot(
     path: Path,
     event: LedgerEvent,
     clock: Callable[[], str],
+    family_id: str,
 ) -> LedgerRecord:
     with os.fdopen(fd, "rb", closefd=False) as stream:
-        state = _verify_lines(stream)
+        state = _verify_lines(stream, family_id)
     record = _check_event(state, event)
     if record is None:
         record = _new_record(state, event, clock())

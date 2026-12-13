@@ -38,6 +38,11 @@ from engine.screening.data import (
     read_is,
     source_path,
 )
+from engine.screening.family_v2 import (
+    FAMILY_ID_V2,
+    null_config_v2,
+    parse_probability_v2,
+)
 from engine.screening.inference import (
     BlockNullResult,
     ObservedScores,
@@ -52,6 +57,8 @@ from engine.screening.inference import (
     score_window,
 )
 from engine.screening.ledger import (
+    FAMILY_ID,
+    FAMILY_V1_OUTCOME_SCHEMA,
     LedgerEvent,
     LedgerRecord,
     VerifiedLedger,
@@ -80,7 +87,7 @@ _SCORE_ABS_LIMIT = 10**6
 _DECIMAL_PROBABILITY = re.compile(r"-?[0-9]+(/[1-9][0-9]*)?")
 _MAX_PROBABILITY_LENGTH = 9
 _IS_LINE = re.compile(rb"([0-9a-f]{64})  ([^\r\n]+)\n")
-_OUTCOME_SCHEMA = "edgeproof-screen-outcome-v2"
+_OUTCOME_SCHEMA = FAMILY_V1_OUTCOME_SCHEMA
 _DRAWS = 999
 _MIN_ORBIT = 780
 _CAVEATS = (
@@ -311,12 +318,7 @@ def _fingerprint(
                     "version": "edgeproof-screen-cost-v1",
                     "swap_sha256": SWAP_SNAPSHOT_SHA256,
                 },
-                "null": {
-                    "version": "edgeproof-screen-null-v1",
-                    "domain": "EdgeProof/B-99-1/null/v1",
-                    "draws": _DRAWS,
-                    "min_orbit": _MIN_ORBIT,
-                },
+                "null": _null_config_v1(),
             }
         )
     ).hexdigest()
@@ -582,6 +584,29 @@ def _decode_exact_score(value: object) -> Fraction:
     if exact.denominator != denominator_int:
         raise ValueError("hexadecimal score must be in lowest terms")
     return exact
+
+
+def _null_config_v1() -> dict[str, object]:
+    return {
+        "version": "edgeproof-screen-null-v1",
+        "domain": "EdgeProof/B-99-1/null/v1",
+        "draws": _DRAWS,
+        "min_orbit": _MIN_ORBIT,
+    }
+
+
+def probability_contract(
+    ledger: VerifiedLedger,
+) -> tuple[Callable[[object], Fraction], dict[str, object]]:
+    """Return the reserved family's p parser and config or raise ValueError."""
+    if not ledger.records:
+        raise ValueError("ledger requires a family reservation at record 0")
+    family = ledger.records[0]["family_id"]
+    if family == FAMILY_ID_V2:
+        return parse_probability_v2, null_config_v2()
+    if family == FAMILY_ID:
+        return _parse_probability, _null_config_v1()
+    raise ValueError(f"unknown ledger family {family!r}")
 
 
 def _parse_probability(value: object) -> Fraction:
