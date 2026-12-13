@@ -2514,8 +2514,9 @@ accepting a reservation. Booleans are invalid as integers.
 The caller injects the v2 ledger path. Use a separate file for each family.
 The v2 file uses the same `edgeproof-ledger-v1` envelope, canonical JSON,
 hash chain, locks and sync protocol. Record 0 must reserve the expected
-family, and every record must carry record 0's family ID. Both families
-reject foreign-family records with an error naming the sequence and family.
+family, and every record must carry record 0's family ID. For a foreign
+record, the v2 `ValueError` message names the sequence and foreign family.
+V1 keeps its legacy message and supplies those details in an exception note.
 Check canonical JSON values and encoding before the schema and family.
 The v1 ledger treats definition contents and outcome objects as opaque
 after the existing envelope, slot, digest and fingerprint checks. The v1

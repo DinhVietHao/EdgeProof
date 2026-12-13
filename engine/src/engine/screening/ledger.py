@@ -332,16 +332,22 @@ def _check_event(state: _LedgerState, event: LedgerEvent) -> LedgerRecord | None
     return existing
 
 
+def _schema_or_family_error(raw: dict[str, object], family_id: str) -> ValueError:
+    error = ValueError("invalid ledger schema or family ID")
+    if raw["family_id"] == family_id:
+        return error
+    detail = (
+        f"seq {raw['seq']!r} family {raw['family_id']!r} differs from {family_id!r}"
+    )
+    if family_id == FAMILY_ID_V2:
+        return ValueError(detail)
+    error.add_note(detail)
+    return error
+
+
 def _check_chain(raw: dict[str, object], state: _LedgerState) -> None:
     if raw["schema"] != _SCHEMA or raw["family_id"] != state.family_id:
-        error = ValueError("invalid ledger schema or family ID")
-        if raw["family_id"] != state.family_id:
-            # Preserve the v1 message while identifying the foreign record.
-            error.add_note(
-                f"seq {raw['seq']!r} family {raw['family_id']!r} differs from "
-                f"{state.family_id!r}"
-            )
-        raise error
+        raise _schema_or_family_error(raw, state.family_id)
     if type(raw["seq"]) is not int or raw["seq"] != len(state.records):
         raise ValueError(f"invalid ledger sequence {raw['seq']!r}")
     if raw["prev_hash"] != state.prev_hash:

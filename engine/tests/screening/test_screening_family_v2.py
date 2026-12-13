@@ -362,28 +362,35 @@ def test_payload_field_cannot_select_probability_parser(v2_path: Path) -> None:
     assert verify_ledger_v2(v2_path).records[-1] == stored
 
 
-def test_both_families_reject_hash_valid_foreign_records(
-    tmp_path: Path,
-    v2_path: Path,
-) -> None:
-    with pytest.raises(ValueError, match=f"seq 0.*{FAMILY_ID_V2}"):
+def test_v1_foreign_genesis_keeps_legacy_message(v2_path: Path) -> None:
+    with pytest.raises(ValueError, match=f"seq 0.*{FAMILY_ID_V2}") as read:
         verify_ledger(v2_path)
-    v1_path = tmp_path / "legacy.jsonl"
-    append_event(
-        v1_path, LedgerEvent("family_reserved", family_manifest()), clock=_clock
-    )
-    with pytest.raises(ValueError, match=f"seq 0.*{FAMILY_ID}"):
-        verify_ledger_v2(v1_path)
-    with pytest.raises(ValueError, match=f"seq 0.*{FAMILY_ID}"):
-        append_event_v2(v1_path, _outcome(), clock=_clock)
-    with pytest.raises(ValueError, match=f"seq 0.*{FAMILY_ID_V2}"):
+    with pytest.raises(ValueError, match=f"seq 0.*{FAMILY_ID_V2}") as append:
         append_event(v2_path, _outcome(), clock=_clock)
+    expected = "ledger line 1: invalid ledger schema or family ID"
+    assert str(read.value) == str(append.value) == expected
 
-    foreign = append_event_v2(v2_path, _outcome(), clock=_clock)
-    genesis = v2_path.read_bytes().splitlines(keepends=True)[0]
-    v2_path.write_bytes(genesis + _stored(foreign, family_id=FAMILY_ID))
-    with pytest.raises(ValueError, match=f"seq 1.*{FAMILY_ID}"):
-        verify_ledger_v2(v2_path)
+
+@pytest.mark.parametrize("seq", [0, 1])
+@pytest.mark.parametrize("append", [False, True], ids=["verify", "append"])
+def test_v2_foreign_family_message(tmp_path: Path, seq: int, append: bool) -> None:
+    v2_path = tmp_path / "portfolio.jsonl"
+    if seq == 0:
+        append_event(
+            v2_path, LedgerEvent("family_reserved", family_manifest()), clock=_clock
+        )
+    else:
+        append_event_v2(v2_path, _reservation(), clock=_clock)
+        foreign = append_event_v2(v2_path, _outcome(), clock=_clock)
+        genesis = v2_path.read_bytes().splitlines(keepends=True)[0]
+        v2_path.write_bytes(genesis + _stored(foreign, family_id=FAMILY_ID))
+
+    with pytest.raises(ValueError) as exc:
+        if append:
+            append_event_v2(v2_path, _outcome(), clock=_clock)
+        else:
+            verify_ledger_v2(v2_path)
+    assert f"ledger line {seq + 1}: seq {seq} family {FAMILY_ID!r}" in str(exc.value)
 
 
 @pytest.mark.parametrize("definition_event", [True, False])
@@ -447,7 +454,12 @@ def test_selector_uses_only_record_zero_envelope(v2_path: Path, tmp_path: Path) 
     verified.records[0]["payload"]["family_id"] = FAMILY_ID
     parser, config = runner.probability_contract(verified)
     assert parser("9999/10000") == Fraction(9999, 10000)
-    assert config == null_config_v2()
+    assert config == {
+        "version": "edgeproof-screen-null-v2",
+        "domain": "EdgeProof/screen-family-v2/null",
+        "draws": 9999,
+        "min_orbit": 780,
+    }
     path = tmp_path / "legacy.jsonl"
     append_event(path, LedgerEvent("family_reserved", family_manifest()), clock=_clock)
     append_event(
@@ -457,7 +469,12 @@ def test_selector_uses_only_record_zero_envelope(v2_path: Path, tmp_path: Path) 
     )
     parser, config = runner.probability_contract(verify_ledger(path))
     assert parser is _parse_probability
-    assert config["draws"] == 999
+    assert config == {
+        "version": "edgeproof-screen-null-v1",
+        "domain": "EdgeProof/B-99-1/null/v1",
+        "draws": 999,
+        "min_orbit": 780,
+    }
 
 
 def test_identical_second_reservation_fails(v2_path: Path) -> None:
