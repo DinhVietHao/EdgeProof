@@ -2951,3 +2951,110 @@ require p = 1 and null exceedances. `small_orbit` has a nonnegative integer
 assignment count below 780 and `null_invalid` has an integer count of at
 least 780. An inconclusive observation requires `observed_inconclusive`,
 p = 1 and null assignments and exceedances.
+
+#### Family v2 commands
+
+Use `python -m engine.screening.runner_v2` with one of the following commands.
+
+| Command | Contract |
+| --- | --- |
+| `reserve --ledger L` | Append the §17.10 v2 reservation only to a missing or empty ledger. Read no prices. |
+| `extract --data-dir D` | Create all 16 IS prefixes under `D/is-extracts-v2`. |
+| `run --data-dir D --ledger L` | Record or resume the single defined slot `R2.fx7xau`. |
+| `report --ledger L --out O` | Read the reserved ledger and create one exclusive JSON report. |
+
+Extract uses the same destination preflight, exclusive writes, byte prefix,
+manifest format and sync rules as family v1. Use only the new root for
+`<ins>/<ins>-m1-<side>-is-v1.csv` and `IS-MANIFEST.sha256`. Read the six
+nzdusd, usdcad and usdchf source hashes from `D/dukascopy/MANIFEST-fx3.sha256`
+and the ten remaining hashes from `D/dukascopy/MANIFEST.sha256`.
+
+#### Family v2 run order
+
+This is an explicit exception to §17.14 evaluation step 3. The code group
+of a previous observation comes from the verified ledger.
+
+1. Parse the IS manifest, verify opaque extract hashes, read source digests
+   and load the pinned swaps. Build every non-code fingerprint group from
+   current inputs before ledger verification. Use the v1 fingerprint table
+   with schema `edgeproof-trial-fp-v2`, slot `R2.fx7xau`, all 16 basenames
+   in each digest map, the v2 definition hash, shared first key and window,
+   v1 cost and swap pins and the §17.12 v2 null configuration.
+2. Both run and report require an existing reservation. Verify L with
+   `verify_ledger_v2`, reject any other family, select `probability_contract`
+   from record 0 and strictly parse every stored outcome. A missing or
+   empty ledger raises `ValueError`. Report needs no data directory.
+3. Rebuild the lowercase canonical SHA256 fingerprint with the stored
+   `commit` and `engine_version` and current groups. A mismatch raises
+   `ValueError` naming the slot before parsing prices. Skip a match without
+   evaluating, appending or requiring the same current code.
+4. For a new outcome use the current clean HEAD and installed engine version.
+   Python is descriptive and excluded from the fingerprint. Build own bid
+   D1 bars on the shared 2006-01-01 calendars. Apply R2 at every scheduled
+   month-end from 2006-12-29 through the cut, retaining non-decisions.
+   Account only decided targets with fresh paired streams. Use §17.11
+   portfolio scores and §17.12 joint null with fresh replay streams and
+   this fingerprint. Validate the outcome and recheck clean HEAD immediately
+   before append. The §17.14 error, slot note and fail-stop rules apply.
+
+These checks detect corruption, family mixing, hash-valid outcomes that
+violate the schema and changes to bound data, slice, cost or null inputs
+on resume. They cannot prove that the recorded commit produced the result
+or detect a consistent full-chain rewrite without external anchoring.
+
+#### Family v2 outcome
+
+Require exactly the following keys and nested fields in canonical JSON.
+
+| Field | Value |
+| --- | --- |
+| `schema`, `slot_id`, `rule`, `portfolio_id` | `edgeproof-screen-family-v2-outcome-v1`, `R2.fx7xau`, `R2`, `fx7xau` |
+| `provenance` | `commit` (40 lowercase hex digits), nonempty `engine_version` and `python` strings |
+| `window` | The three UTC ms fields above, equal to the shared §17.11 window |
+| `members` | In definition order, each with `instrument`, `bars`, `rule_records`, `execution`, `x1_issues`, `x2_issues` |
+| `x1`, `x2` | `status`, `score`, `display`, `reason`, `member` |
+| `null` | `p`, `reason`, `assignments`, `exceedances`, `config` |
+| `caveats` | The four v1 IDs in order followed by `lookback_conservative` |
+
+Use the v1 count and wait fields. Bar and candidate totals match the shared
+schedule. Eligible bars and zero-spread fills cannot exceed their totals.
+Execution events account for every decision. Each scenario issue array
+holds accounting issues as `reason` and `timestamp_ms` objects. Without
+accounting issues, record a single `no_mark` at the first missing checkpoint
+or `short_sample` at the end when applicable, otherwise an empty array.
+
+Reconstruct each scenario independently in §17.11 priority order from
+accounting issues, missing marks and short samples, choosing the first
+affected member in definition order. Only then apply `no_fill` if all
+members lack fills. Use null member for `no_fill` and success. Require
+`ok` exactly for a present canonical v1 hexadecimal score in the same
+domain, matching six-place half-even display and null reason. Otherwise
+require `inconclusive`, the derived reason and null score and display.
+
+Before append, on resume and on report, validate p with the selected
+parser and call `parse_null_v2` with x1 status, reason, p, exceedances
+as b, assignments as orbit and the stored config. Apply D-194 above.
+
+#### Family v2 report
+
+Preflight O and write exclusive canonical JSON plus LF. Include `schema`
+= `edgeproof-screen-report-v2`, `ledger_head`, `complete`, `slot`,
+`provenance`, `caveats` and `disclosure`. Use the v1 slot summary fields
+with `member` added to each scenario. Use exact Holm for one p at 1/20
+and §17.13 promotion with exact x2. Include stored provenance and envelope
+fingerprint together. Without an outcome, provenance and scenario fields
+are null, p and adjusted p are 1, and recorded, complete, reject and
+promoted are false.
+
+Always include portfolio caveat texts covering regime drift, lookbacks
+crossing quarters, merged skip and undefined masks, and the limits of
+orbit size. For `lookback_conservative` use “The quarter-block null is
+conservative when lookbacks span the same quarter of the prior year.”
+
+Always disclose §17.13 counts as `cumulative_trials` 40, `v1_trials` 39,
+`v2_family_size` 1, `alpha` "1/20", `selected_after_v1` true,
+`shared_members` [audusd, eurusd, gbpusd, usdjpy, xauusd] and `text`
+“R2.fx7xau was chosen after reviewing v1 results on the same in-sample period
+(before 1640988000000). Five of eight members were also in v1. The two
+families declared 39 + 1 = 40 trials cumulatively. V2 tests one slot at
+alpha 1/20. Confirmation requires the holdout and a 3–6 month paper run.”
